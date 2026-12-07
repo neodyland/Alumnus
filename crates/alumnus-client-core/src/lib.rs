@@ -15,5 +15,6 @@ pub mod replica;
 pub mod ssh;
 pub mod store;
 pub mod sync_api;
+pub mod termius;
 
 pub use account::{Account, Tokens};

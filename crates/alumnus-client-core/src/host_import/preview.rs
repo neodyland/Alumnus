@@ -25,12 +25,13 @@ pub enum Error {
     Format,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Preview {
     pub(super) documents: Vec<Document>,
     pub(super) groups: HashMap<(Option<Uuid>, String), Uuid>,
     pub skipped: usize,
     pub hosts: usize,
+    pub snippets: usize,
 }
 
 impl Preview {
@@ -72,12 +73,7 @@ pub fn read(path: &Path, format: Format) -> Result<Preview, Error> {
 }
 
 pub(super) fn parse(text: &str, format: Format) -> Result<Preview, Error> {
-    let mut preview = Preview {
-        documents: Vec::new(),
-        groups: HashMap::new(),
-        skipped: 0,
-        hosts: 0,
-    };
+    let mut preview = Preview::default();
     match format {
         Format::Putty => formats::putty(text, &mut preview)?,
         Format::MobaXterm => formats::moba(text, &mut preview)?,
@@ -92,7 +88,16 @@ pub(crate) fn validate_import(documents: &[Document]) -> Result<(), InvalidField
     let mut keys = std::collections::HashSet::new();
     for document in documents {
         let key = document.key();
-        if !matches!(key.kind, EntityKind::Group | EntityKind::Profile)
+        let importable = match document {
+            Document::Group { .. } | Document::Profile { .. } => true,
+            Document::Snippet {
+                package_id: None,
+                targets,
+                ..
+            } => targets.is_empty(),
+            _ => false,
+        };
+        if !importable
             || !keys.insert(key)
             || document.parent_group().is_some_and(|id| {
                 !keys.contains(&alumnus_sync_protocol::EntityKey {
@@ -109,12 +114,12 @@ pub(crate) fn validate_import(documents: &[Document]) -> Result<(), InvalidField
 }
 
 #[derive(Default)]
-pub(super) struct Host<'a> {
-    pub(super) name: &'a str,
-    pub(super) address: &'a str,
-    pub(super) username: &'a str,
-    pub(super) port: Option<u16>,
-    pub(super) tags: Vec<String>,
+pub(crate) struct Host<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) address: &'a str,
+    pub(crate) username: &'a str,
+    pub(crate) port: Option<u16>,
+    pub(crate) tags: Vec<String>,
 }
 
 impl Preview {
@@ -126,7 +131,7 @@ impl Preview {
         Ok(())
     }
 
-    pub(super) fn group(&mut self, path: &[&str]) -> Result<Option<Uuid>, Error> {
+    pub(crate) fn group(&mut self, path: &[&str]) -> Result<Option<Uuid>, Error> {
         let path: Vec<_> = path
             .iter()
             .map(|part| part.trim())
@@ -161,10 +166,11 @@ impl Preview {
         Ok(parent)
     }
 
-    pub(super) fn host(&mut self, source: Host<'_>, group: &[&str]) -> Result<(), Error> {
+    /// Adds a profile and its groups, returning the new profile's id unless the host was skipped.
+    pub(crate) fn host(&mut self, source: Host<'_>, group: &[&str]) -> Result<Option<Uuid>, Error> {
         let Some(port) = source.port else {
             self.skipped += 1;
-            return Ok(());
+            return Ok(None);
         };
         let address = source.address.trim();
         let address = address
@@ -200,16 +206,34 @@ impl Preview {
         };
         if document.validate().is_err() {
             self.skipped += 1;
-            return Ok(());
+            return Ok(None);
         }
         let skipped = self.skipped;
         let parent = self.group(group)?;
         if self.skipped != skipped {
-            return Ok(());
+            return Ok(None);
         }
         document.set_parent_group(parent);
+        let id = document.key().id;
         self.push(document)?;
         self.hosts += 1;
+        Ok(Some(id))
+    }
+
+    pub(crate) fn snippet(&mut self, name: &str, script: &str) -> Result<(), Error> {
+        let document = Document::Snippet {
+            id: Uuid::new_v4(),
+            name: name.trim().to_owned(),
+            script: script.to_owned(),
+            package_id: None,
+            targets: Vec::new(),
+        };
+        if document.validate().is_err() {
+            self.skipped += 1;
+            return Ok(());
+        }
+        self.push(document)?;
+        self.snippets += 1;
         Ok(())
     }
 }

@@ -290,13 +290,29 @@ impl Store {
     }
 
     pub async fn remove_cloud_connection(&self, id: Uuid) -> Result<(), StoreError> {
+        self.remove_cloud_connection_with_secrets(
+            id,
+            std::sync::Arc::new(crate::credentials::SystemSecretStore),
+        )
+        .await
+    }
+
+    pub(crate) async fn remove_cloud_connection_with_secrets(
+        &self,
+        id: Uuid,
+        secret_store: std::sync::Arc<dyn crate::credentials::SecretStore>,
+    ) -> Result<(), StoreError> {
         let store = self.clone();
-        tokio::spawn(async move { store.remove_cloud_connection_inner(id).await })
+        tokio::spawn(async move { store.remove_cloud_connection_inner(id, secret_store).await })
             .await
             .map_err(|_| StoreError::Credentials)?
     }
 
-    async fn remove_cloud_connection_inner(&self, id: Uuid) -> Result<(), StoreError> {
+    async fn remove_cloud_connection_inner(
+        &self,
+        id: Uuid,
+        secret_store: std::sync::Arc<dyn crate::credentials::SecretStore>,
+    ) -> Result<(), StoreError> {
         let _guard = self.ssh_secret_writes.lock().await;
         let preferences = self.cloud_preferences().await?;
         let Some(connection) = preferences
@@ -326,7 +342,7 @@ impl Store {
                     .map_err(|_| StoreError::Credentials)?;
             }
             if let Some(scope) = scope {
-                crate::private_vault::forget_personal_key(&scope)
+                crate::private_vault::forget_personal_key(&*secret_store, &scope)
                     .map_err(|_| StoreError::Credentials)?;
             }
             Ok::<_, StoreError>(())

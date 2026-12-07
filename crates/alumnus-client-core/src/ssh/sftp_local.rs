@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::{fs::Permissions, os::unix::fs::PermissionsExt as _, path::PathBuf};
 
 use rustix::fs::{self, Mode, OFlags};
 
@@ -19,7 +19,7 @@ pub(super) async fn chmod(path: PathBuf, mode: u32) -> Result<(), Error> {
         ) {
             return Err(Error::UnsupportedKind);
         }
-        fs::fchmod(&file, Mode::from_raw_mode(mode & 0o7777)).map_err(std::io::Error::from)?;
+        std::fs::File::from(file).set_permissions(Permissions::from_mode(mode & 0o7777))?;
         Ok(())
     })
     .await

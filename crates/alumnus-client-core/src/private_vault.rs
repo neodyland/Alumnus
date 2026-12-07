@@ -31,8 +31,8 @@ const SALT_LENGTH: usize = 16;
 pub const MIN_RECOVERY_PASSPHRASE_LENGTH: usize = 15;
 const MAX_PASSPHRASE_BYTES: usize = 1024;
 
-pub(crate) fn forget_personal_key(scope: &str) -> keyring::Result<()> {
-    SystemSecretStore.remove(SERVICE, scope)
+pub(crate) fn forget_personal_key(secrets: &dyn SecretStore, scope: &str) -> keyring::Result<()> {
+    secrets.remove(SERVICE, scope)
 }
 
 #[derive(Clone, Copy)]

@@ -1,6 +1,41 @@
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
+
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use super::*;
+use crate::credentials::SecretStore;
+
+#[derive(Default)]
+struct TestSecrets(Mutex<HashMap<(String, String), Vec<u8>>>);
+
+impl SecretStore for TestSecrets {
+    fn read(&self, category: &str, id: &str) -> keyring::Result<Zeroizing<Vec<u8>>> {
+        self.0
+            .lock()
+            .unwrap()
+            .get(&(category.into(), id.into()))
+            .cloned()
+            .map(Zeroizing::new)
+            .ok_or(keyring::Error::NoEntry)
+    }
+
+    fn write(&self, category: &str, id: &str, value: &[u8]) -> keyring::Result<()> {
+        self.0
+            .lock()
+            .unwrap()
+            .insert((category.into(), id.into()), value.to_vec());
+        Ok(())
+    }
+
+    fn remove(&self, category: &str, id: &str) -> keyring::Result<()> {
+        self.0.lock().unwrap().remove(&(category.into(), id.into()));
+        Ok(())
+    }
+}
 
 async fn store() -> Store {
     Store::connect(SqliteConnectOptions::new().in_memory(true))
@@ -72,7 +107,20 @@ async fn cloud_accounts_keep_their_own_settings_across_sign_in_and_sign_out() {
         .unwrap();
     assert_eq!(signed_in_again.id, colleague.id);
     assert_eq!(signed_in_again.settings.teams, vec![team.clone()]);
-    store.remove_cloud_connection(original.id).await.unwrap();
+    let secrets = Arc::new(TestSecrets::default());
+    let alice_scope =
+        crate::credentials::identifier(&["https://work.example/", "password", "alice"]);
+    secrets
+        .write("Alumnus private vault", &alice_scope, b"master-key")
+        .unwrap();
+    store
+        .remove_cloud_connection_with_secrets(original.id, secrets.clone())
+        .await
+        .unwrap();
+    assert!(matches!(
+        secrets.read("Alumnus private vault", &alice_scope),
+        Err(keyring::Error::NoEntry)
+    ));
     for (server, subject, survives) in scoped_replicas {
         let present: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM replicas WHERE server = ? AND subject = ?)",
@@ -101,7 +149,10 @@ async fn cloud_accounts_keep_their_own_settings_across_sign_in_and_sign_out() {
         Err(StoreError::MissingCloud)
     ));
 
-    store.remove_cloud_connection(personal.id).await.unwrap();
+    store
+        .remove_cloud_connection_with_secrets(personal.id, secrets)
+        .await
+        .unwrap();
     let saved = store.cloud_preferences().await.unwrap();
     assert_eq!(saved.default_connection, None);
     assert_eq!(saved.connections.len(), 1);

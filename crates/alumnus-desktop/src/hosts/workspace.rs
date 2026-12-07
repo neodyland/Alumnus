@@ -22,6 +22,7 @@ pub struct Hosts {
     pub(super) scope: Scope,
     pub(super) library_store: library::LibraryStore,
     pub(super) known_hosts: Entity<known_hosts::KnownHosts>,
+    pub(super) import: Entity<host_import::ImportPage>,
     pub(super) editor: Option<Editor>,
     pub(super) autosave: autosave::Autosave,
     pub(super) credential_writes: CredentialWrites,
@@ -64,6 +65,7 @@ pub(super) enum Workspace {
     KnownHosts,
     Logs,
     Snippets,
+    Import,
     Sftp,
     PortForwarding,
 }
@@ -138,6 +140,16 @@ impl Hosts {
                 runtime.clone(),
                 messages.clone(),
                 focus.clone(),
+            )
+        });
+        let import_owner = cx.weak_entity();
+        let import = cx.new(|cx| {
+            host_import::ImportPage::new(
+                import_owner,
+                runtime.clone(),
+                messages.clone(),
+                window,
+                cx,
             )
         });
         let known_hosts_write = cx.subscribe(
@@ -313,6 +325,7 @@ impl Hosts {
             scope: Scope::All,
             library_store: library::LibraryStore::default(),
             known_hosts,
+            import,
             editor: None,
             autosave: autosave::Autosave::default(),
             credential_writes: CredentialWrites::default(),
@@ -476,6 +489,9 @@ impl Hosts {
         }
         if workspace == Workspace::Sftp {
             self.initialize_sftp(window, cx);
+        }
+        if workspace == Workspace::Import {
+            self.prepare_import(window, cx);
         }
         self.switch_tab(None, window, cx);
     }

@@ -1,28 +1,33 @@
 use std::rc::Rc;
 
 use alumnus_client_core::{
+    credentials::{self, ProfileCredentials},
     host_import::{self, Format, Preview},
+    keychain::{KeyEntry, KeyUpdate},
     replica,
+    termius::{self, LocalKey, Plan},
 };
 use alumnus_sync_protocol::Document;
 use gpui::{
-    App, Div, FontWeight, PathPromptOptions, ScrollHandle, WeakEntity, Window, div, prelude::*, px,
+    Div, Entity, FontWeight, PathPromptOptions, ScrollHandle, WeakEntity, Window, div, prelude::*,
+    px,
 };
 use gpui_component::{
-    Disableable as _, FocusableExt as _, WindowExt as _,
+    Disableable as _, FocusableExt as _,
     button::{Button, ButtonVariants as _},
-    dialog::{DialogDescription, DialogTitle},
+    input::InputState,
 };
 use gpui_kit_assets::IconName;
 use mf2::{Message, native::NativeI18n};
 use tokio::runtime::Handle;
+use zeroize::Zeroizing;
 
-use super::{Hosts, Library, Scope, cloud_panel::ReplicaView};
+use super::{Hosts, Library, Scope, Workspace, cloud_panel::ReplicaView};
 use crate::{
     tr,
     ui::{
-        self, CONTROL, DIVIDER, ERROR, MUTED, SUCCESS, SURFACE, TEXT_BASE, TEXT_SM, TEXT_TITLE,
-        confirmation_dialog::dialog_frame, storage_select::StorageSelect,
+        self, CONTROL, DIVIDER, ERROR, MUTED, SUCCESS, TEXT_LG, TEXT_SM,
+        storage_select::StorageSelect,
     },
 };
 
@@ -34,9 +39,42 @@ const SOURCES: [(Format, &str, IconName); 5] = [
     (Format::SshConfig, "ssh_config", IconName::FileCode),
 ];
 
-struct ImportFile {
-    name: String,
-    preview: Preview,
+enum Source {
+    File { name: String, preview: Preview },
+    Termius(Plan),
+}
+
+impl Source {
+    fn preview(&self) -> &Preview {
+        match self {
+            Self::File { preview, .. } => preview,
+            Self::Termius(plan) => &plan.preview,
+        }
+    }
+}
+
+enum Stage {
+    Choose,
+    Review(Source),
+    Done {
+        summary: String,
+        failures: Vec<String>,
+        destination: String,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reading {
+    File,
+    Termius,
+}
+
+enum TermiusFailure {
+    NotFound,
+    NeedKey,
+    WrongKey,
+    TooMany,
+    Read,
 }
 
 enum WriteFailure {
@@ -44,16 +82,21 @@ enum WriteFailure {
     Save,
 }
 
-enum Stage {
-    Format,
-    Preview(ImportFile),
-    Done {
-        summary: String,
-        destination: String,
-    },
+struct Written {
+    view: Option<ReplicaView>,
+    keys: Vec<KeyEntry>,
+    failed_keys: usize,
+    failed_credentials: usize,
 }
 
-struct ImportDialog {
+/// A credential ready to save: the profile's credential association and its secrets.
+struct CredentialWrite {
+    association: String,
+    password: Option<Zeroizing<String>>,
+    key: Option<usize>,
+}
+
+pub(super) struct ImportPage {
     hosts: WeakEntity<Hosts>,
     messages: Rc<NativeI18n>,
     runtime: Handle,
@@ -61,7 +104,9 @@ struct ImportDialog {
     storage: StorageSelect<Library>,
     destination: Library,
     stage: Stage,
-    reading: bool,
+    reading: Option<Reading>,
+    key_needed: bool,
+    key_input: Entity<InputState>,
     saving: bool,
     error: Option<String>,
 }
@@ -106,84 +151,88 @@ impl Hosts {
                     )
                     .item(
                         ui::popup_menu_item(import.clone(), IconName::Download).on_click(
-                            move |_, window, cx| open_import(import_owner.clone(), window, cx),
+                            move |_, window, cx| {
+                                let owner = import_owner.clone();
+                                window.defer(cx, move |window, cx| {
+                                    let _ = owner.update(cx, |hosts, cx| {
+                                        hosts.switch_workspace(Workspace::Import, window, cx)
+                                    });
+                                });
+                            },
                         ),
                     )
             },
         )
     }
-}
 
-fn open_import(hosts: WeakEntity<Hosts>, window: &mut Window, cx: &mut App) {
-    window.defer(cx, move |window, cx| {
-        if window.has_active_dialog(cx) {
-            return;
-        }
-        let Some(owner) = hosts.upgrade() else { return };
-        let owner = owner.read(cx);
-        if !owner.library_ready() || owner.pending || owner.library_store.database.is_none() {
-            return;
-        }
-        let destination = match owner.scope {
+    pub(super) fn prepare_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let destination = match self.scope {
             Scope::Group(library, _) => library,
-            Scope::All => owner
+            Scope::All => self
                 .vault_filter
-                .unwrap_or_else(|| owner.cloud.default_library()),
+                .unwrap_or_else(|| self.cloud.default_library()),
         };
-        let destination = if owner.cloud.can_write(destination) {
+        let destination = if self.cloud.can_write(destination) {
             destination
         } else {
             Library::Local
         };
-        let options = owner.writable_storage_options(destination);
-        let (runtime, messages) = (owner.runtime.clone(), owner.messages.clone());
-        let view = cx.new(|cx| {
-            let mut storage = StorageSelect::new(
-                window,
-                cx,
-                |dialog: &mut ImportDialog, destination, _, cx| {
-                    dialog.destination = destination;
-                    dialog.error = None;
-                    cx.notify();
-                },
-            );
-            storage.refresh(options, destination, window, cx);
-            ImportDialog {
-                hosts,
-                runtime,
-                messages,
-                scroll: ScrollHandle::new(),
-                storage,
-                destination,
-                stage: Stage::Format,
-                reading: false,
-                saving: false,
-                error: None,
+        let options = self.writable_storage_options(destination);
+        self.import.update(cx, |page, cx| {
+            if matches!(page.stage, Stage::Done { .. }) {
+                page.stage = Stage::Choose;
             }
+            page.destination = destination;
+            page.error = None;
+            page.storage.refresh(options, destination, window, cx);
+            cx.notify();
         });
-        window.open_dialog(cx, move |dialog, window, _| {
-            let cancel = view.clone();
-            let body = view.clone();
-            dialog_frame(dialog)
-                .w((window.viewport_size().width - px(40.)).min(px(720.)))
-                .bg(SURFACE.rgb())
-                .on_ok(|_, _, _| false)
-                .on_cancel(move |_, _, cx| !cancel.read(cx).saving)
-                .content(move |content, _, _| content.gap_0().child(body.clone()))
-        });
-    });
+    }
 }
 
-impl ImportDialog {
+impl ImportPage {
+    pub(super) fn new(
+        hosts: WeakEntity<Hosts>,
+        runtime: Handle,
+        messages: Rc<NativeI18n>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let storage = StorageSelect::new(window, cx, |page: &mut Self, destination, _, cx| {
+            page.destination = destination;
+            page.error = None;
+            cx.notify();
+        });
+        let key_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder(messages.format(&tr!("import_termius_key_placeholder")))
+        });
+        Self {
+            hosts,
+            messages,
+            runtime,
+            scroll: ScrollHandle::new(),
+            storage,
+            destination: Library::Local,
+            stage: Stage::Choose,
+            reading: None,
+            key_needed: false,
+            key_input,
+            saving: false,
+            error: None,
+        }
+    }
+
     fn text(&self, message: impl Message) -> String {
         self.messages.format(&message)
     }
 
     fn choose_file(&mut self, format: Format, window: &Window, cx: &mut Context<Self>) {
-        if self.reading || self.saving {
+        if self.reading.is_some() || self.saving {
             return;
         }
-        self.reading = true;
+        self.reading = Some(Reading::File);
         self.error = None;
         let picker = cx.prompt_for_paths(PathPromptOptions {
             files: true,
@@ -192,7 +241,7 @@ impl ImportDialog {
             prompt: Some(self.text(tr!("import_hosts_choose_file")).into()),
         });
         let runtime = self.runtime.clone();
-        cx.spawn_in(window, async move |dialog, cx| {
+        cx.spawn_in(window, async move |page, cx| {
             let result = match picker.await {
                 Ok(Ok(paths)) => match paths.and_then(|paths| paths.into_iter().next()) {
                     Some(path) => runtime
@@ -203,7 +252,7 @@ impl ImportDialog {
                                 .to_string_lossy()
                                 .into_owned();
                             host_import::read(&path, format)
-                                .map(|preview| Some(ImportFile { name, preview }))
+                                .map(|preview| Some(Source::File { name, preview }))
                         })
                         .await
                         .ok(),
@@ -211,20 +260,20 @@ impl ImportDialog {
                 },
                 _ => None,
             };
-            let _ = dialog.update_in(cx, |dialog, _, cx| {
-                dialog.reading = false;
+            let _ = page.update_in(cx, |page, _, cx| {
+                page.reading = None;
                 match result {
-                    Some(Ok(Some(file))) => dialog.stage = Stage::Preview(file),
+                    Some(Ok(Some(source))) => page.stage = Stage::Review(source),
                     Some(Ok(None)) => {}
                     error => {
-                        dialog.error = Some(match error {
+                        page.error = Some(match error {
                             Some(Err(host_import::Error::FileTooLarge)) => {
-                                dialog.text(tr!("import_hosts_file_large"))
+                                page.text(tr!("import_hosts_file_large"))
                             }
                             Some(Err(host_import::Error::TooManyRecords)) => {
-                                dialog.text(tr!("import_hosts_too_many"))
+                                page.text(tr!("import_hosts_too_many"))
                             }
-                            _ => dialog.text(tr!("import_hosts_read_failed")),
+                            _ => page.text(tr!("import_hosts_read_failed")),
                         })
                     }
                 }
@@ -235,15 +284,67 @@ impl ImportDialog {
         cx.notify();
     }
 
+    fn read_termius(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.reading.is_some() || self.saving {
+            return;
+        }
+        let pasted = if self.key_needed {
+            let Some(key) = termius::parse_key(&self.key_input.read(cx).value()) else {
+                self.error = Some(self.text(tr!("import_termius_key_invalid")));
+                cx.notify();
+                return;
+            };
+            Some(key)
+        } else {
+            None
+        };
+        self.reading = Some(Reading::Termius);
+        self.error = None;
+        let job = self.runtime.spawn_blocking(move || read_termius(pasted));
+        cx.spawn_in(window, async move |page, cx| {
+            let result = job.await.unwrap_or(Err(TermiusFailure::Read));
+            let _ = page.update_in(cx, |page, window, cx| {
+                page.reading = None;
+                match result {
+                    Ok(plan) => {
+                        page.key_needed = false;
+                        page.key_input
+                            .update(cx, |input, cx| input.set_value("", window, cx));
+                        page.stage = Stage::Review(Source::Termius(plan));
+                    }
+                    Err(TermiusFailure::NeedKey) => page.key_needed = true,
+                    Err(TermiusFailure::WrongKey) => {
+                        page.key_needed = true;
+                        page.error = Some(page.text(tr!("import_termius_key_wrong")));
+                    }
+                    Err(TermiusFailure::NotFound) => {
+                        page.error = Some(page.text(tr!("import_termius_not_found")))
+                    }
+                    Err(TermiusFailure::TooMany) => {
+                        page.error = Some(page.text(tr!("import_hosts_too_many")))
+                    }
+                    Err(TermiusFailure::Read) => {
+                        page.error = Some(page.text(tr!("import_termius_read_failed")))
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     fn submit(&mut self, cx: &mut Context<Self>) {
-        let Stage::Preview(file) = &self.stage else {
+        let Stage::Review(source) = &self.stage else {
             return;
         };
-        if self.saving || file.preview.documents().is_empty() {
+        if self.saving || source.preview().documents().is_empty() {
             return;
         }
         let library = self.destination;
-        let summary = self.summary(&file.preview);
+        let summary = self.summary(source);
+        let documents = source.preview().documents().to_vec();
+        let fallback_label = self.text(tr!("import_termius_key_label"));
         let Some(target) = self
             .hosts
             .update(cx, |hosts, cx| {
@@ -257,10 +358,12 @@ impl ImportDialog {
                 } else {
                     Some(hosts.cloud.replica(library)?.clone())
                 };
+                let scope = hosts.credential_scope(library);
+                let vault = hosts.keychain.read(cx).vault();
                 let label = library.label(hosts);
                 hosts.pending = true;
                 cx.notify();
-                Some((store, replica, label))
+                Some((store, replica, scope, vault, label))
             })
             .ok()
             .flatten()
@@ -269,14 +372,32 @@ impl ImportDialog {
             cx.notify();
             return;
         };
-        let (store, replica, destination) = target;
+        let (store, replica, scope, vault, destination) = target;
+        let (keys, writes) = match source {
+            Source::File { .. } => (Vec::new(), Vec::new()),
+            Source::Termius(plan) => (
+                key_updates(plan, &fallback_label),
+                credential_writes(plan, &documents, scope.as_deref()),
+            ),
+        };
+        let unassociated = match source {
+            Source::Termius(plan) => plan.credentials.len() - writes.len(),
+            Source::File { .. } => 0,
+        };
         self.error = None;
         self.saving = true;
-        let documents = file.preview.documents().to_vec();
         let owner = self.hosts.clone();
         let cloud = replica.clone();
+        let connection = library.connection();
         let write = self.runtime.spawn(async move {
-            match cloud {
+            let mut imported = Vec::new();
+            for update in keys {
+                imported.push(match &vault {
+                    Some(vault) => vault.save(update).await.ok(),
+                    None => None,
+                });
+            }
+            let view = match cloud {
                 Some(replica) => replica
                     .import_hosts(documents)
                     .await
@@ -290,36 +411,96 @@ impl ImportDialog {
                     .await
                     .map(ReplicaView::local)
                     .map_err(|_| WriteFailure::Save),
+            };
+            let view = match view {
+                Ok(view) => view,
+                Err(error) => {
+                    if let Some(vault) = &vault {
+                        for entry in imported.iter().flatten() {
+                            let _ = vault.delete(entry.id).await;
+                        }
+                    }
+                    return Err(error);
+                }
+            };
+            let mut failed_credentials = unassociated;
+            for write in writes {
+                let value = ProfileCredentials {
+                    password: write.password,
+                    key: write
+                        .key
+                        .and_then(|index| imported.get(index)?.as_ref())
+                        .map(|entry| entry.id),
+                    host_fingerprint: None,
+                };
+                if value.password.is_none() && value.key.is_none()
+                    || value
+                        .save_for_connection(&store, connection, write.association)
+                        .await
+                        .is_err()
+                {
+                    failed_credentials += 1;
+                }
             }
+            let failed_keys = imported.iter().filter(|entry| entry.is_none()).count();
+            Ok(Written {
+                view: Some(view),
+                keys: imported.into_iter().flatten().collect(),
+                failed_keys,
+                failed_credentials,
+            })
         });
-        cx.spawn(async move |dialog, cx| {
-            let result = write.await.unwrap_or(Err(WriteFailure::Save));
+        cx.spawn(async move |page, cx| {
+            let mut result = write.await.unwrap_or(Err(WriteFailure::Save));
             let saved = result.is_ok();
-            let full = matches!(result, Err(WriteFailure::VaultFull));
             let _ = owner.update(cx, |hosts, cx| {
                 hosts.pending = false;
-                if let Ok(view) = result
-                    && replica
-                        .as_ref()
-                        .is_none_or(|replica| hosts.cloud.is_current(library, replica))
-                {
-                    hosts.publish_library(library, view);
+                if let Ok(written) = &mut result {
+                    if let Some(view) = written.view.take()
+                        && replica
+                            .as_ref()
+                            .is_none_or(|replica| hosts.cloud.is_current(library, replica))
+                    {
+                        hosts.publish_library(library, view);
+                    }
+                    let keys = std::mem::take(&mut written.keys);
+                    if !keys.is_empty() {
+                        hosts
+                            .keychain
+                            .update(cx, |keychain, cx| keychain.add_imported(keys, cx));
+                    }
                 }
                 hosts.finish_library_write(saved && replica.is_some(), cx);
             });
-            let _ = dialog.update(cx, |dialog, cx| {
-                dialog.saving = false;
-                if saved {
-                    dialog.stage = Stage::Done {
-                        summary,
-                        destination,
-                    };
-                } else {
-                    dialog.error = Some(if full {
-                        dialog.text(tr!("import_hosts_vault_full"))
-                    } else {
-                        dialog.text(tr!("import_hosts_save_failed"))
-                    });
+            let _ = page.update(cx, |page, cx| {
+                page.saving = false;
+                match result {
+                    Ok(written) => {
+                        let mut failures = Vec::new();
+                        if written.failed_keys != 0 {
+                            failures.push(page.text(tr!(
+                                "import_termius_keys_failed",
+                                count = written.failed_keys
+                            )));
+                        }
+                        if written.failed_credentials != 0 {
+                            failures.push(page.text(tr!(
+                                "import_termius_credentials_failed",
+                                count = written.failed_credentials
+                            )));
+                        }
+                        page.stage = Stage::Done {
+                            summary,
+                            failures,
+                            destination,
+                        };
+                    }
+                    Err(error) => {
+                        page.error = Some(match error {
+                            WriteFailure::VaultFull => page.text(tr!("import_hosts_vault_full")),
+                            WriteFailure::Save => page.text(tr!("import_hosts_save_failed")),
+                        })
+                    }
                 }
                 cx.notify();
             });
@@ -328,12 +509,63 @@ impl ImportDialog {
         cx.notify();
     }
 
-    fn summary(&self, preview: &Preview) -> String {
-        self.text(tr!(
-            "import_hosts_counts",
-            hosts = preview.hosts,
-            groups = preview.groups()
-        ))
+    fn summary(&self, source: &Source) -> String {
+        match source {
+            Source::File { preview, .. } => self.text(tr!(
+                "import_hosts_counts",
+                hosts = preview.hosts,
+                groups = preview.groups()
+            )),
+            Source::Termius(plan) => self.text(tr!(
+                "import_termius_counts",
+                hosts = plan.preview.hosts,
+                groups = plan.preview.groups(),
+                keys = plan.keys.len(),
+                credentials = plan.credentials.len(),
+                snippets = plan.preview.snippets
+            )),
+        }
+    }
+
+    fn skipped(&self, source: &Source) -> Vec<String> {
+        let mut lines = Vec::new();
+        let preview = source.preview();
+        if preview.skipped != 0 {
+            lines.push(self.text(tr!("import_hosts_skipped", count = preview.skipped)));
+        }
+        if let Source::Termius(plan) = source {
+            let skipped = plan.skipped;
+            for (count, line) in [
+                (
+                    skipped.shared,
+                    self.text(tr!("import_termius_shared", count = skipped.shared)),
+                ),
+                (
+                    skipped.not_ssh,
+                    self.text(tr!("import_termius_not_ssh", count = skipped.not_ssh)),
+                ),
+                (
+                    skipped.undecryptable,
+                    self.text(tr!(
+                        "import_termius_undecryptable",
+                        count = skipped.undecryptable
+                    )),
+                ),
+                (
+                    skipped.unreadable,
+                    self.text(tr!("import_termius_unreadable", count = skipped.unreadable)),
+                ),
+            ] {
+                if count != 0 {
+                    lines.push(line);
+                }
+            }
+        }
+        lines
+    }
+
+    fn muted(text: String) -> Div {
+        div().text_color(MUTED.rgb()).child(text)
     }
 
     fn preview_records(&self, preview: &Preview) -> Div {
@@ -346,22 +578,21 @@ impl ImportDialog {
             .chain(
                 records
                     .iter()
-                    .filter(|record| matches!(record, Document::Group { .. })),
+                    .filter(|record| !matches!(record, Document::Profile { .. })),
             )
             .take(VISIBLE_RECORDS)
             .filter_map(|record| match record {
                 Document::Profile { name, host, .. } => Some((IconName::Server, name, Some(host))),
                 Document::Group { name, .. } => Some((IconName::LayoutGrid, name, None)),
+                Document::Snippet { name, .. } => Some((IconName::Braces, name, None)),
                 _ => None,
             });
         div()
             .w_full()
-            .max_w(px(430.))
             .rounded(px(ui::CONTROL_RADIUS))
             .bg(CONTROL.rgb())
             .px_3()
             .py_2()
-            .text_left()
             .children(rows.map(|(icon, name, host)| {
                 div()
                     .flex()
@@ -393,7 +624,6 @@ impl ImportDialog {
         div()
             .flex()
             .flex_wrap()
-            .justify_center()
             .gap_4()
             .children(SOURCES.into_iter().map(|(format, name, icon)| {
                 Button::new(name)
@@ -403,7 +633,7 @@ impl ImportDialog {
                     .p_0()
                     .accessibility_label(name)
                     .focus_ring(window.last_input_was_keyboard())
-                    .disabled(self.reading)
+                    .disabled(self.reading.is_some() || self.saving)
                     .child(
                         div()
                             .flex()
@@ -416,7 +646,7 @@ impl ImportDialog {
                                     .items_center()
                                     .justify_center()
                                     .size(px(68.))
-                                    .rounded(px(crate::ui::SECTION_RADIUS))
+                                    .rounded(px(ui::SECTION_RADIUS))
                                     .border_1()
                                     .border_color(DIVIDER.rgb())
                                     .bg(CONTROL.rgb())
@@ -429,177 +659,238 @@ impl ImportDialog {
                                     .child(name),
                             ),
                     )
-                    .on_click(cx.listener(move |dialog, _, window, cx| {
-                        dialog.choose_file(format, window, cx)
-                    }))
+                    .on_click(
+                        cx.listener(move |page, _, window, cx| {
+                            page.choose_file(format, window, cx)
+                        }),
+                    )
             }))
     }
 
-    fn description(&self, text: String) -> DialogDescription {
-        DialogDescription::new()
-            .text_color(MUTED.rgb())
-            .text_size(px(TEXT_BASE))
-            .line_height(px(21.))
-            .child(text)
-    }
-}
-
-impl Render for ImportDialog {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (title, glyph) = match self.stage {
-            Stage::Format => (self.text(tr!("import_hosts_title")), IconName::Download),
-            Stage::Preview(_) => (self.text(tr!("import_hosts_preview")), IconName::Download),
-            Stage::Done { .. } => (self.text(tr!("import_hosts_done")), IconName::Check),
-        };
-        let choose = matches!(self.stage, Stage::Format);
-        let body = match &self.stage {
-            Stage::Format => div()
-                .gap_4()
-                .items_center()
-                .child(self.description(self.text(tr!("import_hosts_description"))))
-                .child(div().pt(px(42.)).child(self.sources(window, cx)))
-                .when(self.reading, |body| {
-                    body.child(ui::loading(self.text(tr!("import_hosts_reading")), cx))
-                }),
-            Stage::Preview(file) => div()
-                .gap_3()
-                .items_center()
-                .child(
-                    div()
-                        .max_w_full()
-                        .truncate()
-                        .text_color(MUTED.rgb())
-                        .child(file.name.clone()),
-                )
-                .child(self.description(self.summary(&file.preview)))
-                .when(!file.preview.documents().is_empty(), |body| {
-                    body.child(self.preview_records(&file.preview))
-                })
-                .when(file.preview.skipped != 0, |body| {
-                    body.child(self.description(
-                        self.text(tr!("import_hosts_skipped", count = file.preview.skipped)),
+    fn choose(&self, window: &Window, cx: &Context<Self>) -> Div {
+        let termius = ui::section(self.text(tr!("import_termius_title")))
+            .child(Self::muted(self.text(tr!("import_termius_description"))))
+            .when(self.key_needed, |section| {
+                section
+                    .child(Self::muted(self.text(tr!("import_termius_key_help"))))
+                    .child(ui::field(
+                        self.text(tr!("import_termius_key")),
+                        &self.key_input,
                     ))
-                })
-                .when(file.preview.documents().is_empty(), |body| {
-                    body.child(self.description(self.text(tr!("import_hosts_empty"))))
-                })
-                .when(!file.preview.documents().is_empty(), |body| {
-                    body.child(
-                        ui::labeled_field(
-                            self.text(tr!("host_storage")),
-                            self.storage.render(
-                                "host-import-storage",
-                                self.text(tr!("host_storage")),
-                                self.saving,
-                            ),
-                        )
-                        .w_full()
-                        .max_w(px(320.)),
-                    )
-                }),
-            Stage::Done {
-                summary,
-                destination,
-            } => div()
-                .items_center()
-                .child(self.description(summary.clone()))
-                .child(self.description(self.text(tr!(
-                    "import_hosts_destination",
-                    destination = destination.as_str()
-                )))),
-        };
-        let preview = match &self.stage {
-            Stage::Preview(file) => Some(file),
-            _ => None,
-        };
-        let close = match self.stage {
-            Stage::Format => self.text(tr!("import_hosts_later")),
-            Stage::Preview(_) => self.text(tr!("cancel")),
-            Stage::Done { .. } => self.text(tr!("import_hosts_finish")),
-        };
-        div()
-            .flex()
-            .flex_col()
+            })
             .child(
-                ui::vertical_scroll(div().id("host-import-content"), &self.scroll)
-                    .min_h_0()
-                    .max_h((window.viewport_size().height - px(136.)).max(px(160.)))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .text_center()
-                            .min_h(px(if choose { 460. } else { 280. }))
-                            .px_6()
-                            .pt(px(38.))
-                            .pb_6()
-                            .gap_4()
-                            .child(
-                                ui::record_icon(glyph, 58., CONTROL)
-                                    .when(matches!(self.stage, Stage::Done { .. }), |icon| {
-                                        icon.text_color(SUCCESS.rgb())
-                                    }),
-                            )
-                            .child(
-                                DialogTitle::new()
-                                    .text_size(px(TEXT_TITLE))
-                                    .font_weight(FontWeight::BOLD)
-                                    .child(title),
-                            )
-                            .child(body.flex().flex_col().w_full())
-                            .when_some(self.error.clone(), |column, error| {
-                                column.child(div().text_color(ERROR.rgb()).child(error))
-                            }),
-                    ),
+                div().child(
+                    Button::new("import-termius")
+                        .primary()
+                        .label(self.text(if self.key_needed {
+                            tr!("import_termius_unlock")
+                        } else {
+                            tr!("import_termius_action")
+                        }))
+                        .loading(self.reading == Some(Reading::Termius))
+                        .disabled(self.reading.is_some() || self.saving)
+                        .on_click(cx.listener(|page, _, window, cx| page.read_termius(window, cx))),
+                ),
+            );
+        let files = ui::section(self.text(tr!("import_files_title")))
+            .child(Self::muted(self.text(tr!("import_hosts_description"))))
+            .child(self.sources(window, cx))
+            .child(
+                div()
+                    .text_size(px(TEXT_SM))
+                    .text_color(MUTED.rgb())
+                    .child(self.text(tr!("import_hosts_help"))),
             )
+            .when(self.reading == Some(Reading::File), |section| {
+                section.child(ui::loading(self.text(tr!("import_hosts_reading")), cx))
+            });
+        div().flex().flex_col().gap_4().child(termius).child(files)
+    }
+
+    fn review(&self, source: &Source, cx: &Context<Self>) -> Div {
+        let preview = source.preview();
+        let empty = preview.documents().is_empty();
+        let name = match source {
+            Source::File { name, .. } => name.clone(),
+            Source::Termius(_) => self.text(tr!("import_termius_title")),
+        };
+        ui::section(self.text(tr!("import_hosts_preview")))
+            .child(Self::muted(name))
+            .child(div().child(self.summary(source)))
+            .when(!empty, |section| {
+                section.child(self.preview_records(preview))
+            })
+            .children(self.skipped(source).into_iter().map(Self::muted))
+            .when(empty, |section| {
+                section.child(Self::muted(self.text(tr!("import_hosts_empty"))))
+            })
+            .when(!empty, |section| {
+                section.child(
+                    ui::labeled_field(
+                        self.text(tr!("host_storage")),
+                        self.storage.render(
+                            "host-import-storage",
+                            self.text(tr!("host_storage")),
+                            self.saving,
+                        ),
+                    )
+                    .max_w(px(320.)),
+                )
+            })
             .child(
                 div()
                     .flex()
-                    .justify_between()
-                    .items_center()
                     .gap_3()
-                    .px_6()
-                    .py_4()
-                    .border_t_1()
-                    .border_color(DIVIDER.rgb())
                     .child(
-                        Button::new("close-host-import")
+                        Button::new("host-import-back")
                             .ghost()
-                            .label(close)
+                            .label(self.text(tr!("import_hosts_another")))
                             .disabled(self.saving)
-                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                            .on_click(cx.listener(|page, _, _, cx| {
+                                page.stage = Stage::Choose;
+                                page.error = None;
+                                cx.notify();
+                            })),
                     )
-                    .when(choose, |footer| {
-                        footer.child(
-                            div()
-                                .text_size(px(TEXT_SM))
-                                .text_color(MUTED.rgb())
-                                .child(self.text(tr!("import_hosts_help"))),
-                        )
-                    })
-                    .when_some(preview, |footer, file| {
-                        footer
-                            .child(
-                                Button::new("host-import-back")
-                                    .ghost()
-                                    .label(self.text(tr!("import_hosts_another")))
-                                    .disabled(self.saving)
-                                    .on_click(cx.listener(|dialog, _, _, cx| {
-                                        dialog.stage = Stage::Format;
-                                        dialog.error = None;
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new("confirm-host-import")
-                                    .primary()
-                                    .label(self.text(tr!("import_hosts_action")))
-                                    .loading(self.saving)
-                                    .disabled(self.saving || file.preview.documents().is_empty())
-                                    .on_click(cx.listener(|dialog, _, _, cx| dialog.submit(cx))),
-                            )
-                    }),
+                    .child(
+                        Button::new("confirm-host-import")
+                            .primary()
+                            .label(self.text(tr!("import_hosts_action")))
+                            .loading(self.saving)
+                            .disabled(self.saving || empty)
+                            .on_click(cx.listener(|page, _, _, cx| page.submit(cx))),
+                    ),
             )
+    }
+}
+
+fn read_termius(pasted: Option<LocalKey>) -> Result<Plan, TermiusFailure> {
+    let dir = termius::locate().ok_or(TermiusFailure::NotFound)?;
+    let key = match pasted {
+        Some(key) => key,
+        None => termius::keychain_key().ok_or(TermiusFailure::NeedKey)?,
+    };
+    let export = termius::read(&dir, &key).map_err(|error| match error {
+        termius::Error::WrongKey => TermiusFailure::WrongKey,
+        _ => TermiusFailure::Read,
+    })?;
+    termius::plan(export).map_err(|error| match error {
+        termius::Error::Import(host_import::Error::TooManyRecords) => TermiusFailure::TooMany,
+        _ => TermiusFailure::Read,
+    })
+}
+
+fn key_updates(plan: &Plan, fallback_label: &str) -> Vec<KeyUpdate> {
+    plan.keys
+        .iter()
+        .map(|key| {
+            let remember = !key.passphrase.is_empty();
+            KeyUpdate {
+                existing: None,
+                label: if key.label.trim().is_empty() {
+                    fallback_label.to_owned()
+                } else {
+                    key.label.trim().to_owned()
+                },
+                secret: Some(key.private_key.clone()),
+                passphrase: remember.then(|| key.passphrase.clone()),
+                remember_passphrase: remember,
+                comment: None,
+            }
+        })
+        .collect()
+}
+
+/// Credentials for the planned profiles, keyed the way the host editor keys them. Credentials
+/// whose profile has no association in the destination are left out.
+fn credential_writes(
+    plan: &Plan,
+    documents: &[Document],
+    scope: Option<&str>,
+) -> Vec<CredentialWrite> {
+    let Some(scope) = scope else {
+        return Vec::new();
+    };
+    plan.credentials
+        .iter()
+        .filter_map(|credential| {
+            let document = documents
+                .iter()
+                .find(|document| document.key().id == credential.profile)?;
+            let (id, target) = credentials::profile_target_in(document, documents)?;
+            Some(CredentialWrite {
+                association: credentials::profile_id(scope, id, &target),
+                password: credential.password.clone(),
+                key: credential.key,
+            })
+        })
+        .collect()
+}
+
+impl Render for ImportPage {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let body = match &self.stage {
+            Stage::Choose => self.choose(window, cx),
+            Stage::Review(source) => self.review(source, cx),
+            Stage::Done {
+                summary,
+                failures,
+                destination,
+            } => ui::section(self.text(tr!("import_hosts_done")))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(ui::icon(IconName::Check, 16.).text_color(SUCCESS.rgb()))
+                        .child(summary.clone()),
+                )
+                .children(
+                    failures
+                        .iter()
+                        .map(|failure| div().text_color(ERROR.rgb()).child(failure.clone())),
+                )
+                .child(Self::muted(self.text(tr!(
+                    "import_hosts_destination",
+                    destination = destination.as_str()
+                ))))
+                .child(
+                    div().child(
+                        Button::new("import-more")
+                            .ghost()
+                            .label(self.text(tr!("import_more")))
+                            .on_click(cx.listener(|page, _, _, cx| {
+                                page.stage = Stage::Choose;
+                                cx.notify();
+                            })),
+                    ),
+                ),
+        };
+        ui::vertical_scroll(div().id("import-page"), &self.scroll)
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .px_6()
+            .py_5()
+            .gap_4()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(px(TEXT_LG))
+                            .font_weight(FontWeight::BOLD)
+                            .child(self.text(tr!("import_hosts_title"))),
+                    )
+                    .child(Self::muted(self.text(tr!("import_page_description")))),
+            )
+            .child(body.w_full().max_w(px(720.)))
+            .when_some(self.error.clone(), |page, error| {
+                page.child(div().text_color(ERROR.rgb()).child(error))
+            })
     }
 }

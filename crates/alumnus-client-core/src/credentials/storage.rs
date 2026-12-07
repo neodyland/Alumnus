@@ -1,0 +1,231 @@
+use super::*;
+
+pub const SSH_PASSWORD: &str = "Alumnus SSH password";
+pub(crate) const PROFILE_CREDENTIALS: &str = "Alumnus SSH profile";
+pub(super) static PROFILE_WRITES: Mutex<()> = Mutex::new(());
+
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct ProfileCredentials {
+    pub password: Option<Zeroizing<String>>,
+    pub key: Option<Uuid>,
+    pub host_fingerprint: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct ProfileRecord<P> {
+    pub(super) password: Option<P>,
+    pub(super) key: Option<Uuid>,
+    pub(super) host_fingerprint: Option<String>,
+}
+
+impl ProfileCredentials {
+    pub async fn save_for_connection(
+        &self,
+        store: &crate::store::Store,
+        connection: Option<Uuid>,
+        id: String,
+    ) -> Result<(), crate::store::StoreError> {
+        let value = self.clone();
+        store
+            .write_ssh_secret(
+                connection,
+                crate::credentials::SshSecret::Profile,
+                id,
+                move |id| value.save(id),
+            )
+            .await
+    }
+
+    pub fn load(id: &str) -> Result<Option<Self>, CredentialError> {
+        let Some(raw) = get_optional(PROFILE_CREDENTIALS, id)? else {
+            return Ok(None);
+        };
+        let record: ProfileRecord<Zeroizing<String>> = serde_json::from_str(&raw)?;
+        Ok(Some(Self {
+            password: record.password,
+            key: record.key,
+            host_fingerprint: record.host_fingerprint,
+        }))
+    }
+
+    pub fn save(&self, id: &str) -> bool {
+        let Ok(_guard) = PROFILE_WRITES.lock() else {
+            return false;
+        };
+        self.write(id)
+    }
+
+    pub fn pin_if_unchanged(&self, id: &str, fingerprint: String) {
+        let Ok(_guard) = PROFILE_WRITES.lock() else {
+            return;
+        };
+        if self.host_fingerprint.is_none()
+            && let Ok(Some(mut current)) = Self::load(id)
+            && current == *self
+        {
+            current.host_fingerprint = Some(fingerprint);
+            current.write(id);
+        }
+    }
+
+    pub(super) fn write(&self, id: &str) -> bool {
+        if self.password.is_none() && self.key.is_none() {
+            return forget(PROFILE_CREDENTIALS, id).is_ok();
+        }
+        let record = ProfileRecord {
+            password: self.password.as_deref().map(String::as_str),
+            key: self.key,
+            host_fingerprint: self.host_fingerprint.as_deref().map(str::to_owned),
+        };
+        serde_json::to_string(&record)
+            .ok()
+            .map(Zeroizing::new)
+            .is_some_and(|raw| set(PROFILE_CREDENTIALS, id, &raw).is_ok())
+    }
+}
+
+pub async fn save_session_password(
+    store: &crate::store::Store,
+    connection: Option<Uuid>,
+    id: String,
+    password: Zeroizing<String>,
+) -> Result<(), crate::store::StoreError> {
+    store
+        .write_ssh_secret(
+            connection,
+            crate::credentials::SshSecret::SessionPassword,
+            id,
+            move |id| set(SSH_PASSWORD, id, &password).is_ok(),
+        )
+        .await
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum SshSecret {
+    Profile = 0,
+    SessionPassword = 1,
+    AgentForwarding = 2,
+    StartupSnippet = 3,
+}
+
+impl SshSecret {
+    pub(crate) fn remove(category: i64, id: &str) -> keyring::Result<()> {
+        match category {
+            0 => forget(PROFILE_CREDENTIALS, id),
+            1 => forget(SSH_PASSWORD, id),
+            2 => crate::ssh::agent_forwarding::set_enabled(id, false),
+            3 => crate::ssh::startup_snippet::forget(id),
+            _ => Err(keyring::Error::Invalid(
+                "category".into(),
+                "Invalid SSH secret category".into(),
+            )),
+        }
+    }
+}
+
+pub fn identifier(parts: &[&str]) -> String {
+    let mut hash = Sha256::new();
+    for part in parts {
+        hash.update((part.len() as u64).to_be_bytes());
+        hash.update(part.as_bytes());
+    }
+    let bytes: [u8; 32] = hash.finalize().into();
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+pub fn profile_id(scope: &str, id: Uuid, target: &Target) -> String {
+    identifier(&[
+        scope,
+        &id.to_string(),
+        &canonical_host(&target.host),
+        &target.port.to_string(),
+        &target.username,
+    ])
+}
+
+pub fn session_password_id(association: &str, fingerprint: &str) -> String {
+    identifier(&[association, fingerprint])
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum CredentialError {
+    #[error("Credential store access failed")]
+    Store(#[from] keyring::Error),
+    #[error("Saved credentials are invalid")]
+    Invalid(#[from] serde_json::Error),
+}
+
+pub fn get_optional(category: &str, id: &str) -> keyring::Result<Option<Zeroizing<String>>> {
+    match get(category, id) {
+        Ok(value) => Ok(Some(value)),
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+pub fn get(category: &str, id: &str) -> keyring::Result<Zeroizing<String>> {
+    Entry::new(category, id)?.get_password().map(Zeroizing::new)
+}
+
+pub fn set(category: &str, id: &str, value: &str) -> keyring::Result<()> {
+    Entry::new(category, id)?.set_password(value)
+}
+
+pub fn forget(category: &str, id: &str) -> keyring::Result<()> {
+    match Entry::new(category, id)?.delete_credential() {
+        Err(keyring::Error::NoEntry) => Ok(()),
+        result => result,
+    }
+}
+
+pub trait SecretStore: Send + Sync {
+    fn read(&self, category: &str, id: &str) -> keyring::Result<Zeroizing<Vec<u8>>>;
+    fn write(&self, category: &str, id: &str, value: &[u8]) -> keyring::Result<()>;
+    fn remove(&self, category: &str, id: &str) -> keyring::Result<()>;
+}
+
+pub struct SystemSecretStore;
+
+impl SecretStore for SystemSecretStore {
+    fn read(&self, category: &str, id: &str) -> keyring::Result<Zeroizing<Vec<u8>>> {
+        Entry::new(category, id)?.get_secret().map(Zeroizing::new)
+    }
+
+    fn write(&self, category: &str, id: &str, value: &[u8]) -> keyring::Result<()> {
+        Entry::new(category, id)?.set_secret(value)
+    }
+
+    fn remove(&self, category: &str, id: &str) -> keyring::Result<()> {
+        forget(category, id)
+    }
+}
+
+pub(super) fn stage_password(
+    from: &str,
+    to: &str,
+    pin: &str,
+) -> Result<Option<String>, MoveFailure> {
+    let source = session_password_id(from, pin);
+    let Some(password) =
+        get_optional(SSH_PASSWORD, &source).map_err(|_| MoveFailure::Credentials)?
+    else {
+        return Ok(None);
+    };
+    let destination = session_password_id(to, pin);
+    match get_optional(SSH_PASSWORD, &destination).map_err(|_| MoveFailure::Credentials)? {
+        Some(current) if current != password => Err(MoveFailure::Changed),
+        Some(_) => Ok(None),
+        None => {
+            set(SSH_PASSWORD, &destination, &password).map_err(|_| MoveFailure::Credentials)?;
+            Ok(Some(destination))
+        }
+    }
+}
+
+pub(super) fn remove_passwords(ids: impl Iterator<Item = String>) -> bool {
+    let mut clean = true;
+    for id in ids {
+        clean &= forget(SSH_PASSWORD, &id).is_ok();
+    }
+    clean
+}

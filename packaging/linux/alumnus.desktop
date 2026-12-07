@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Alumnus
+Comment=SSH client
+Exec=alumnus
+Icon=alumnus
+StartupWMClass=alumnus
+Terminal=false
+Categories=Network;RemoteAccess;
+Keywords=SSH;Terminal;

@@ -1,0 +1,63 @@
+[package]
+name = "alumnus-desktop"
+version.workspace = true
+description = "Desktop SSH, SFTP, and terminal client"
+repository.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version = "1.100"
+
+[[bin]]
+name = "alumnus"
+path = "src/main.rs"
+
+[features]
+default = ["windows-hello", "fido2"]
+windows-hello = ["alumnus-client-core/windows-hello", "dep:raw-window-handle"]
+fido2 = ["alumnus-client-core/fido2", "dep:raw-window-handle"]
+
+[dependencies]
+alacritty_terminal = { version = "0.26", default-features = false }
+alumnus-client-core.workspace = true
+alumnus-sync-protocol.workspace = true
+directories = "6"
+encoding_rs = "0.8"
+gpui = { package = "gpui-pre", version = "0.3" }
+gpui-base = "0.12"
+gpui-component = "0.12"
+gpui-kit-assets = "0.12"
+gpui-platform = { package = "gpui-pre-platform", version = "0.3", features = ["font-kit", "wayland", "x11"] }
+jiff = "1"
+mf2 = { version = "3", features = ["native", "native-number-builtin"] }
+notify = "9"
+oem_cp = "2"
+open = { version = "5", features = ["shellexecute-on-windows"] }
+portable-pty = "0.9"
+regex = "1"
+serde.workspace = true
+serde_json.workspace = true
+serial2-tokio = { version = "0.1", features = ["windows", "unix"] }
+tempfile.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt", "sync", "time", "net"] }
+tokio-util.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[build-dependencies]
+mf2-build = "3"
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+[target.'cfg(windows)'.dependencies]
+raw-window-handle = { version = "0.6", optional = true }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_System_Console", "Win32_UI_WindowsAndMessaging"] }

@@ -1,0 +1,124 @@
+use alumnus_client_core::ssh;
+use alumnus_sync_protocol::Forwarding;
+use gpui::{Context, Entity, Window};
+use std::{sync::Arc, time::Instant};
+
+use super::{
+    Phase, Session, connection::ShellTransition, reconnect::Reconnect,
+    startup_snippet::StartupState,
+};
+use crate::terminal::Terminal;
+
+pub(super) enum SessionMode {
+    Shell(Box<ShellSession>),
+    Sftp(Option<(Arc<ssh::sftp::Remote>, String)>),
+    Forwarding(Forwarding),
+    KeyExport {
+        config: ssh::key_export::KeyExport,
+        phase: ExportPhase,
+    },
+}
+
+#[derive(Default)]
+pub(super) struct ShellSession {
+    pub(super) mosh: bool,
+    pub(super) terminal: Option<Entity<Terminal>>,
+    pub(super) reconnect: Option<Reconnect>,
+    pub(super) reached_shell: bool,
+    pub(super) transition: Option<ShellTransition>,
+    pub(super) startup: StartupState,
+}
+
+pub(super) enum ExportPhase {
+    Waiting,
+    Running,
+    Completed(Instant),
+}
+
+impl Session {
+    pub(super) fn shell(&self) -> Option<&ShellSession> {
+        match &self.mode {
+            SessionMode::Shell(shell) => Some(shell),
+            _ => None,
+        }
+    }
+
+    pub(super) fn shell_mut(&mut self) -> Option<&mut ShellSession> {
+        match &mut self.mode {
+            SessionMode::Shell(shell) => Some(shell),
+            _ => None,
+        }
+    }
+
+    pub(super) fn reached_shell(&self) -> bool {
+        self.shell().is_some_and(|shell| shell.reached_shell)
+    }
+
+    pub(super) fn shell_transition(&self) -> Option<&ShellTransition> {
+        self.shell()?.transition.as_ref()
+    }
+
+    pub(crate) fn use_sftp(&mut self) {
+        self.mode = SessionMode::Sftp(None);
+    }
+
+    pub(crate) fn use_forwarding(&mut self, forwarding: Forwarding) {
+        self.mode = SessionMode::Forwarding(forwarding);
+    }
+
+    pub(crate) fn use_key_export(&mut self, export: ssh::key_export::KeyExport) {
+        self.mode = SessionMode::KeyExport {
+            config: export,
+            phase: ExportPhase::Waiting,
+        };
+    }
+
+    pub(super) fn is_key_export(&self) -> bool {
+        matches!(self.mode, SessionMode::KeyExport { .. })
+    }
+
+    pub(super) fn key_export_running(&self) -> bool {
+        matches!(
+            self.mode,
+            SessionMode::KeyExport {
+                phase: ExportPhase::Running,
+                ..
+            }
+        )
+    }
+
+    pub(super) fn key_export_completed(&self) -> Option<Instant> {
+        match self.mode {
+            SessionMode::KeyExport {
+                phase: ExportPhase::Completed(started),
+                ..
+            } => Some(started),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn forwarding_active(&self) -> bool {
+        matches!(self.mode, SessionMode::Forwarding(_)) && matches!(self.phase, Phase::Connected)
+    }
+
+    pub(crate) fn forwarding_closed(&self) -> bool {
+        matches!(self.mode, SessionMode::Forwarding(_)) && matches!(self.phase, Phase::Closed(_))
+    }
+
+    pub(crate) fn sftp_remote(&self) -> Option<&(Arc<ssh::sftp::Remote>, String)> {
+        match &self.mode {
+            SessionMode::Sftp(remote) => remote.as_ref(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn sftp_disconnected(&self) -> bool {
+        matches!(self.mode, SessionMode::Sftp(_)) && matches!(self.phase, Phase::Closed(_))
+    }
+
+    pub(crate) fn retry_sftp(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.sftp_disconnected() {
+            self.connect(window, cx);
+        }
+    }
+}

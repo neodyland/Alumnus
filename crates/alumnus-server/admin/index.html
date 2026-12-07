@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Alumnus administration</title>
+  <link rel="icon" href="admin/icon.png" type="image/png">
+  <link rel="stylesheet" href="admin/style.css">
+  <script src="admin/app.js" defer></script>
+</head>
+<body>
+  <header class="titlebar">
+    <div class="app-title"><img src="admin/icon.png" width="20" height="20" alt="">Alumnus</div>
+    <span class="titlebar-label">Administration</span>
+    <button class="secondary" id="lock" type="button" hidden>Lock console</button>
+  </header>
+  <main>
+    <section id="unlock" aria-labelledby="unlock-heading">
+      <h1 id="unlock-heading">Manage your sync server</h1>
+      <p>Use the administrator key from your server’s <code>.env</code> file.</p>
+      <form id="unlock-form">
+        <label>Administrator key
+          <input id="admin-key" type="password" autocomplete="current-password" required>
+        </label>
+        <button type="submit">Open console</button>
+      </form>
+      <p id="unlock-status" class="feedback" role="status"></p>
+    </section>
+    <section id="console" hidden>
+      <aside aria-labelledby="status-heading">
+        <h2 id="status-heading">Server status</h2>
+        <dl>
+          <div><dt>PostgreSQL</dt><dd id="database-status"></dd></div>
+          <div><dt>Desktop sign-in</dt><dd id="desktop-status"></dd></div>
+        </dl>
+      </aside>
+      <div class="workspace">
+      <section aria-labelledby="users-heading">
+        <h1 id="users-heading">Local users</h1>
+        <p>Create accounts that can sign in with your sync server’s HTTPS URL.</p>
+        <form id="create-user">
+          <label>Username
+            <input name="username" autocomplete="off" required maxlength="64" pattern="[a-zA-Z0-9._\-]+">
+          </label>
+          <label>Password
+            <input name="password" type="password" autocomplete="new-password" required minlength="12" maxlength="128">
+          </label>
+          <button type="submit">Create user</button>
+        </form>
+        <p id="user-status" class="feedback" role="status"></p>
+        <ul id="users" class="user-list"></ul>
+        <form id="reset-password" hidden>
+          <label><span id="reset-password-label">New password</span>
+            <input name="password" type="password" autocomplete="new-password" required minlength="12" maxlength="128">
+          </label>
+          <div class="form-actions">
+            <button type="submit">Reset password</button>
+            <button type="button" class="secondary" id="cancel-password-reset">Cancel</button>
+          </div>
+        </form>
+      </section>
+      <section class="oidc-settings" aria-labelledby="settings-heading">
+        <h2 id="settings-heading">OpenID Connect</h2>
+        <p>Connect an external identity provider for browser sign-in.</p>
+        <form id="settings">
+          <label>OpenID Connect issuer
+            <input name="issuer" type="url" placeholder="https://identity.example.com" spellcheck="false" required>
+          </label>
+          <label>Desktop client ID
+            <input name="client_id" spellcheck="false" required>
+          </label>
+          <label>Sync API audience
+            <input name="api_audience" spellcheck="false" required>
+          </label>
+          <label>API resource <span>Optional</span>
+            <input name="resource" spellcheck="false" aria-describedby="resource-hint">
+          </label>
+          <p class="hint" id="resource-hint">For Pocket ID, enter the API’s resource URI in both audience and resource.</p>
+          <details id="advanced">
+            <summary>Advanced identity provider settings</summary>
+            <div class="advanced-fields">
+              <label>JWKS URL
+                <input name="jwks_url" type="url" spellcheck="false" aria-describedby="jwks-hint">
+              </label>
+              <p class="hint" id="jwks-hint">Leave blank to discover the URL from the issuer.</p>
+              <label>Additional scopes
+                <input name="scopes" spellcheck="false" placeholder="offline_access">
+              </label>
+              <label>Audience request parameter
+                <input name="audience" spellcheck="false">
+              </label>
+            </div>
+          </details>
+          <button type="submit">Save sign-in settings</button>
+          <p id="save-status" class="feedback" role="status"></p>
+        </form>
+      </section>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

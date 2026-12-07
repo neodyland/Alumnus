@@ -1,0 +1,451 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TARGET_DIR: "${{ github.workspace }}/target"
+
+jobs:
+  release-info:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.release.outputs.version }}
+      mode: ${{ steps.release.outputs.mode }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Determine release mode
+        id: release
+        shell: bash
+        env:
+          UNSIGNED_TAG: ${{ vars.ALUMNUS_UNSIGNED_PRERELEASE_TAG }}
+        run: |
+          set -euo pipefail
+          version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+          mode="$(bash packaging/release-mode.sh "$version" "$GITHUB_REF" "${UNSIGNED_TAG:-}")"
+          printf 'version=%s\nmode=%s\n' "$version" "$mode" >> "$GITHUB_OUTPUT"
+
+  desktop:
+    needs: release-info
+    permissions:
+      actions: read
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2025
+            artifact: windows-x64
+            target: x86_64-pc-windows-msvc
+          - os: macos-15
+            artifact: macos-arm64
+            target: aarch64-apple-darwin
+          - os: ubuntu-24.04
+            artifact: linux-x64
+            target: x86_64-unknown-linux-gnu
+    runs-on: ${{ matrix.os }}
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "15.0"
+      ALUMNUS_VERSION: ${{ needs.release-info.outputs.version }}
+      ALUMNUS_RELEASE_MODE: ${{ needs.release-info.outputs.mode }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check SignPath configuration
+        if: runner.os == 'Windows' && env.ALUMNUS_RELEASE_MODE == 'signed'
+        shell: pwsh
+        env:
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          SIGNPATH_ORGANIZATION_ID: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          SIGNPATH_PROJECT_SLUG: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          SIGNPATH_SIGNING_POLICY_SLUG: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          SIGNPATH_APPLICATION_CONFIGURATION_SLUG: ${{ vars.SIGNPATH_APPLICATION_CONFIGURATION_SLUG }}
+          SIGNPATH_INSTALLER_CONFIGURATION_SLUG: ${{ vars.SIGNPATH_INSTALLER_CONFIGURATION_SLUG }}
+        run: |
+          $names = @(
+            'SIGNPATH_API_TOKEN'
+            'SIGNPATH_ORGANIZATION_ID'
+            'SIGNPATH_PROJECT_SLUG'
+            'SIGNPATH_SIGNING_POLICY_SLUG'
+            'SIGNPATH_APPLICATION_CONFIGURATION_SLUG'
+            'SIGNPATH_INSTALLER_CONFIGURATION_SLUG'
+          )
+          $missing = $names | Where-Object {
+            [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($_))
+          }
+          if ($missing) {
+            throw "Configure SignPath before releasing: $($missing -join ', ')"
+          }
+      - name: Check macOS signing configuration
+        if: runner.os == 'macOS' && env.ALUMNUS_RELEASE_MODE == 'signed'
+        shell: bash
+        env: &macos-signing
+          SIGNING_P12: ${{ secrets.MACOS_SIGNING_P12 }}
+          SIGNING_PASSWORD: ${{ secrets.MACOS_SIGNING_PASSWORD }}
+          ALUMNUS_MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+          NOTARY_KEY: ${{ secrets.MACOS_NOTARY_KEY }}
+          NOTARY_KEY_ID: ${{ secrets.MACOS_NOTARY_KEY_ID }}
+          NOTARY_ISSUER: ${{ secrets.MACOS_NOTARY_ISSUER }}
+        run: |
+          missing=0
+          for name in SIGNING_P12 SIGNING_PASSWORD ALUMNUS_MACOS_SIGNING_IDENTITY \
+            NOTARY_KEY NOTARY_KEY_ID NOTARY_ISSUER; do
+            if [[ ! "${!name}" =~ [^[:space:]] ]]; then
+              printf 'Missing macOS signing configuration for %s\n' "$name" >&2
+              missing=1
+            fi
+          done
+          exit "$missing"
+      - run: rustc --version
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libssl-dev libfontconfig1-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libx11-xcb-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev \
+            libxcb-xfixes0-dev libvulkan-dev libdbus-1-dev
+      - name: Check formatting
+        if: runner.os == 'Linux'
+        run: cargo fmt --all -- --check
+      - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+      - run: cargo test --locked -p alumnus-desktop -p alumnus-client-core -p alumnus-sync-protocol
+      - name: Build desktop release
+        shell: pwsh
+        run: |
+          $userDirectory = [Environment]::GetFolderPath('UserProfile')
+          $pathRemaps = @(
+            "--remap-path-prefix=$env:GITHUB_WORKSPACE=."
+            "--remap-path-prefix=$userDirectory=/build-user"
+          )
+          if ($env:CARGO_HOME) {
+            $pathRemaps += "--remap-path-prefix=$env:CARGO_HOME=/cargo"
+          }
+          if ($IsWindows) {
+            $pathRemaps += $pathRemaps.Replace('\', '/')
+            $nativeRemaps = @(
+              '"/pathmap:{0}=."' -f $env:GITHUB_WORKSPACE
+              '"/pathmap:{0}=/build-user"' -f $userDirectory
+            )
+            if ($env:CARGO_HOME) {
+              $nativeRemaps += '"/pathmap:{0}=/cargo"' -f $env:CARGO_HOME
+            }
+            $env:CC_SHELL_ESCAPED_FLAGS = '1'
+            $env:CFLAGS = '/experimental:deterministic ' + ($nativeRemaps -join ' ')
+          }
+          $env:CARGO_ENCODED_RUSTFLAGS = ($pathRemaps | Select-Object -Unique) -join [char]31
+          cargo build --locked --release -p alumnus-desktop
+          exit $LASTEXITCODE
+      - name: Create output directory
+        shell: bash
+        run: mkdir -p dist
+      - name: Cache cargo-about
+        id: cargo-about
+        uses: actions/cache@v5
+        with:
+          path: ${{ runner.temp }}/cargo-about
+          key: cargo-about-0.9.3-${{ runner.os }}-${{ runner.arch }}
+      - if: steps.cargo-about.outputs.cache-hit != 'true'
+        run: cargo install cargo-about --version 0.9.3 --features cli --locked --root "${{ runner.temp }}/cargo-about"
+      - shell: pwsh
+        run: Add-Content -LiteralPath $env:GITHUB_PATH (Join-Path $env:RUNNER_TEMP 'cargo-about/bin')
+      - name: Generate desktop notices
+        if: runner.os != 'macOS'
+        shell: bash
+        run: bash packaging/licenses.sh alumnus-desktop '${{ matrix.target }}' "$RUNNER_TEMP/THIRD-PARTY-LICENSES.txt"
+      - name: Upload Windows application for signing
+        id: windows-application
+        if: runner.os == 'Windows' && env.ALUMNUS_RELEASE_MODE == 'signed'
+        uses: actions/upload-artifact@v7
+        with:
+          name: signpath-input-application-${{ github.run_attempt }}
+          path: ${{ env.CARGO_TARGET_DIR }}/release/alumnus.exe
+          if-no-files-found: error
+      - name: Sign Windows application
+        if: runner.os == 'Windows' && env.ALUMNUS_RELEASE_MODE == 'signed'
+        uses: SignPath/github-action-submit-signing-request@a2c5b60d9c75f073142b653c354b632eedce097b # v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          artifact-configuration-slug: ${{ vars.SIGNPATH_APPLICATION_CONFIGURATION_SLUG }}
+          github-artifact-id: ${{ steps.windows-application.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 3600
+          output-artifact-directory: ${{ runner.temp }}/alumnus-signed-application
+      - name: Make Windows installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $inno = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+          $binary = Join-Path $env:CARGO_TARGET_DIR 'release/alumnus.exe'
+          $output = Join-Path $env:GITHUB_WORKSPACE 'dist'
+          $extra = @()
+          if ($env:ALUMNUS_RELEASE_MODE -eq 'signed') {
+            $binary = Join-Path $env:RUNNER_TEMP 'alumnus-signed-application/alumnus.exe'
+            ./packaging/windows/verify-signature.ps1 $binary
+            $output = Join-Path $env:RUNNER_TEMP 'alumnus-installer-input'
+            New-Item -ItemType Directory -Path $output -Force | Out-Null
+            $extra = @('/Falumnus-setup')
+          } elseif ($env:ALUMNUS_RELEASE_MODE -eq 'preview') {
+            $extra = @('/DOutputSuffix=-unsigned')
+          }
+          $arguments = @(
+            "/DVersion=$env:ALUMNUS_VERSION"
+            "/DBinary=$binary"
+            "/DOutput=$output"
+            "/DNotices=$env:RUNNER_TEMP\THIRD-PARTY-LICENSES.txt"
+          )
+          & $inno @arguments @extra packaging/windows/alumnus.iss
+          exit $LASTEXITCODE
+      - name: Upload Windows installer for signing
+        id: windows-installer
+        if: runner.os == 'Windows' && env.ALUMNUS_RELEASE_MODE == 'signed'
+        uses: actions/upload-artifact@v7
+        with:
+          name: signpath-input-installer-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/alumnus-installer-input/alumnus-setup.exe
+          if-no-files-found: error
+      - name: Sign Windows installer
+        if: runner.os == 'Windows' && env.ALUMNUS_RELEASE_MODE == 'signed'
+        uses: SignPath/github-action-submit-signing-request@a2c5b60d9c75f073142b653c354b632eedce097b # v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          artifact-configuration-slug: ${{ vars.SIGNPATH_INSTALLER_CONFIGURATION_SLUG }}
+          github-artifact-id: ${{ steps.windows-installer.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 3600
+          output-artifact-directory: ${{ runner.temp }}/alumnus-signed-installer
+      - name: Verify signed Windows installer
+        if: runner.os == 'Windows' && env.ALUMNUS_RELEASE_MODE == 'signed'
+        shell: pwsh
+        run: |
+          $installer = Join-Path $env:RUNNER_TEMP 'alumnus-signed-installer/alumnus-setup.exe'
+          ./packaging/windows/verify-signature.ps1 $installer
+          Copy-Item -LiteralPath $installer -Destination "dist/Alumnus-$env:ALUMNUS_VERSION-windows-x64-setup.exe"
+      - name: Bundle macOS application
+        if: runner.os == 'macOS' && env.ALUMNUS_RELEASE_MODE == 'preview'
+        shell: bash
+        run: bash packaging/macos/bundle.sh "$ALUMNUS_VERSION" "$CARGO_TARGET_DIR/release/alumnus" dist
+      - name: Sign and notarize macOS application
+        if: runner.os == 'macOS' && env.ALUMNUS_RELEASE_MODE == 'signed'
+        shell: bash
+        env: *macos-signing
+        run: bash packaging/macos/sign-release.sh "$ALUMNUS_VERSION" "$CARGO_TARGET_DIR/release/alumnus" dist
+      - name: Bundle Linux application
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle="$RUNNER_TEMP/alumnus"
+          install -Dm755 "$CARGO_TARGET_DIR/release/alumnus" "$bundle/bin/alumnus"
+          install -Dm644 packaging/linux/alumnus.desktop "$bundle/share/applications/alumnus.desktop"
+          install -Dm644 packaging/icons/alumnus.svg "$bundle/share/icons/hicolor/scalable/apps/alumnus.svg"
+          install -Dm644 packaging/icons/alumnus-256.png "$bundle/share/icons/hicolor/256x256/apps/alumnus.png"
+          install -Dm644 packaging/icons/alumnus-512.png "$bundle/share/icons/hicolor/512x512/apps/alumnus.png"
+          install -Dm644 "$RUNNER_TEMP/THIRD-PARTY-LICENSES.txt" "$bundle/share/doc/alumnus/THIRD-PARTY-LICENSES.txt"
+          install -m 644 LICENSE-MIT LICENSE-APACHE "$bundle/share/doc/alumnus/"
+          tar -czf "dist/Alumnus-$ALUMNUS_VERSION-linux-x64.tar.gz" -C "$RUNNER_TEMP" alumnus
+      - uses: actions/upload-artifact@v7
+        with:
+          name: alumnus-${{ matrix.artifact }}
+          path: dist/
+          if-no-files-found: error
+
+  server:
+    needs: release-info
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: alumnus-ci
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 15
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustc --version
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked -p alumnus-server -- --include-ignored
+        env:
+          DATABASE_URL: postgres://postgres:alumnus-ci@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/postgres
+      - name: Build server image
+        env:
+          VERSION: ${{ needs.release-info.outputs.version }}
+        run: |
+          image="alumnus-server:${VERSION/+/_}"
+          docker build -f crates/alumnus-server/Dockerfile -t "$image" .
+          printf 'SERVER_IMAGE=%s\n' "$image" >> "$GITHUB_ENV"
+      - name: Export server image
+        run: docker save "$SERVER_IMAGE" | gzip > alumnus-server-linux.tar.gz
+      - uses: actions/upload-artifact@v7
+        with:
+          name: alumnus-server-linux
+          path: alumnus-server-linux.tar.gz
+          if-no-files-found: error
+
+  server-image:
+    needs: [release-info, server]
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            platform: linux/amd64
+            arch: amd64
+          - os: ubuntu-24.04-arm
+            platform: linux/arm64
+            arch: arm64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Compute image name
+        id: image
+        shell: bash
+        run: printf 'name=ghcr.io/%s/alumnus-server\n' "${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: crates/alumnus-server/Dockerfile
+          platforms: ${{ matrix.platform }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ needs.release-info.outputs.version }}
+            org.opencontainers.image.licenses=MIT OR Apache-2.0
+          outputs: type=image,name=${{ steps.image.outputs.name }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=server-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=server-${{ matrix.arch }}
+      - name: Export image digest
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/digests
+          digest="${{ steps.build.outputs.digest }}"
+          : "${digest:?Missing image digest}"
+          touch "/tmp/digests/${digest#sha256:}"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: server-digest-${{ matrix.arch }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  windows-features:
+    runs-on: windows-2025
+    strategy:
+      fail-fast: false
+      matrix:
+        flags:
+          - --no-default-features
+          - --no-default-features --features windows-hello
+          - --no-default-features --features fido2
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustc --version
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --locked -p alumnus-desktop ${{ matrix.flags }}
+
+  release:
+    needs: [release-info, desktop, server, server-image, windows-features]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          pattern: alumnus-*
+          path: dist
+          merge-multiple: true
+      - uses: actions/download-artifact@v5
+        with:
+          pattern: server-digest-*
+          path: /tmp/digests
+          merge-multiple: true
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish multi-arch server image
+        env:
+          ALUMNUS_VERSION: ${{ needs.release-info.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/alumnus-server"
+          docker_tag="${ALUMNUS_VERSION/+/_}"
+          tags=(-t "$image:$docker_tag")
+          core="${ALUMNUS_VERSION%%+*}"
+          if [[ "$core" != *-* ]]; then
+            minor="${core%.*}"
+            tags+=(-t "$image:$minor" -t "$image:latest")
+          fi
+          refs=()
+          for file in /tmp/digests/*; do
+            refs+=("$image@sha256:$(basename "$file")")
+          done
+          if [[ "${#refs[@]}" -ne 2 ]]; then
+            printf 'Expected 2 platform digests, found %s\n' "${#refs[@]}" >&2
+            exit 1
+          fi
+          docker buildx imagetools create "${tags[@]}" "${refs[@]}"
+          docker buildx imagetools inspect "$image:$docker_tag"
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ALUMNUS_VERSION: ${{ needs.release-info.outputs.version }}
+          ALUMNUS_RELEASE_MODE: ${{ needs.release-info.outputs.mode }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          flags=()
+          if [[ "${ALUMNUS_VERSION%%+*}" == *-* ]]; then flags+=(--prerelease); fi
+          prefix="Alumnus-$ALUMNUS_VERSION"
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/alumnus-server:${ALUMNUS_VERSION/+/_}"
+          case "$ALUMNUS_RELEASE_MODE" in
+            signed)
+              windows="$prefix-windows-x64-setup.exe"
+              macos="$prefix-macos-arm64.zip"
+              notes="$(printf 'Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/). See the [code signing policy](https://github.com/neodyland/Alumnus#code-signing-policy).\n\nServer container image (`linux/amd64`, `linux/arm64`): `%s`' "$image")"
+              ;;
+            preview)
+              windows="$prefix-windows-x64-unsigned-setup.exe"
+              macos="$prefix-macos-arm64-development.zip"
+              notes="$(printf 'The Windows installer is unsigned. The macOS app uses ad hoc signing and has not been notarized.\n\nServer container image (`linux/amd64`, `linux/arm64`): `%s`' "$image")"
+              ;;
+            *) printf 'Invalid release mode.\n' >&2; exit 1 ;;
+          esac
+          assets=("$windows" "$macos" "$prefix-linux-x64.tar.gz" alumnus-server-linux.tar.gz)
+          for asset in "${assets[@]}"; do
+            if [[ ! -s $asset ]]; then printf 'Missing release asset: %s\n' "$asset" >&2; exit 1; fi
+          done
+          sha256sum -- "${assets[@]}" > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --generate-notes --notes "$notes" "${flags[@]}" -- "${assets[@]}" SHA256SUMS

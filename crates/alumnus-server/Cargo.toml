@@ -1,0 +1,36 @@
+[package]
+name = "alumnus-server"
+version.workspace = true
+description = "Vault synchronization server for Alumnus"
+repository.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+alumnus-sync-protocol.workspace = true
+argon2.workspace = true
+axum = { workspace = true, features = ["http1", "json", "matched-path", "query", "tokio"] }
+base64.workspace = true
+jsonwebtoken.workspace = true
+rand.workspace = true
+reqwest = { workspace = true, features = ["rustls"] }
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sqlx = { workspace = true, features = ["json", "macros", "migrate", "postgres", "tls-rustls-aws-lc-rs", "uuid"] }
+subtle.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tracing.workspace = true
+tracing-subscriber = { workspace = true, features = ["env-filter"] }
+uuid.workspace = true
+zeroize = { workspace = true, features = ["serde"] }
+
+[dev-dependencies]
+alumnus-client-core = { workspace = true, features = ["test-support"] }
+axum-server.workspace = true
+rcgen.workspace = true
+rsa.workspace = true

@@ -1,0 +1,15 @@
+THIRD-PARTY LICENSES
+
+{{#each licenses}}
+{{name}} ({{id}})
+{{#each used_by}}
+{{#if crate.source}}
+  {{crate.name}} {{crate.version}} - https://crates.io/crates/{{crate.name}}/{{crate.version}}
+{{else}}
+  {{crate.name}} {{crate.version}} - this workspace
+{{/if}}
+{{/each}}
+
+{{{text}}}
+
+{{/each}}

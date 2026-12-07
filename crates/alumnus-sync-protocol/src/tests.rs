@@ -1,0 +1,231 @@
+use super::*;
+
+#[test]
+fn group_settings_inherit_each_field_from_the_nearest_ancestor() {
+    let parent = Uuid::new_v4();
+    let child = Uuid::new_v4();
+    let jump = Uuid::new_v4();
+    let groups = [
+        Document::Group {
+            id: parent,
+            name: "Parent".into(),
+            parent_id: None,
+            settings: GroupSettings {
+                port: Some(2222),
+                theme: Some(TerminalTheme::Forest),
+                jump_hosts: Some(vec![jump]),
+                ..Default::default()
+            },
+        },
+        Document::Group {
+            id: child,
+            name: "Child".into(),
+            parent_id: Some(parent),
+            settings: GroupSettings {
+                port: Some(22),
+                jump_hosts: Some(Vec::new()),
+                ..Default::default()
+            },
+        },
+    ];
+    let settings = inherited_group_settings(&groups, Some(child));
+    assert_eq!(settings.port, Some(22));
+    assert_eq!(settings.theme, Some(TerminalTheme::Forest));
+    assert_eq!(settings.jump_hosts, Some(Vec::new()));
+}
+
+fn profile(host: &str, port: u16) -> Document {
+    Document::Profile {
+        id: Uuid::new_v4(),
+        name: "開発環境".into(),
+        host: host.into(),
+        port: Some(port),
+        username: "developer".into(),
+        group_id: None,
+        backspace: None,
+        terminal: Default::default(),
+        proxy: None,
+        tags: Vec::new(),
+        jump_hosts: None,
+        use_host_defaults: false,
+        use_host_credentials: false,
+        prefer_group_credentials: false,
+    }
+}
+
+#[test]
+fn host_documents_distinguish_inherited_and_explicit_terminal_settings() {
+    let mut json = serde_json::json!({
+        "kind": "profile",
+        "id": Uuid::new_v4(),
+        "name": "Example",
+        "host": "example.test",
+        "port": 22,
+        "username": "",
+        "group_id": null,
+    });
+    let default: Document = serde_json::from_value(json.clone()).unwrap();
+    assert!(matches!(
+        default,
+        Document::Profile {
+            backspace: None,
+            terminal: TerminalSettings {
+                encoding: None,
+                theme: None,
+                startup_snippet: None,
+                ref environment,
+                mosh: false,
+            },
+            ref tags,
+            ..
+        } if tags.is_empty() && environment.is_empty()
+    ));
+    assert_eq!(serde_json::to_value(default).unwrap(), json);
+
+    json["backspace"] = serde_json::json!("control_h");
+    let snippet = Uuid::new_v4();
+    json["terminal"] = serde_json::json!({
+        "encoding": "shift_jis",
+        "theme": "dark",
+        "startup_snippet": snippet,
+        "environment": [{"name": "LC_TIME", "value": "C "}],
+        "mosh": true,
+    });
+    let customized: Document = serde_json::from_value(json.clone()).unwrap();
+    assert!(matches!(
+        customized,
+        Document::Profile {
+            backspace: Some(BackspaceMode::ControlH),
+            terminal: TerminalSettings {
+                encoding: Some(TerminalEncoding::ShiftJis),
+                theme: Some(TerminalTheme::Dark),
+                startup_snippet: Some(id),
+                ref environment,
+                mosh: true,
+            },
+            ..
+        } if id == snippet && environment == &[EnvironmentVariable {
+            name: "LC_TIME".into(),
+            value: "C ".into(),
+        }]
+    ));
+    customized.validate().unwrap();
+    assert_eq!(serde_json::to_value(customized).unwrap(), json);
+
+    json["terminal"]["environment"] = serde_json::json!([
+        {"name": "LC_TIME", "value": ""},
+        {"name": "LC_TIME", "value": "C"},
+    ]);
+    let duplicate: Document = serde_json::from_value(json.clone()).unwrap();
+    assert_eq!(duplicate.validate(), Err(InvalidField::Environment));
+
+    json["backspace"] = serde_json::json!("default");
+    json["terminal"] = serde_json::json!({"encoding": "utf8"});
+    let explicit: Document = serde_json::from_value(json.clone()).unwrap();
+    assert!(matches!(
+        explicit,
+        Document::Profile {
+            backspace: Some(BackspaceMode::Default),
+            terminal: TerminalSettings {
+                encoding: Some(TerminalEncoding::Utf8),
+                theme: None,
+                startup_snippet: None,
+                ..
+            },
+            ..
+        }
+    ));
+    assert_eq!(serde_json::to_value(explicit).unwrap(), json);
+}
+
+#[test]
+fn jump_host_order_round_trips_and_rejects_repeated_hosts() {
+    let mut document = profile("example.test", 22);
+    let destination = document.key().id;
+    let first = Uuid::new_v4();
+    let second = Uuid::new_v4();
+    let Document::Profile { jump_hosts, .. } = &mut document else {
+        unreachable!()
+    };
+    *jump_hosts = Some(vec![first, second]);
+    assert!(document.validate().is_ok());
+    let json = serde_json::to_value(&document).unwrap();
+    assert_eq!(json["jump_hosts"], serde_json::json!([first, second]));
+    assert_eq!(serde_json::from_value::<Document>(json).unwrap(), document);
+    for invalid in [first, destination] {
+        let mut invalid_chain = document.clone();
+        let Document::Profile { jump_hosts, .. } = &mut invalid_chain else {
+            unreachable!()
+        };
+        jump_hosts.as_mut().unwrap().push(invalid);
+        assert_eq!(invalid_chain.validate(), Err(InvalidField::JumpHosts));
+    }
+}
+
+#[test]
+fn distinguishes_inherited_routes_from_explicit_direct_connections() {
+    let mut document = profile("example.test", 22);
+    let inherited = serde_json::to_value(&document).unwrap();
+    assert!(inherited.get("jump_hosts").is_none());
+    assert_eq!(
+        serde_json::from_value::<Document>(inherited).unwrap(),
+        document
+    );
+
+    let Document::Profile { jump_hosts, .. } = &mut document else {
+        unreachable!()
+    };
+    *jump_hosts = Some(Vec::new());
+    let direct = serde_json::to_value(&document).unwrap();
+    assert_eq!(direct["jump_hosts"], serde_json::json!([]));
+    assert_eq!(
+        serde_json::from_value::<Document>(direct).unwrap(),
+        document
+    );
+}
+
+#[test]
+fn tags_round_trip_and_reject_duplicates_or_invalid_values() {
+    let mut document = profile("example.test", 22);
+    let Document::Profile { tags, .. } = &mut document else {
+        unreachable!()
+    };
+    tags.extend(["Production".into(), "本番".into()]);
+    assert_eq!(document.validate(), Ok(()));
+    let decoded: Document =
+        serde_json::from_value(serde_json::to_value(&document).unwrap()).unwrap();
+    assert_eq!(decoded, document);
+
+    let Document::Profile { tags, .. } = &mut document else {
+        unreachable!()
+    };
+    tags.push("production".into());
+    assert_eq!(document.validate(), Err(InvalidField::Tags));
+    assert!(!valid_tag(" leading space"));
+    assert!(!valid_tag("has\nnewline"));
+    assert!(!valid_tag(&"a".repeat(65)));
+}
+
+#[test]
+fn accepts_ipv6_and_non_ascii_display_names() {
+    assert_eq!(profile("2001:db8::1", 2200).validate(), Ok(()));
+}
+
+#[test]
+fn accepts_a_profile_without_an_ssh_username() {
+    let mut document = profile("example.test", 22);
+    let Document::Profile { username, .. } = &mut document else {
+        unreachable!()
+    };
+    username.clear();
+    assert_eq!(document.validate(), Ok(()));
+}
+
+#[test]
+fn rejects_invalid_connection_fields() {
+    assert_eq!(profile("dev host", 22).validate(), Err(InvalidField::Host));
+    assert_eq!(
+        profile("example.test", 0).validate(),
+        Err(InvalidField::Port)
+    );
+}

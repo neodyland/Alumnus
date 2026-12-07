@@ -1,0 +1,48 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: alumnus
+      POSTGRES_USER: alumnus
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "alumnus", "-d", "alumnus"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+      start_period: 10s
+
+  alumnus-server:
+    image: "${ALUMNUS_SERVER_IMAGE:-ghcr.io/neodyland/alumnus-server:latest}"
+    build:
+      context: .
+      dockerfile: crates/alumnus-server/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: "postgres://alumnus:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/alumnus"
+      RUST_LOG: "${RUST_LOG:-info}"
+      ALUMNUS_ADMIN_TOKEN: "${ALUMNUS_ADMIN_TOKEN:-}"
+      ALUMNUS_TRUSTED_PROXY_IP: "${ALUMNUS_TRUSTED_PROXY_IP:-}"
+      ALUMNUS_OIDC_ISSUER: "${ALUMNUS_OIDC_ISSUER:-}"
+      ALUMNUS_OIDC_JWKS_URL: "${ALUMNUS_OIDC_JWKS_URL:-}"
+      ALUMNUS_OIDC_AUDIENCE: "${ALUMNUS_OIDC_AUDIENCE:-alumnus-sync}"
+      ALUMNUS_OIDC_CLIENT_ID: "${ALUMNUS_OIDC_CLIENT_ID:-}"
+      ALUMNUS_OIDC_SCOPES: "${ALUMNUS_OIDC_SCOPES:-}"
+      ALUMNUS_OIDC_AUDIENCE_PARAM: "${ALUMNUS_OIDC_AUDIENCE_PARAM:-}"
+      ALUMNUS_OIDC_RESOURCE: "${ALUMNUS_OIDC_RESOURCE:-}"
+      ALUMNUS_CURSOR_SECRET: "${ALUMNUS_CURSOR_SECRET:?Set ALUMNUS_CURSOR_SECRET in .env}"
+      ALUMNUS_SYNC_GENERATION: "${ALUMNUS_SYNC_GENERATION:?Set ALUMNUS_SYNC_GENERATION in .env}"
+    ports:
+      - "127.0.0.1:${ALUMNUS_PORT:-8080}:8080"
+    volumes:
+      - oidc-data:/var/lib/alumnus
+
+volumes:
+  postgres-data:
+  oidc-data:

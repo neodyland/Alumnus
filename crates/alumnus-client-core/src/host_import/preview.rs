@@ -1,0 +1,229 @@
+use super::*;
+
+pub(super) const MAX_FILE_BYTES: usize = 8 * 1024 * 1024;
+pub(super) const MAX_DOCUMENTS: usize = alumnus_sync_protocol::MAX_VAULT_RECORDS;
+pub(super) const MAX_GROUP_DEPTH: usize = 32;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Format {
+    Putty,
+    MobaXterm,
+    Csv,
+    SecureCrt,
+    SshConfig,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("Could not read the selected file")]
+    Read(#[from] std::io::Error),
+    #[error("The file exceeds 8 MiB")]
+    FileTooLarge,
+    #[error("The file contains more than 1,024 hosts and groups")]
+    TooManyRecords,
+    #[error("The file could not be read in the selected format")]
+    Format,
+}
+
+#[derive(Clone)]
+pub struct Preview {
+    pub(super) documents: Vec<Document>,
+    pub(super) groups: HashMap<(Option<Uuid>, String), Uuid>,
+    pub skipped: usize,
+    pub hosts: usize,
+}
+
+impl Preview {
+    pub fn groups(&self) -> usize {
+        self.groups.len()
+    }
+
+    pub fn documents(&self) -> &[Document] {
+        &self.documents
+    }
+}
+
+pub fn read(path: &Path, format: Format) -> Result<Preview, Error> {
+    let bytes = crate::file_import::read(path, MAX_FILE_BYTES).map_err(|error| match error {
+        crate::file_import::Error::Io(error) => Error::from(error),
+        crate::file_import::Error::NotFile => Error::Format,
+        crate::file_import::Error::TooLarge => Error::FileTooLarge,
+    })?;
+    let fallback = if matches!(
+        format,
+        Format::Putty | Format::MobaXterm | Format::SecureCrt
+    ) {
+        encoding_rs::WINDOWS_1252
+    } else {
+        encoding_rs::UTF_8
+    };
+    let encoding = if encoding_rs::Encoding::for_bom(&bytes).is_some()
+        || std::str::from_utf8(&bytes).is_err()
+    {
+        fallback
+    } else {
+        encoding_rs::UTF_8
+    };
+    let (content, _, errors) = encoding.decode(&bytes);
+    if errors || content.contains('\0') {
+        return Err(Error::Format);
+    }
+    parse(&content, format)
+}
+
+pub(super) fn parse(text: &str, format: Format) -> Result<Preview, Error> {
+    let mut preview = Preview {
+        documents: Vec::new(),
+        groups: HashMap::new(),
+        skipped: 0,
+        hosts: 0,
+    };
+    match format {
+        Format::Putty => formats::putty(text, &mut preview)?,
+        Format::MobaXterm => formats::moba(text, &mut preview)?,
+        Format::Csv => formats::csv(text, &mut preview)?,
+        Format::SecureCrt => formats::secure_crt(text, &mut preview)?,
+        Format::SshConfig => ssh_config::parse(text, &mut preview)?,
+    }
+    Ok(preview)
+}
+
+pub(crate) fn validate_import(documents: &[Document]) -> Result<(), InvalidField> {
+    let mut keys = std::collections::HashSet::new();
+    for document in documents {
+        let key = document.key();
+        if !matches!(key.kind, EntityKind::Group | EntityKind::Profile)
+            || !keys.insert(key)
+            || document.parent_group().is_some_and(|id| {
+                !keys.contains(&alumnus_sync_protocol::EntityKey {
+                    kind: EntityKind::Group,
+                    id,
+                })
+            })
+        {
+            return Err(InvalidField::ParentGroup);
+        }
+        document.validate()?;
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+pub(super) struct Host<'a> {
+    pub(super) name: &'a str,
+    pub(super) address: &'a str,
+    pub(super) username: &'a str,
+    pub(super) port: Option<u16>,
+    pub(super) tags: Vec<String>,
+}
+
+impl Preview {
+    pub(super) fn push(&mut self, document: Document) -> Result<(), Error> {
+        if self.documents.len() == MAX_DOCUMENTS {
+            return Err(Error::TooManyRecords);
+        }
+        self.documents.push(document);
+        Ok(())
+    }
+
+    pub(super) fn group(&mut self, path: &[&str]) -> Result<Option<Uuid>, Error> {
+        let path: Vec<_> = path
+            .iter()
+            .map(|part| part.trim())
+            .filter(|part| !part.is_empty())
+            .collect();
+        if path.len() > MAX_GROUP_DEPTH
+            || path
+                .iter()
+                .any(|name| name.len() > 200 || name.chars().any(char::is_control))
+        {
+            self.skipped += 1;
+            return Ok(None);
+        }
+        let mut parent = None;
+        for name in path {
+            let key = (parent, name.to_owned());
+            let id = if let Some(&id) = self.groups.get(&key) {
+                id
+            } else {
+                let id = Uuid::new_v4();
+                self.push(Document::Group {
+                    id,
+                    name: name.to_owned(),
+                    parent_id: parent,
+                    settings: Default::default(),
+                })?;
+                self.groups.insert(key, id);
+                id
+            };
+            parent = Some(id);
+        }
+        Ok(parent)
+    }
+
+    pub(super) fn host(&mut self, source: Host<'_>, group: &[&str]) -> Result<(), Error> {
+        let Some(port) = source.port else {
+            self.skipped += 1;
+            return Ok(());
+        };
+        let address = source.address.trim();
+        let address = address
+            .strip_prefix('[')
+            .and_then(|address| address.strip_suffix(']'))
+            .unwrap_or(address);
+        let name = source.name.trim();
+        let mut tags = Vec::new();
+        let mut seen_tags = std::collections::HashSet::new();
+        for tag in source.tags {
+            if valid_tag(&tag) && seen_tags.insert(tag.to_lowercase()) {
+                tags.push(tag);
+                if tags.len() == alumnus_sync_protocol::MAX_HOST_TAGS {
+                    break;
+                }
+            }
+        }
+        let mut document = Document::Profile {
+            id: Uuid::new_v4(),
+            name: if name.is_empty() { address } else { name }.to_owned(),
+            host: address.to_owned(),
+            port: Some(port),
+            username: source.username.trim().to_owned(),
+            group_id: None,
+            backspace: None,
+            terminal: Default::default(),
+            proxy: None,
+            tags,
+            jump_hosts: None,
+            use_host_defaults: false,
+            use_host_credentials: false,
+            prefer_group_credentials: false,
+        };
+        if document.validate().is_err() {
+            self.skipped += 1;
+            return Ok(());
+        }
+        let skipped = self.skipped;
+        let parent = self.group(group)?;
+        if self.skipped != skipped {
+            return Ok(());
+        }
+        document.set_parent_group(parent);
+        self.push(document)?;
+        self.hosts += 1;
+        Ok(())
+    }
+}
+
+pub(super) fn port(value: &str) -> Option<u16> {
+    match value.trim() {
+        "" => Some(DEFAULT_PORT),
+        value => value.parse().ok().filter(|&value| value != 0),
+    }
+}
+
+pub(super) fn is_ssh(value: &str) -> bool {
+    matches!(
+        value.to_ascii_lowercase().as_str(),
+        "" | "ssh" | "ssh1" | "ssh2"
+    )
+}

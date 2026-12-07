@@ -1,0 +1,299 @@
+<div align="center">
+  <img src="packaging/icons/alumnus.svg" alt="Alumnus" width="84" height="84" />
+  <h1>Alumnus</h1>
+  <p><strong>A native, GPU-accelerated SSH workspace with self-hosted encrypted sync.</strong></p>
+  <p>Written in Rust for Windows, macOS, and Linux.</p>
+  <p>
+    <a href="https://github.com/neodyland/Alumnus/releases">Releases</a> &middot;
+    <a href="#quick-start">Quick Start</a> &middot;
+    <a href="#self-hosted-sync">Self-Hosted Sync</a> &middot;
+    <a href="#security">Security</a> &middot;
+    <a href="DESIGN.md">Design Doc</a>
+  </p>
+</div>
+
+---
+
+Most day-to-day server work still gets split across an SSH config file, a separate SFTP client, ad hoc port-forwarding commands, and a password manager. Alumnus puts the whole workflow into one native desktop app without Electron or mandatory cloud accounts.
+
+Everything starts local on SQLite and your OS credential store. When you want multi-device sync or shared team inventory, you can point the app at your own PostgreSQL-backed sync server with client-side encrypted Personal Vaults and role-based Team Vaults.
+
+## What is inside
+
+| Area | Capabilities |
+| --- | --- |
+| Hosts & Groups | Nested groups with inherited defaults, OS detection badges, host chaining (up to 8 jump hosts), HTTP/SOCKS5 proxies, SSH agent forwarding, tags, and import from OpenSSH config, CSV, PuTTY, SecureCRT, and MobaXterm. |
+| Sessions | GPU-rendered SSH terminal, Mosh (direct UDP), local shell, serial console, and local, remote, or dynamic port forwarding bound to saved hosts. |
+| Dual-Pane SFTP | Local-to-remote and remote-to-remote drag-and-drop transfers, live progress with cancellation, permissions editing, and local working-copy editing with atomic-save detection and one-click upload. |
+| Keychain & Passkeys | Generate or import Ed25519, ECDSA, and RSA keys, share Identities across hosts, manage Known Hosts, and authenticate with Windows Hello or FIDO2 WebAuthn hardware keys. |
+| Snippets | Save command snippets and packages in Local, Personal, or Team Vaults, run them against target hosts, and review shared commands before execution. |
+| Workspace | Quick-connect launcher (`+`) with `ssh user@host -p 2222` parsing, light and dark themes, custom UI and terminal fonts, configurable shortcuts, reduced-motion support, and an in-app log viewer. |
+
+---
+
+## Quick Start
+
+### Install a release
+
+Prebuilt packages and `SHA256SUMS` are attached to every [GitHub Release](https://github.com/neodyland/Alumnus/releases).
+
+| Platform | Artifact |
+| --- | --- |
+| Windows (x64) | `Alumnus-<version>-windows-x64-setup.exe` |
+| macOS (Apple Silicon, macOS 15+) | `Alumnus-<version>-macos-arm64.zip` |
+| Linux (x64) | `Alumnus-<version>-linux-x64.tar.gz` |
+
+Preview builds ship with `-unsigned-setup.exe` on Windows and `-development.zip` (ad hoc signed) on macOS. Windows Smart App Control may block unsigned builds, and macOS testers can allow a trusted preview under **Privacy & Security -> Open Anyway** ([Microsoft Smart App Control](https://support.microsoft.com/en-us/windows/security/threat-malware-protection/smart-app-control-frequently-asked-questions), [Apple Gatekeeper](https://support.apple.com/en-us/102445)).
+
+### Build from source
+
+Install Rust with [rustup](https://rustup.rs/). The toolchain version is pinned in [rust-toolchain.toml](rust-toolchain.toml). Windows requires the Visual Studio C++ build tools and Windows SDK, macOS requires Xcode on macOS 15 or newer, and Linux requires a working X11 or Wayland graphics stack plus the apt build libraries listed in [ci.yml](.github/workflows/ci.yml).
+
+```sh
+cargo run --locked -p alumnus-desktop
+cargo test --locked --workspace
+```
+
+Both `alumnus` and `alumnus-server` accept `--version`. Set `ALUMNUS_DATA_DIR` to point the desktop app at a different SQLite data directory.
+
+<details>
+<summary>Linux tarball setup, application launcher, and Debian 12 Mesa note</summary>
+
+Extract the tarball and run `./alumnus/bin/alumnus`. On a minimal Ubuntu 24.04 system, install `libssl3t64`, `libxcb1`, `libxkbcommon0`, `libxkbcommon-x11-0`, and `libvulkan1` alongside a Vulkan driver for your GPU. Saving credentials on Linux requires an active Secret Service provider in the desktop session.
+
+To add Alumnus to your desktop launcher, run the following from the directory containing the extracted `alumnus` folder:
+
+```sh
+data_dir="${XDG_DATA_HOME:-$HOME/.local/share}"
+mkdir -p "${HOME}/.local/bin"
+ln -s "$(pwd -P)/alumnus/bin/alumnus" "${HOME}/.local/bin/alumnus"
+install -Dm644 alumnus/share/applications/alumnus.desktop "$data_dir/applications/alumnus.desktop"
+cp -R alumnus/share/icons "$data_dir/"
+```
+
+Keep `~/.local/bin` on your desktop session's `PATH` and leave the extracted directory in place so **Settings -> About** can open the bundled license notices.
+
+On Debian 12 with X11 and Mesa 22.3's software Vulkan driver, the window can render black. Upgrading to Mesa 25.0 from `bookworm-backports` fixes it; as a per-launch workaround, `VK_DRIVER_FILES=/dev/null ./alumnus/bin/alumnus` lets Alumnus use OpenGL when available.
+
+</details>
+
+<details>
+<summary>Desktop feature notes (FIDO2, Host Chaining, Mosh, SFTP, Known Hosts)</summary>
+
+#### Windows Hello and FIDO2
+
+Both features are enabled by default on Windows. Pass `--no-default-features` with `--features windows-hello` or `--features fido2` to build either one alone. Choose **FIDO2** in **Keychain** to create an OpenSSH WebAuthn ECDSA security key through the Windows passkey picker, then run **Export to host** to install the public key. Third-party Windows passkey providers may appear only for executables with a trusted Authenticode signature. New keys register under relying party `alumnus.neody.land`, while existing `alumnus.localhost` keys remain supported.
+
+#### Host Chaining
+
+Open a host's details, expand **Show more**, and select **Host Chaining** to add up to 8 jump hosts from the same storage location. Alumnus verifies host keys and authenticates independently at each hop, and each intermediate server must allow SSH TCP forwarding.
+
+#### Mosh
+
+Enable **Show more -> Mosh** on a host with `mosh-client` on your desktop `PATH` (for Windows, see [mosh-rs](https://github.com/Arunjay4213/mosh-rs)) and `mosh-server` installed on the destination. Mosh authenticates over SSH and then communicates over direct UDP (typically ports `60000-61000`) using UTF-8 ([Mosh documentation](https://mosh.org/)).
+
+#### SFTP file editing
+
+Opening a remote file creates a local working copy. When you save changes in an external editor, the bottom bar prompts you to confirm **UPLOAD** and replaces the remote file atomically (requires the server's `posix-rename@openssh.com` extension).
+
+#### Known Hosts and migrations
+
+Open **Known Hosts** to inspect trusted keys, import OpenSSH `known_hosts` files (matching hashed entries against saved addresses), clear keys to force re-verification, or right-click an entry and choose **Convert to Host**. The desktop applies numbered SQLite migrations on startup; if an incompatible development database fails to migrate, set `ALUMNUS_DATA_DIR` to a fresh directory.
+
+</details>
+
+---
+
+## Self-Hosted Sync
+
+The optional sync service (`alumnus-server`) is a single Rust binary backed by PostgreSQL. It supports administrator-created local accounts, OpenID Connect (PKCE `S256`), or both together.
+
+Multi-architecture images (`linux/amd64` and `linux/arm64`) are published to GitHub Container Registry on every tagged release:
+
+```sh
+docker pull ghcr.io/neodyland/alumnus-server:latest
+```
+
+### Deploy with Docker Compose
+
+Copy the example files from the repository root:
+
+```sh
+cp compose.yml.example compose.yml
+cp .env.example .env
+```
+
+Generate `POSTGRES_PASSWORD`, `ALUMNUS_CURSOR_SECRET`, `ALUMNUS_ADMIN_TOKEN`, and `ALUMNUS_SYNC_GENERATION` once and paste them into `.env`. Keep those values intact across container updates.
+
+```sh
+printf 'POSTGRES_PASSWORD=%s\nALUMNUS_CURSOR_SECRET=%s\nALUMNUS_ADMIN_TOKEN=%s\nALUMNUS_SYNC_GENERATION=%s\n' \
+  "$(openssl rand -hex 32)" \
+  "$(openssl rand -base64 32)" \
+  "$(openssl rand -base64 32)" \
+  "$(uuidgen)"
+```
+
+<details>
+<summary>PowerShell secret generator</summary>
+
+```powershell
+$rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+$bytes = New-Object byte[] 32
+$rng.GetBytes($bytes)
+"POSTGRES_PASSWORD=$([BitConverter]::ToString($bytes).Replace('-', ''))"
+$rng.GetBytes($bytes)
+"ALUMNUS_CURSOR_SECRET=$([Convert]::ToBase64String($bytes))"
+$rng.GetBytes($bytes)
+"ALUMNUS_ADMIN_TOKEN=$([Convert]::ToBase64String($bytes))"
+$rng.Dispose()
+"ALUMNUS_SYNC_GENERATION=$([guid]::NewGuid())"
+```
+
+</details>
+
+Start PostgreSQL and the sync API (add `--build` if you want to build locally from source instead of pulling from GHCR):
+
+```sh
+docker compose up -d
+```
+
+Open `http://127.0.0.1:8080/` on the server (or tunnel it with `ssh -L 8080:127.0.0.1:8080 user@server`) and unlock the admin console with `ALUMNUS_ADMIN_TOKEN` to create local users, disable or re-enable accounts, or configure OpenID Connect.
+
+Publish the API behind an HTTPS reverse proxy, keeping `/` and `/admin/*` restricted to your management network on public hosts:
+
+```caddyfile
+sync.example.com {
+    reverse_proxy 127.0.0.1:8080
+}
+```
+
+In the desktop app, open **Cloud sync**, enter `https://sync.example.com`, sign in, and unlock your **Personal Vault** with a recovery passphrase or recovery key.
+
+### Upgrades and compatibility
+
+The desktop app and sync server ship in lockstep under the same `vX.Y.Z` tag. Stable releases publish `:X.Y.Z`, `:X.Y`, and `:latest` to `ghcr.io/neodyland/alumnus-server` (replacing SemVer `+` metadata with `_`), while prereleases publish only `:X.Y.Z-prerelease` without moving `:X.Y` or `:latest`. Air-gapped deployments can also load the `alumnus-server-linux.tar.gz` archive attached to each GitHub Release.
+
+Always update `alumnus-server` before updating desktop clients (`docker compose pull && docker compose up -d`). Releases within the same minor series (`0.1.x`) stay protocol-compatible, and SQLx migrations are append-only LF files.
+
+<details>
+<summary>OpenID Connect (Keycloak, Pocket ID) and Team Vault API</summary>
+
+Register a public native OIDC client with authorization code flow, PKCE `S256`, refresh tokens, and dynamic loopback ports for `http://127.0.0.1:<port>/callback`. Configure the provider to issue RS256 JWT access tokens for a dedicated sync API audience such as `alumnus-sync` using the same `sub` claim as the ID token.
+
+In Keycloak, add `http://127.0.0.1/callback` as a valid redirect URI, enable Standard Flow with PKCE `S256`, and attach an audience mapper for the sync API audience.
+
+In Pocket ID, enable **Public client** and **PKCE**, add `http://127.0.0.1/callback`, create an API under **Administration -> APIs** (for example `https://sync.example.com`), grant **User-delegated access** to the client, and enter the resource URI without a trailing slash in both **Sync API audience** and **API resource** inside the Alumnus console ([callback wildcards](https://pocket-id.org/docs/advanced/callback-url-wildcards), [API setup](https://pocket-id.org/docs/guides/apis)).
+
+Team Vault owners can issue 7-day one-time invite links for `editor` or `viewer` roles, which recipients paste into **Cloud sync**. Members always connect using their own credentials; shared Team Vault host and group records are readable by the sync server. Owners can manage membership programmatically with `GET /v1/vaults/{vault}/members`, `PUT /v1/vaults/{vault}/members/{member}`, `DELETE /v1/vaults/{vault}/members/{member}`, and `DELETE /v1/vaults/{vault}/invites`. Server administrators can disable users from the console's **Disable / Enable** buttons or via `PUT /admin/users/{id}/disabled` with `{"disabled":true}`.
+
+</details>
+
+<details>
+<summary>Environment variables, database backups, and PostgreSQL integration tests</summary>
+
+| Variable | Description |
+| --- | --- |
+| `DATABASE_URL` | PostgreSQL connection URL (add `sslmode=verify-full` and a trusted CA for remote servers) |
+| `ALUMNUS_CURSOR_SECRET` | At least 32 random bytes encoded as standard Base64 |
+| `ALUMNUS_SYNC_GENERATION` | UUID shared across all server instances using the same database |
+| `ALUMNUS_ADMIN_TOKEN` | Administrator key (at least 32 characters) enabling the web console at `/` |
+| `ALUMNUS_ADMIN_CONFIG` | Saved OIDC config file (defaults to `alumnus-oidc.json` or `/var/lib/alumnus/oidc.json` in the container; overrides OIDC env vars) |
+| `ALUMNUS_LISTEN` | Bind address (defaults to `127.0.0.1:8080` for the binary and `0.0.0.0:8080` in the container) |
+| `ALUMNUS_TRUSTED_PROXY_IP` | Reverse proxy peer IP used to read `X-Forwarded-For` for per-client rate limiting |
+| `ALUMNUS_OIDC_ISSUER` | Exact HTTPS issuer URL for access tokens |
+| `ALUMNUS_OIDC_AUDIENCE` | Dedicated sync API audience, distinct from the desktop client ID |
+| `ALUMNUS_OIDC_CLIENT_ID` | Public desktop OIDC client ID |
+| `ALUMNUS_OIDC_JWKS_URL` | Optional HTTPS JWKS URL override (auto-discovered when omitted) |
+| `ALUMNUS_OIDC_SCOPES` | Optional space-separated extra scopes |
+| `ALUMNUS_OIDC_AUDIENCE_PARAM` | Optional provider-specific `audience` request parameter |
+| `ALUMNUS_OIDC_RESOURCE` | Optional RFC 8707 resource URI |
+| `RUST_LOG` | Server log filter (defaults to `info`) |
+| `ALUMNUS_SERVER_IMAGE` | Optional Docker Compose image override (for example `ghcr.io/neodyland/alumnus-server:0.1.0`) |
+| `ALUMNUS_PORT` | Host loopback port mapped by Docker Compose (defaults to `8080`) |
+
+Process and database health checks are exposed at `/health/live` and `/health/ready`.
+
+Back up and restore with matching PostgreSQL major-version tools:
+
+```sh
+pg_dump --format=custom --file=alumnus.dump "$DATABASE_URL"
+
+pg_restore --exit-on-error --no-owner --no-privileges \
+  --dbname="$RESTORE_DATABASE_URL" alumnus.dump
+```
+
+After a restore, assign a freshly generated `ALUMNUS_SYNC_GENERATION` UUID across all server instances before reopening traffic so clients fetch a fresh snapshot and reconcile pending local edits.
+
+Run the PostgreSQL integration suite against a test instance whose role can create temporary databases:
+
+```sh
+DATABASE_URL=postgres://postgres:password@127.0.0.1:5432/postgres \
+  cargo test --locked -p alumnus-server -- --include-ignored
+```
+
+</details>
+
+---
+
+## Security
+
+Alumnus verifies every SSH server's host key before using saved credentials or prompting for secrets. Private keys, saved passphrases, and vault keys are encrypted on the device with wrapping keys stored in the OS credential store (Windows Credential Manager, macOS Keychain, or Linux Secret Service).
+
+Personal Vault hosts, groups, SSH keys, and identities are encrypted client-side before leaving the desktop. On the wire, the server uses Rustls with AWS-LC for OIDC and PostgreSQL TLS (preferring hybrid post-quantum TLS 1.3 `X25519MLKEM768` when supported by the peer), Argon2id for key derivation, and constant-time comparisons for secrets. Untrusted remote filenames and error strings are stripped of terminal control and Unicode BiDi characters before display, and SFTP downloads default to strict local permissions (`0o600` on Unix, Mark-of-the-Web on Windows).
+
+Full architecture and protocol details are documented in [DESIGN.md](DESIGN.md).
+
+---
+
+## Releases & Packaging
+
+Continuous integration runs in [ci.yml](.github/workflows/ci.yml) on branch pushes and pull requests. Tagged releases are handled separately by [release.yml](.github/workflows/release.yml): bump the workspace version in [Cargo.toml](Cargo.toml), push a matching tag such as `v0.1.0`, and GitHub Actions will build and verify all desktop packages, publish the multi-arch container image to GHCR, and create the GitHub Release with `SHA256SUMS`.
+
+To publish an unsigned preview prerelease, set the Actions variable `ALUMNUS_UNSIGNED_PRERELEASE_TAG` to the exact prerelease tag (such as `v0.1.0-beta.1`) before pushing. Keep the Windows Installer `AppId` (`42B21C94-6DE4-4D2B-B7E5-9CC8A5E4A3E4`), macOS bundle ID (`app.alumnus.desktop`), and WebAuthn relying party (`alumnus.neody.land`) unchanged across releases. Every desktop package and server container ships a target-specific `THIRD-PARTY-LICENSES.txt` generated with `cargo-about 0.9.3` and [packaging/licenses.sh](packaging/licenses.sh).
+
+<details>
+<summary>Windows SignPath setup, macOS notarization secrets, and local macOS packaging</summary>
+
+Connect the repository to the [SignPath GitHub Actions integration](https://docs.signpath.io/trusted-build-systems/github) and create two ZIP artifact configurations signing the PE file at the archive root: `alumnus.exe` for the application and `alumnus-setup.exe` for the installer, both under a timestamped Authenticode production policy ([configuration examples](https://docs.signpath.io/artifact-configuration/examples)).
+
+| GitHub Actions setting | Value |
+| --- | --- |
+| Secret `SIGNPATH_API_TOKEN` | Submitter API token authorized for the production policy |
+| Variable `SIGNPATH_ORGANIZATION_ID` | SignPath organization ID |
+| Variable `SIGNPATH_PROJECT_SLUG` | Alumnus project slug |
+| Variable `SIGNPATH_SIGNING_POLICY_SLUG` | Production signing policy slug |
+| Variable `SIGNPATH_APPLICATION_CONFIGURATION_SLUG` | Artifact configuration for `alumnus.exe` |
+| Variable `SIGNPATH_INSTALLER_CONFIGURATION_SLUG` | Artifact configuration for `alumnus-setup.exe` |
+
+| macOS GitHub Actions secrets | Value |
+| --- | --- |
+| `MACOS_SIGNING_P12`, `MACOS_SIGNING_PASSWORD`, `MACOS_SIGNING_IDENTITY` | Base64-encoded Developer ID Application `.p12`, password, and signing identity |
+| `MACOS_NOTARY_KEY`, `MACOS_NOTARY_KEY_ID`, `MACOS_NOTARY_ISSUER` | Base64-encoded App Store Connect `.p8` key, key ID, and issuer ID |
+
+To package and notarize a macOS release locally on macOS 15+ with a Developer ID Application certificate and an `xcrun notarytool` profile ([Apple notarization workflow](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow)):
+
+```sh
+rustup target add aarch64-apple-darwin
+MACOSX_DEPLOYMENT_TARGET=15.0 cargo build --locked --release \
+  --target aarch64-apple-darwin -p alumnus-desktop
+
+ALUMNUS_MACOS_SIGNING_IDENTITY='Developer ID Application: Your Name (TEAMID)' \
+ALUMNUS_MACOS_NOTARY_PROFILE=Alumnus \
+  bash packaging/macos/bundle.sh 0.1.0 target/aarch64-apple-darwin/release/alumnus dist
+```
+
+</details>
+
+## Code signing policy
+
+For Windows releases signed through the foundation, free code signing is provided by SignPath.io, certificate by SignPath Foundation. The application and installer are built by GitHub Actions from the matching Alumnus release tag. The GitHub repository maintainers manage write access and review contributions. Only release approvers authorized by the maintainers in SignPath may approve production signing requests. Repository and SignPath team members use multi-factor authentication. [SignPath Foundation conditions](https://signpath.org/terms)
+
+---
+
+## Translations
+
+The English catalog lives at [crates/alumnus-desktop/locales/en/messages.mf2](crates/alumnus-desktop/locales/en/messages.mf2). Add a language by creating `crates/alumnus-desktop/locales/<locale>/messages.mf2` with a BCP 47 locale tag and matching `@locale` header while preserving message IDs and named arguments. The build validates and embeds all catalogs automatically, falling back to English for untranslated entries.
+
+## License
+
+Dual-licensed under either the [MIT License](LICENSE-MIT) or the [Apache License, Version 2.0](LICENSE-APACHE), at your option.

@@ -1,0 +1,13 @@
+*
+!Cargo.toml
+!Cargo.lock
+!LICENSE-MIT
+!LICENSE-APACHE
+!crates/
+!crates/**
+!packaging/
+!packaging/about.toml
+!packaging/icons/
+!packaging/icons/alumnus-256.png
+!packaging/licenses.sh
+!packaging/third-party-licenses.hbs

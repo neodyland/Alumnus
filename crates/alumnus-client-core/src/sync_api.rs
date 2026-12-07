@@ -1,0 +1,406 @@
+use std::time::Duration;
+
+use alumnus_sync_protocol::{
+    ApiError, Change, Changes, CreateVault, ErrorCode, InviteToVault, Operation, PasswordLogin,
+    PasswordRefresh, PasswordTokens, SignInConfiguration, Snapshot, TeamVault, VaultInvitation,
+    VaultMember, VaultRole,
+};
+use reqwest::{Client, RequestBuilder, StatusCode, Url};
+use serde::de::DeserializeOwned;
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+use crate::https;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("Enter a valid HTTPS sync server URL")]
+    InvalidServer,
+    #[error("Invalid invitation link for this server")]
+    InvalidInvitation,
+    #[error("Sync request failed")]
+    Transport(#[source] reqwest::Error),
+    #[error("The sync server response exceeded its size limit")]
+    ResponseTooLarge,
+    #[error("The sync server returned invalid JSON")]
+    InvalidJson(#[source] serde_json::Error),
+    #[error("Sync server responded with {status}")]
+    Server {
+        status: StatusCode,
+        detail: Option<ApiError>,
+    },
+}
+
+impl Error {
+    pub fn is_unauthorized(&self) -> bool {
+        matches!(
+            self,
+            Self::Server {
+                status: StatusCode::UNAUTHORIZED,
+                ..
+            }
+        ) || self.code() == Some(ErrorCode::Unauthorized)
+    }
+
+    pub fn current(&self) -> Option<&Change> {
+        match self {
+            Self::Server {
+                detail: Some(detail),
+                ..
+            } => detail.current.as_ref(),
+            _ => None,
+        }
+    }
+
+    pub fn code(&self) -> Option<ErrorCode> {
+        match self {
+            Self::Server {
+                detail: Some(detail),
+                ..
+            } => Some(detail.code),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn message(&self) -> Option<&str> {
+        match self {
+            Self::Server {
+                detail: Some(detail),
+                ..
+            } => Some(&detail.message),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct SyncApi {
+    http: Client,
+    base: Url,
+    vault: Option<Uuid>,
+    credentials: bool,
+    namespace: Url,
+}
+
+impl SyncApi {
+    pub fn new(server: &str) -> Result<Self, Error> {
+        Self::with_builder(server, Client::builder().tls_backend_native())
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn with_test_root(server: &str, root: reqwest::Certificate) -> Result<Self, Error> {
+        Self::with_builder(
+            server,
+            Client::builder()
+                .tls_backend_native()
+                .no_proxy()
+                .tls_certs_merge([root]),
+        )
+    }
+
+    fn with_builder(server: &str, builder: reqwest::ClientBuilder) -> Result<Self, Error> {
+        let mut base = Url::parse(server).map_err(|_| Error::InvalidServer)?;
+        if !https::valid_url(&base) || base.query().is_some() {
+            return Err(Error::InvalidServer);
+        }
+        if !base.path().ends_with('/') {
+            base.path_segments_mut()
+                .map_err(|_| Error::InvalidServer)?
+                .push("");
+        }
+        let http = https::restrict(builder)
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(30))
+            .build()
+            .map_err(transport)?;
+        Ok(Self {
+            http,
+            namespace: base.clone(),
+            base,
+            vault: None,
+            credentials: false,
+        })
+    }
+
+    pub fn server(&self) -> &Url {
+        &self.base
+    }
+
+    pub fn in_team(&self, id: Uuid) -> Self {
+        let mut api = self.clone();
+        api.vault = Some(id);
+        api.namespace = self.base.clone();
+        api.namespace
+            .query_pairs_mut()
+            .append_pair("vault", &id.to_string());
+        api
+    }
+
+    pub fn credentials(&self) -> Self {
+        let mut api = self.clone();
+        api.vault = None;
+        api.credentials = true;
+        api.namespace = self.base.clone();
+        api.namespace.set_query(Some("credentials"));
+        api
+    }
+
+    pub(crate) fn encrypted_personal(self) -> Self {
+        let mut api = self;
+        api.namespace.set_query(Some("personal"));
+        api
+    }
+
+    pub(crate) fn namespace(&self) -> &Url {
+        &self.namespace
+    }
+
+    pub(crate) fn is_credentials(&self) -> bool {
+        self.credentials
+    }
+
+    pub async fn teams(&self, token: &str) -> Result<Vec<TeamVault>, Error> {
+        send(self.http.get(self.url("v1/vaults")?), token).await
+    }
+
+    pub async fn create_team(&self, token: &str, name: String) -> Result<TeamVault, Error> {
+        send(
+            self.http
+                .post(self.url("v1/vaults")?)
+                .json(&CreateVault { name }),
+            token,
+        )
+        .await
+    }
+
+    pub async fn invite(&self, token: &str, vault: Uuid, role: VaultRole) -> Result<Url, Error> {
+        let invitation: VaultInvitation = send(
+            self.http
+                .post(self.url(&format!("v1/vaults/{vault}/invites"))?)
+                .json(&InviteToVault { role }),
+            token,
+        )
+        .await?;
+        let mut link = self.url("join")?;
+        link.set_fragment(Some(&invitation.token));
+        Ok(link)
+    }
+
+    pub async fn join_team(&self, token: &str, link: &str) -> Result<TeamVault, Error> {
+        let invitation = self.invitation_token(link)?;
+        send(
+            self.http
+                .post(self.url("v1/vaults/join")?)
+                .json(&VaultInvitation { token: invitation }),
+            token,
+        )
+        .await
+    }
+
+    pub async fn vault_members(&self, token: &str, vault: Uuid) -> Result<Vec<VaultMember>, Error> {
+        send(
+            self.http
+                .get(self.url(&format!("v1/vaults/{vault}/members"))?),
+            token,
+        )
+        .await
+    }
+
+    pub async fn set_vault_member_role(
+        &self,
+        token: &str,
+        vault: Uuid,
+        member: i64,
+        role: VaultRole,
+    ) -> Result<(), Error> {
+        checked(
+            self.http
+                .put(self.url(&format!("v1/vaults/{vault}/members/{member}"))?)
+                .bearer_auth(token)
+                .json(&InviteToVault { role }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn remove_vault_member(
+        &self,
+        token: &str,
+        vault: Uuid,
+        member: i64,
+    ) -> Result<(), Error> {
+        checked(
+            self.http
+                .delete(self.url(&format!("v1/vaults/{vault}/members/{member}"))?)
+                .bearer_auth(token),
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn revoke_invite(&self, token: &str, vault: Uuid, link: &str) -> Result<(), Error> {
+        let invitation = self.invitation_token(link)?;
+        checked(
+            self.http
+                .delete(self.url(&format!("v1/vaults/{vault}/invites"))?)
+                .bearer_auth(token)
+                .json(&VaultInvitation { token: invitation }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    fn invitation_token(&self, link: &str) -> Result<String, Error> {
+        let mut link = Url::parse(link).map_err(|_| Error::InvalidInvitation)?;
+        let invitation = link.fragment().ok_or(Error::InvalidInvitation)?.to_owned();
+        link.set_fragment(None);
+        if link != self.url("join")? || invitation.is_empty() {
+            return Err(Error::InvalidInvitation);
+        }
+        Ok(invitation)
+    }
+
+    pub async fn sign_in_configuration(&self) -> Result<SignInConfiguration, Error> {
+        receive(self.http.get(self.url("v1/config")?)).await
+    }
+
+    pub async fn password_sign_in(
+        &self,
+        username: String,
+        password: &str,
+    ) -> Result<PasswordTokens<Zeroizing<String>>, Error> {
+        receive(
+            self.http
+                .post(self.url("v1/auth/password")?)
+                .json(&PasswordLogin { username, password }),
+        )
+        .await
+    }
+
+    pub async fn password_refresh(
+        &self,
+        refresh_token: &str,
+    ) -> Result<PasswordTokens<Zeroizing<String>>, Error> {
+        receive(
+            self.http
+                .post(self.url("v1/auth/refresh")?)
+                .json(&PasswordRefresh { refresh_token }),
+        )
+        .await
+    }
+
+    pub async fn password_revoke(&self, refresh_token: &str) -> Result<(), Error> {
+        checked(
+            self.http
+                .post(self.url("v1/auth/logout")?)
+                .json(&PasswordRefresh { refresh_token }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn snapshot(&self, token: &str) -> Result<Snapshot, Error> {
+        let url = self.endpoint("snapshot")?;
+        receive_up_to(self.http.get(url).bearer_auth(token), 64 * 1024 * 1024).await
+    }
+
+    pub async fn changes(&self, token: &str, after: &str) -> Result<Changes, Error> {
+        let url = self.endpoint("changes")?;
+        receive_up_to(
+            self.http
+                .get(url)
+                .query(&[("after", after)])
+                .bearer_auth(token),
+            24 * 1024 * 1024,
+        )
+        .await
+    }
+
+    pub async fn apply(&self, token: &str, operation: &Operation) -> Result<Change, Error> {
+        let url = self.endpoint("operations")?;
+        send(self.http.post(url).json(operation), token).await
+    }
+
+    fn endpoint(&self, path: &str) -> Result<Url, Error> {
+        let scope = if self.credentials {
+            "credentials"
+        } else {
+            "sync"
+        };
+        let mut url = self.url(&format!("v1/{scope}/{path}"))?;
+        if let Some(id) = self.vault {
+            url.query_pairs_mut().append_pair("vault", &id.to_string());
+        }
+        Ok(url)
+    }
+
+    fn url(&self, path: &str) -> Result<Url, Error> {
+        self.base.join(path).map_err(|_| Error::InvalidServer)
+    }
+}
+
+async fn send<T: DeserializeOwned>(request: RequestBuilder, token: &str) -> Result<T, Error> {
+    receive(request.bearer_auth(token)).await
+}
+
+async fn receive<T: DeserializeOwned>(request: RequestBuilder) -> Result<T, Error> {
+    receive_up_to(request, 256 * 1024).await
+}
+
+async fn receive_up_to<T: DeserializeOwned>(
+    request: RequestBuilder,
+    limit: usize,
+) -> Result<T, Error> {
+    let bytes = https::read(checked(request).await?, limit)
+        .await
+        .map_err(|error| match error {
+            https::ResponseError::TooLarge => Error::ResponseTooLarge,
+            https::ResponseError::Transport(error) => Error::Transport(error),
+        })?;
+    serde_json::from_slice(&bytes).map_err(Error::InvalidJson)
+}
+
+async fn checked(request: RequestBuilder) -> Result<reqwest::Response, Error> {
+    let response = request.send().await.map_err(transport)?;
+    let status = response.status();
+    if status.is_success() {
+        return Ok(response);
+    }
+    Err(Error::Server {
+        status,
+        detail: https::read(response, 256 * 1024)
+            .await
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok()),
+    })
+}
+
+fn transport(error: reqwest::Error) -> Error {
+    Error::Transport(error.without_url())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keeps_the_server_path_prefix() {
+        let api = SyncApi::new("https://sync.example.test/alumnus").unwrap();
+        assert_eq!(
+            api.endpoint("snapshot").unwrap().as_str(),
+            "https://sync.example.test/alumnus/v1/sync/snapshot"
+        );
+    }
+
+    #[test]
+    fn rejects_non_https_and_credentials_in_the_server_url() {
+        assert!(matches!(
+            SyncApi::new("http://sync.example.test"),
+            Err(Error::InvalidServer)
+        ));
+        assert!(matches!(
+            SyncApi::new("https://user@sync.example.test"),
+            Err(Error::InvalidServer)
+        ));
+    }
+}

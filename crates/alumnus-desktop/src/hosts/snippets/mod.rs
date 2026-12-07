@@ -1,0 +1,27 @@
+use super::{Document, Hosts, Library, Uuid, storage::StoragePicker, tabs::RecentHost};
+use crate::{
+    terminal::{
+        Terminal,
+        history::{HistoryAccess, ShellHistory},
+    },
+    tr,
+    ui::PanelMotion,
+};
+use alumnus_sync_protocol::{EntityKind, MAX_SNIPPET_TARGETS};
+use gpui::{App, Entity, FocusHandle, ScrollHandle, Subscription, Task, Window, prelude::*};
+use gpui_component::{
+    input::{InputEvent, InputState, TextareaState},
+    menu::PopupMenu,
+};
+use std::collections::HashMap;
+mod editor;
+mod storage;
+mod tools;
+mod view;
+use tools::SnippetRail;
+pub(super) use tools::TerminalPanel;
+
+mod library;
+
+use library::SnippetEditor;
+pub(in crate::hosts) use library::{Snippets, TerminalTools, snippet_matches, snippet_name};

@@ -1,0 +1,13 @@
+{
+  "languages": {
+    "XML": {
+      "tab_size": 2
+    },
+    "TOML": {
+      "tab_size": 4
+    },
+    "SQL": {
+      "tab_size": 4
+    }
+  }
+}

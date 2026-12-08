@@ -1,4 +1,5 @@
 mod account;
+pub mod backup;
 pub mod cloud;
 pub mod credentials;
 mod crypto;

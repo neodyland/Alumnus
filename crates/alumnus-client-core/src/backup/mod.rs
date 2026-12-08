@@ -326,6 +326,32 @@ pub fn save(path: &Path, bytes: &[u8]) -> Result<(), Error> {
     Ok(())
 }
 
+const PASSPHRASE_ALPHABET: &[u8; 32] = b"abcdefghijkmnpqrstuvwxyz23456789";
+const PASSPHRASE_GROUP: usize = 5;
+const PASSPHRASE_CHARACTERS: usize = 30;
+
+/// A random passphrase of 30 characters from an alphabet without look-alikes, about 150 bits.
+pub fn generate_passphrase() -> Result<Zeroizing<String>, Error> {
+    let bytes =
+        Zeroizing::new(crypto::random::<PASSPHRASE_CHARACTERS>().map_err(|_| Error::Crypto)?);
+    Ok(passphrase_from(&bytes))
+}
+
+fn passphrase_from(bytes: &[u8; PASSPHRASE_CHARACTERS]) -> Zeroizing<String> {
+    let mut passphrase = Zeroizing::new(String::with_capacity(
+        PASSPHRASE_CHARACTERS + PASSPHRASE_CHARACTERS / PASSPHRASE_GROUP,
+    ));
+    for (index, byte) in bytes.iter().enumerate() {
+        if index != 0 && index % PASSPHRASE_GROUP == 0 {
+            passphrase.push('-');
+        }
+        passphrase.push(char::from(
+            PASSPHRASE_ALPHABET[usize::from(*byte) % PASSPHRASE_ALPHABET.len()],
+        ));
+    }
+    passphrase
+}
+
 /// A file name for a backup of `library` made at `now`.
 pub fn file_name(library: &str, now: SystemTime) -> String {
     let mut slug = String::new();

@@ -90,16 +90,26 @@ impl ImportPage {
     }
 
     fn unlock_backup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let passphrase = Zeroizing::new(self.backup_input.read(cx).value().to_string());
+        if !passphrase.is_empty() {
+            self.open_backup(Some(passphrase), window, cx);
+        }
+    }
+
+    /// Plans the locked backup, opening its secrets with `passphrase`, or leaving them out when
+    /// there is none.
+    fn open_backup(
+        &mut self,
+        passphrase: Option<Zeroizing<String>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.reading.is_some() || self.saving {
             return;
         }
         let Some(locked) = &self.backup else {
             return;
         };
-        let passphrase = Zeroizing::new(self.backup_input.read(cx).value().to_string());
-        if passphrase.is_empty() {
-            return;
-        }
         self.backup_input
             .update(cx, |input, cx| input.set_value("", window, cx));
         let name = locked.name.clone();
@@ -107,7 +117,10 @@ impl ImportPage {
         self.reading = Some(Reading::Backup);
         self.error = None;
         let job = self.runtime.spawn_blocking(move || {
-            let secrets = backup.open(&passphrase)?;
+            let secrets = match passphrase {
+                Some(passphrase) => backup.open(&passphrase)?,
+                None => None,
+            };
             backup::plan(backup, secrets)
         });
         cx.spawn_in(window, async move |page, cx| {
@@ -166,6 +179,15 @@ impl ImportPage {
                             .on_click(
                                 cx.listener(|page, _, window, cx| page.unlock_backup(window, cx)),
                             ),
+                    )
+                    .child(
+                        Button::new("import-backup-without-secrets")
+                            .ghost()
+                            .label(self.text(tr!("import_backup_skip_secrets")))
+                            .disabled(busy)
+                            .on_click(cx.listener(|page, _, window, cx| {
+                                page.open_backup(None, window, cx)
+                            })),
                     )
                     .child(choose.ghost()),
             })

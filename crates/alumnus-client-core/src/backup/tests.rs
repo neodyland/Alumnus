@@ -479,4 +479,43 @@ mod importing {
             [("deploy", "not a parsable key", "key passphrase", true)]
         );
     }
+
+    #[test]
+    fn a_backup_with_secrets_imports_its_records_without_them() {
+        let unlocked = plan(backup(None), None).unwrap();
+        let locked = backup(Some((&super::secrets(), "correct horse")));
+        assert!(locked.has_secrets());
+
+        let plan = plan(locked, None).unwrap();
+
+        let names = |plan: &crate::host_import::Plan| {
+            plan.preview
+                .documents()
+                .iter()
+                .map(|document| name(document).to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&plan), names(&unlocked));
+        assert_eq!((plan.keys.len(), plan.credentials.len()), (0, 0));
+    }
+}
+
+#[test]
+fn passphrases_group_characters_from_the_alphabet() {
+    let bytes: [u8; 30] = std::array::from_fn(|index| (index as u8).wrapping_mul(9));
+    assert_eq!(
+        super::passphrase_from(&bytes).as_str(),
+        "aju5e-py9it-4dnx8-hs3cm-w7gr2-bkv6f"
+    );
+}
+
+#[test]
+fn generated_passphrases_differ_and_use_only_the_alphabet() {
+    let first = super::generate_passphrase().unwrap();
+    let second = super::generate_passphrase().unwrap();
+    assert_ne!(first, second);
+    assert_eq!(first.len(), 35);
+    assert!(first.chars().all(
+        |character| character == '-' || super::PASSPHRASE_ALPHABET.contains(&(character as u8))
+    ));
 }

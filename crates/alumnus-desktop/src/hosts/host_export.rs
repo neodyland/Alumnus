@@ -6,9 +6,9 @@ use alumnus_client_core::{
     keychain::Vault,
 };
 use alumnus_sync_protocol::Document;
-use gpui::{Div, Entity, WeakEntity, Window, div, prelude::*, px};
+use gpui::{ClipboardItem, Div, Entity, WeakEntity, Window, div, prelude::*, px};
 use gpui_component::{
-    Disableable as _, FocusableExt as _,
+    ActiveTheme as _, Disableable as _, FocusableExt as _,
     button::{Button, ButtonVariants as _},
     input::InputState,
     switch::Switch,
@@ -69,6 +69,7 @@ pub(super) struct ExportPanel {
     include_secrets: bool,
     passphrase: Entity<InputState>,
     confirm: Entity<InputState>,
+    generated: Option<Zeroizing<String>>,
     exporting: bool,
     done: Option<Exported>,
     error: Option<String>,
@@ -120,6 +121,7 @@ impl ExportPanel {
     ) -> Self {
         let storage = StorageSelect::new(window, cx, |panel: &mut Self, library, _, cx| {
             panel.library = library;
+            panel.generated = None;
             panel.done = None;
             panel.error = None;
             cx.notify();
@@ -135,6 +137,7 @@ impl ExportPanel {
             include_secrets: false,
             passphrase,
             confirm,
+            generated: None,
             exporting: false,
             done: None,
             error: None,
@@ -149,6 +152,59 @@ impl ExportPanel {
         for input in [&self.passphrase, &self.confirm] {
             input.update(cx, |input, cx| input.set_value("", window, cx));
         }
+    }
+
+    fn generate_passphrase(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Ok(passphrase) = backup::generate_passphrase() else {
+            self.error = Some(self.text(tr!("export_generate_failed")));
+            cx.notify();
+            return;
+        };
+        for input in [&self.passphrase, &self.confirm] {
+            input.update(cx, |input, cx| {
+                input.set_value(passphrase.as_str(), window, cx)
+            });
+        }
+        self.generated = Some(passphrase);
+        self.error = None;
+        cx.notify();
+    }
+
+    fn generated_passphrase(&self, cx: &Context<Self>) -> Div {
+        let Some(passphrase) = &self.generated else {
+            return div();
+        };
+        let copy = passphrase.clone();
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .child(passphrase.to_string()),
+                    )
+                    .child(
+                        Button::new("export-copy-passphrase")
+                            .ghost()
+                            .icon(IconName::Copy)
+                            .label(self.text(tr!("export_copy_passphrase")))
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(copy.to_string()))
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(TEXT_SM))
+                    .text_color(MUTED.rgb())
+                    .child(self.text(tr!("export_generated_help"))),
+            )
     }
 
     fn export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -451,6 +507,7 @@ impl Render for ExportPanel {
                                 panel.include_secrets = enabled;
                                 panel.error = None;
                                 if !enabled {
+                                    panel.generated = None;
                                     panel.clear_passphrases(window, cx);
                                 }
                                 cx.notify();
@@ -474,7 +531,27 @@ impl Render for ExportPanel {
                         ui::field(self.text(tr!("export_passphrase_confirm")), &self.confirm)
                             .max_w(px(320.)),
                     )
+                    .child(
+                        div().child(
+                            Button::new("export-generate-passphrase")
+                                .ghost()
+                                .icon(IconName::RefreshCw)
+                                .label(self.text(tr!("export_generate_passphrase")))
+                                .disabled(self.exporting)
+                                .on_click(cx.listener(|panel, _, window, cx| {
+                                    panel.generate_passphrase(window, cx)
+                                })),
+                        ),
+                    )
             })
+            .when(
+                self.generated.as_ref().is_some_and(|generated| {
+                    self.done.is_some()
+                        || self.exporting
+                        || self.passphrase.read(cx).value() == generated.as_str()
+                }),
+                |section| section.child(self.generated_passphrase(cx)),
+            )
             .when_some(self.done.as_ref(), |section, exported| {
                 section.child(self.done(exported))
             })

@@ -35,6 +35,7 @@ use crate::{
 
 mod backup_source;
 
+const TILE_WIDTH: f32 = 76.;
 const TILE_LINE: f32 = 16.;
 
 const SOURCES: [(Format, &str, IconName); 5] = [
@@ -708,7 +709,7 @@ impl ImportPage {
     fn tile(&self, id: &'static str, name: String, icon: IconName, window: &Window) -> Button {
         Button::new(id)
             .ghost()
-            .w(px(76.))
+            .w(px(TILE_WIDTH))
             .h(px(112.))
             .p_0()
             .accessibility_label(name.clone())
@@ -734,7 +735,7 @@ impl ImportPage {
                     )
                     .child(
                         div()
-                            .w_full()
+                            .w(px(TILE_WIDTH))
                             .h(px(2. * TILE_LINE))
                             .line_height(px(TILE_LINE))
                             .text_center()

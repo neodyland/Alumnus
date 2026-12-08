@@ -245,14 +245,17 @@ mod reconciling {
     }
 
     #[test]
-    fn replaced_profiles_take_the_imported_endpoint_and_keep_their_settings() {
-        let existing = [existing_profile(1, "server.example", None, None)];
+    fn replaced_profiles_take_the_imported_endpoint_and_keep_their_settings_and_group() {
+        let existing = [
+            existing_group(5, "Prod", None),
+            existing_profile(1, "server.example", None, Some(5)),
+        ];
         let mut preview = Preview::default();
         import_host(&mut preview, "SERVER.example", "alice", &[]);
 
         let reconciled = reconcile(preview.documents(), &existing, Mode::Replace);
 
-        let mut expected = existing_profile(1, "SERVER.example", Some(22), None);
+        let mut expected = existing_profile(1, "SERVER.example", Some(22), Some(5));
         if let Document::Profile { name, tags, .. } = &mut expected {
             *name = "Imported".into();
             *tags = vec!["new".into()];
@@ -260,11 +263,41 @@ mod reconciling {
         assert_eq!(
             reconciled.changes.updated,
             [Update {
-                expected: existing[0].clone(),
+                expected: existing[1].clone(),
                 document: expected,
             }]
         );
         assert!(reconciled.changes.added.is_empty());
+        validate_import(&reconciled.changes, &existing).unwrap();
+    }
+
+    #[test]
+    fn replaced_profiles_move_only_into_an_imported_group() {
+        let existing = [
+            existing_group(5, "Prod", None),
+            existing_group(6, "Staging", None),
+            existing_profile(1, "a.example", Some(22), Some(5)),
+            existing_profile(2, "b.example", Some(22), None),
+        ];
+        let mut preview = Preview::default();
+        import_host(&mut preview, "a.example", "alice", &["Staging"]);
+        import_host(&mut preview, "b.example", "alice", &[]);
+
+        let reconciled = reconcile(preview.documents(), &existing, Mode::Replace);
+
+        assert_eq!(
+            reconciled
+                .changes
+                .updated
+                .iter()
+                .map(|update| (update.document.key().id, update.document.parent_group()))
+                .collect::<Vec<_>>(),
+            [
+                (Uuid::from_u128(1), Some(Uuid::from_u128(6))),
+                (Uuid::from_u128(2), None)
+            ]
+        );
+        validate_import(&reconciled.changes, &existing).unwrap();
     }
 
     #[test]

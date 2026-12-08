@@ -184,7 +184,9 @@ pub fn reconcile(imported: &[Document], existing: &[Document], mode: Mode) -> Re
                 *existing_port = *port;
                 existing_username.clone_from(username);
                 existing_tags.clone_from(tags);
-                updated.set_parent_group(remap(*group_id));
+                if group_id.is_some() {
+                    updated.set_parent_group(remap(*group_id));
+                }
             }
             (
                 Document::Snippet { script, .. },

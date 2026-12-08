@@ -36,8 +36,17 @@ jobs:
       MACOSX_DEPLOYMENT_TARGET: "15.0"
     steps:
       - uses: actions/checkout@v7
+      - name: Configure local Cargo target cache
+        if: runner.environment == 'self-hosted'
+        shell: pwsh
+        run: |
+          $root = if ($IsWindows) { 'C:\ci-cache\target' } else { '/home/ci/.cache/ci/target' }
+          $targetDir = Join-Path $root $env:GITHUB_REPOSITORY
+          New-Item -ItemType Directory -Path $targetDir -Force | Out-Null
+          "CARGO_TARGET_DIR=$targetDir" | Add-Content -LiteralPath $env:GITHUB_ENV
       - run: rustc --version
       - uses: Swatinem/rust-cache@v2
+        if: runner.environment != 'self-hosted'
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
         run: |
@@ -60,13 +69,15 @@ jobs:
           New-Item -ItemType Directory -Path dist -Force | Out-Null
       - name: Cache cargo-about
         id: cargo-about
+        if: runner.environment != 'self-hosted'
         uses: actions/cache@v5
         with:
           path: ${{ runner.temp }}/cargo-about
           key: cargo-about-0.9.3-${{ runner.os }}-${{ runner.arch }}
-      - if: steps.cargo-about.outputs.cache-hit != 'true'
+      - if: runner.environment != 'self-hosted' && steps.cargo-about.outputs.cache-hit != 'true'
         run: cargo install cargo-about --version 0.9.3 --features cli --locked --root "${{ runner.temp }}/cargo-about"
-      - shell: pwsh
+      - if: runner.environment != 'self-hosted'
+        shell: pwsh
         run: Add-Content -LiteralPath $env:GITHUB_PATH (Join-Path $env:RUNNER_TEMP 'cargo-about/bin')
       - name: Generate desktop notices
         if: runner.os != 'macOS'
@@ -126,8 +137,17 @@ jobs:
           --health-retries 15
     steps:
       - uses: actions/checkout@v7
+      - name: Configure local Cargo target cache
+        if: runner.environment == 'self-hosted'
+        shell: pwsh
+        run: |
+          $root = if ($IsWindows) { 'C:\ci-cache\target' } else { '/home/ci/.cache/ci/target' }
+          $targetDir = Join-Path $root $env:GITHUB_REPOSITORY
+          New-Item -ItemType Directory -Path $targetDir -Force | Out-Null
+          "CARGO_TARGET_DIR=$targetDir" | Add-Content -LiteralPath $env:GITHUB_ENV
       - run: rustc --version
       - uses: Swatinem/rust-cache@v2
+        if: runner.environment != 'self-hosted'
       - run: cargo test --locked -p alumnus-server -- --include-ignored
         env:
           DATABASE_URL: postgres://postgres:alumnus-ci@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/postgres
@@ -154,6 +174,15 @@ jobs:
           - --no-default-features --features fido2
     steps:
       - uses: actions/checkout@v7
+      - name: Configure local Cargo target cache
+        if: runner.environment == 'self-hosted'
+        shell: pwsh
+        run: |
+          $root = if ($IsWindows) { 'C:\ci-cache\target' } else { '/home/ci/.cache/ci/target' }
+          $targetDir = Join-Path $root $env:GITHUB_REPOSITORY
+          New-Item -ItemType Directory -Path $targetDir -Force | Out-Null
+          "CARGO_TARGET_DIR=$targetDir" | Add-Content -LiteralPath $env:GITHUB_ENV
       - run: rustc --version
       - uses: Swatinem/rust-cache@v2
+        if: runner.environment != 'self-hosted'
       - run: cargo build --locked -p alumnus-desktop ${{ matrix.flags }}

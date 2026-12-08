@@ -348,8 +348,7 @@ impl ImportPage {
         let Some(target) = self
             .hosts
             .update(cx, |hosts, cx| {
-                if !hosts.library_ready() || hosts.storage_busy() || !hosts.cloud.can_write(library)
-                {
+                if hosts.storage_busy() || !hosts.cloud.can_write(library) {
                     return None;
                 }
                 let store = hosts.library_store.database.clone()?;

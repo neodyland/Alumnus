@@ -188,7 +188,7 @@ impl Hosts {
                                 let owner = import_owner.clone();
                                 window.defer(cx, move |window, cx| {
                                     let _ = owner.update(cx, |hosts, cx| {
-                                        hosts.switch_workspace(Workspace::Import, window, cx)
+                                        hosts.switch_workspace(Workspace::ImportExport, window, cx)
                                     });
                                 });
                             },
@@ -1030,7 +1030,7 @@ impl Render for ImportPage {
                         div()
                             .text_size(px(TEXT_LG))
                             .font_weight(FontWeight::BOLD)
-                            .child(self.text(tr!("import_hosts_title"))),
+                            .child(self.text(tr!("import_export"))),
                     )
                     .child(Self::muted(self.text(tr!("import_page_description")))),
             )

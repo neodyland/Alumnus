@@ -65,7 +65,7 @@ pub(super) enum Workspace {
     KnownHosts,
     Logs,
     Snippets,
-    Import,
+    ImportExport,
     Sftp,
     PortForwarding,
 }
@@ -490,7 +490,7 @@ impl Hosts {
         if workspace == Workspace::Sftp {
             self.initialize_sftp(window, cx);
         }
-        if workspace == Workspace::Import {
+        if workspace == Workspace::ImportExport {
             self.prepare_import(window, cx);
         }
         self.switch_tab(None, window, cx);

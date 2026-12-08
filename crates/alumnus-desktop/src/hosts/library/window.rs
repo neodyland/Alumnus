@@ -243,10 +243,10 @@ impl Hosts {
                 self.text(tr!("snippets")),
             ),
             (
-                "import-nav",
-                Workspace::Import,
+                "import-export-nav",
+                Workspace::ImportExport,
                 IconName::Download,
-                self.text(tr!("import")),
+                self.text(tr!("import_export")),
             ),
             (
                 "known-hosts-nav",
@@ -389,7 +389,7 @@ impl Render for Hosts {
                 .forwarding_workspace(narrow, window, cx)
                 .into_any_element(),
             (None, Workspace::KnownHosts) => self.known_hosts.clone().into_any_element(),
-            (None, Workspace::Import) => self.import.clone().into_any_element(),
+            (None, Workspace::ImportExport) => self.import.clone().into_any_element(),
             (None, Workspace::Logs) => self.logs.clone().into_any_element(),
             (None, Workspace::Snippets) => self
                 .snippets_workspace(narrow, window, cx)

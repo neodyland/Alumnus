@@ -1,7 +1,7 @@
 //! Alumnus backup files: one library's records as JSON, with the passwords and keys of its hosts
 //! optionally sealed under a passphrase.
 
-use std::{io::Write as _, path::Path, time::SystemTime};
+use std::{collections::HashMap, io::Write as _, path::Path, time::SystemTime};
 
 use alumnus_sync_protocol::Document;
 use argon2::{Algorithm, Argon2, Params, Version};
@@ -11,7 +11,10 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use crate::crypto;
+use crate::{
+    crypto,
+    host_import::{self, Plan, Preview},
+};
 
 #[cfg(test)]
 mod tests;
@@ -37,6 +40,8 @@ pub enum Error {
     Version,
     #[error("The passphrase is wrong, or the backup was changed after export")]
     WrongPassphrase,
+    #[error("The backup contains more than 1,024 records")]
+    TooManyRecords,
     #[error("Could not encrypt the backup")]
     Crypto,
 }
@@ -172,6 +177,70 @@ impl Backup {
             .map(Some)
             .map_err(|_| Error::WrongPassphrase)
     }
+}
+
+/// Turns a backup and its opened secrets into an import. Every record gets a fresh id and every
+/// reference follows it, so a backup never collides with the records it was made from.
+/// References to records outside the backup are dropped, and so are invalid records.
+pub fn plan(backup: Backup, secrets: Option<Secrets>) -> Result<Plan, Error> {
+    let mut skipped = 0;
+    let mut ids = HashMap::new();
+    let mut documents = Vec::new();
+    for document in backup.documents {
+        if matches!(
+            document,
+            Document::Credential { .. } | Document::Encrypted { .. }
+        ) || document.validate().is_err()
+        {
+            skipped += 1;
+            continue;
+        }
+        if ids.insert(document.key().id, Uuid::new_v4()).is_some() {
+            return Err(Error::Format);
+        }
+        documents.push(document);
+    }
+    for document in &mut documents {
+        let fresh = ids[&document.key().id];
+        match document {
+            Document::Profile { id, .. }
+            | Document::Group { id, .. }
+            | Document::Snippet { id, .. }
+            | Document::SnippetPackage { id, .. }
+            | Document::ForwardingRule { id, .. }
+            | Document::Credential { id, .. } => *id = fresh,
+            Document::Encrypted { key, .. } => key.id = fresh,
+        }
+        host_import::map_references(document, |id| ids.get(&id).copied());
+    }
+    let mut preview = Preview::from_records(documents).map_err(|_| Error::TooManyRecords)?;
+    preview.skipped = skipped;
+    let Secrets { keys, credentials } = secrets.unwrap_or_default();
+    let indexes: HashMap<Uuid, usize> = keys
+        .iter()
+        .enumerate()
+        .map(|(index, key)| (key.id, index))
+        .collect();
+    let keys = keys
+        .into_iter()
+        .map(|key| host_import::Key::new(key.label, key.secret, key.passphrase.unwrap_or_default()))
+        .collect();
+    let credentials = credentials
+        .into_iter()
+        .filter_map(|credential| {
+            let key = credential.key.and_then(|key| indexes.get(&key).copied());
+            (credential.password.is_some() || key.is_some()).then_some(host_import::Credential {
+                profile: *ids.get(&credential.profile)?,
+                password: credential.password,
+                key,
+            })
+        })
+        .collect();
+    Ok(Plan {
+        preview,
+        keys,
+        credentials,
+    })
 }
 
 /// Serializes a backup of `export`. With `secrets`, derives a key from the passphrase, so call it

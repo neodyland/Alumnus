@@ -226,7 +226,8 @@ mod reconciling {
             Duplicates {
                 hosts: 2,
                 groups: 0,
-                snippets: 0
+                snippets: 0,
+                packages: 0,
             }
         );
         assert_eq!(reconciled.remap.len(), 2);
@@ -372,7 +373,8 @@ mod reconciling {
             Duplicates {
                 hosts: 1,
                 groups: 1,
-                snippets: 1
+                snippets: 1,
+                packages: 0,
             }
         );
         assert_eq!(reconciled.changes.added, preview.documents());
@@ -401,5 +403,46 @@ mod reconciling {
         assert_eq!(reconciled.changes.updated.len(), 1);
         assert_eq!(reconciled.changes.added[0].key().id, extra);
         assert_eq!(reconciled.duplicates.hosts, 2);
+    }
+}
+
+mod planning {
+    use uuid::Uuid;
+    use zeroize::Zeroizing;
+
+    use super::super::{Key, Plan};
+
+    #[test]
+    fn keys_match_keychain_entries_by_public_key_fingerprint() {
+        let generated =
+            crate::keys::generate(crate::keys::KeyGeneration::Ed25519, Some("passphrase")).unwrap();
+        let info = crate::keys::describe(&generated, None).unwrap();
+        let key = |label: &str, private_key: &str| {
+            Key::new(
+                label.into(),
+                Zeroizing::new(private_key.into()),
+                Zeroizing::new("passphrase".into()),
+            )
+        };
+        let entry = |id: u128, fingerprint: &str| crate::keychain::KeyEntry {
+            id: Uuid::from_u128(id),
+            label: "Saved".into(),
+            algorithm: info.algorithm.clone(),
+            public_key: info.public_key.clone(),
+            fingerprint: fingerprint.into(),
+            passphrase_saved: false,
+        };
+        let plan = Plan {
+            keys: vec![key("deploy", &generated), key("broken", "not a key")],
+            ..Default::default()
+        };
+
+        let existing = plan.existing_keys(&[
+            entry(1, "SHA256:other"),
+            entry(2, &info.fingerprint),
+            entry(3, &info.fingerprint),
+        ]);
+
+        assert_eq!(existing, [Some(Uuid::from_u128(2)), None]);
     }
 }

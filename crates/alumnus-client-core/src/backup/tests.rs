@@ -210,3 +210,273 @@ fn save_replaces_the_file_with_a_private_one() {
         );
     }
 }
+
+mod importing {
+    use std::{collections::HashMap, time::SystemTime};
+
+    use alumnus_sync_protocol::{
+        Document, Forwarding, ForwardingMode, GroupSettings, TerminalSettings,
+    };
+    use uuid::Uuid;
+    use zeroize::Zeroizing;
+
+    use super::super::{Credential, Export, Key, Secrets, encode, parse, plan};
+    use crate::host_import::{Mode, map_references, reconcile, validate_import};
+
+    fn id(value: u128) -> Uuid {
+        Uuid::from_u128(value)
+    }
+
+    fn profile(value: u128, host: &str, group: Option<u128>, jumps: Option<Vec<Uuid>>) -> Document {
+        Document::Profile {
+            id: id(value),
+            name: host.into(),
+            host: host.into(),
+            port: Some(22),
+            username: "alice".into(),
+            group_id: group.map(id),
+            backspace: None,
+            terminal: TerminalSettings {
+                startup_snippet: Some(id(6)),
+                ..Default::default()
+            },
+            proxy: None,
+            tags: Vec::new(),
+            jump_hosts: jumps,
+            use_host_defaults: false,
+            use_host_credentials: false,
+            prefer_group_credentials: false,
+        }
+    }
+
+    /// A library whose records reference each other through every kind of reference, listed
+    /// children before parents.
+    fn library() -> Vec<Document> {
+        vec![
+            profile(3, "a.example", Some(2), Some(vec![id(4)])),
+            profile(4, "b.example", None, None),
+            Document::Group {
+                id: id(2),
+                name: "Web".into(),
+                parent_id: Some(id(1)),
+                settings: GroupSettings {
+                    jump_hosts: Some(vec![id(4)]),
+                    ..Default::default()
+                },
+            },
+            Document::Group {
+                id: id(1),
+                name: "Prod".into(),
+                parent_id: None,
+                settings: Default::default(),
+            },
+            Document::Snippet {
+                id: id(6),
+                name: "uptime".into(),
+                script: "uptime".into(),
+                package_id: Some(id(5)),
+                targets: vec![id(3), id(4)],
+            },
+            Document::SnippetPackage {
+                id: id(5),
+                name: "Ops".into(),
+            },
+            Document::ForwardingRule {
+                id: id(7),
+                name: "socks".into(),
+                ssh_host: Some(id(3)),
+                forwarding: Forwarding {
+                    mode: ForwardingMode::Dynamic,
+                    listen: "127.0.0.1:1080".parse().unwrap(),
+                    destination: None,
+                },
+            },
+        ]
+    }
+
+    fn name(document: &Document) -> &str {
+        match document {
+            Document::Profile { name, .. }
+            | Document::Group { name, .. }
+            | Document::Snippet { name, .. }
+            | Document::SnippetPackage { name, .. }
+            | Document::ForwardingRule { name, .. } => name,
+            _ => "",
+        }
+    }
+
+    fn backup(secrets: Option<(&Secrets, &str)>) -> super::super::Backup {
+        let export = Export {
+            documents: library(),
+            not_exported: 0,
+        };
+        parse(&encode("Personal", SystemTime::UNIX_EPOCH, &export, secrets).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn imported_backups_get_fresh_ids_and_keep_every_reference() {
+        let plan = plan(backup(None), None).unwrap();
+        let documents = plan.preview.documents();
+
+        let fresh: HashMap<Uuid, Uuid> = documents
+            .iter()
+            .map(|document| {
+                let original = library()
+                    .into_iter()
+                    .find(|original| name(original) == name(document))
+                    .unwrap();
+                (document.key().id, original.key().id)
+            })
+            .collect();
+        assert!(fresh.iter().all(|(new, old)| new != old));
+        let mut restored: Vec<_> = documents
+            .iter()
+            .map(|document| {
+                let mut document = document.clone();
+                map_references(&mut document, |reference| fresh.get(&reference).copied());
+                let original = fresh[&document.key().id];
+                let original_document = library()
+                    .into_iter()
+                    .find(|candidate| candidate.key().id == original)
+                    .unwrap();
+                (original, document, original_document)
+            })
+            .collect();
+        restored.sort_by_key(|(id, ..)| *id);
+        for (_, document, original) in &restored {
+            let mut document = document.clone();
+            match &mut document {
+                Document::Profile { id, .. }
+                | Document::Group { id, .. }
+                | Document::Snippet { id, .. }
+                | Document::SnippetPackage { id, .. }
+                | Document::ForwardingRule { id, .. } => *id = original.key().id,
+                _ => unreachable!(),
+            }
+            assert_eq!(&document, original);
+        }
+        assert_eq!(restored.len(), library().len());
+        assert_eq!(
+            documents.iter().map(name).collect::<Vec<_>>(),
+            [
+                "Prod",
+                "Web",
+                "Ops",
+                "a.example",
+                "b.example",
+                "uptime",
+                "socks"
+            ]
+        );
+        assert_eq!(
+            (
+                plan.preview.hosts,
+                plan.preview.groups(),
+                plan.preview.snippets
+            ),
+            (2, 2, 1)
+        );
+        validate_import(&reconcile(documents, &[], Mode::Add).changes, &[]).unwrap();
+    }
+
+    #[test]
+    fn a_backup_imports_into_its_own_library_without_clashing() {
+        let plan = plan(backup(None), None).unwrap();
+        let documents = plan.preview.documents();
+        let existing = library();
+
+        let added = reconcile(documents, &existing, Mode::Add);
+        assert_eq!(added.changes.added.len(), existing.len());
+        validate_import(&added.changes, &existing).unwrap();
+
+        let replaced = reconcile(documents, &existing, Mode::Replace);
+        assert_eq!(
+            replaced
+                .changes
+                .added
+                .iter()
+                .map(|document| (name(document), document.key().id == id(7)))
+                .collect::<Vec<_>>(),
+            [("socks", false)]
+        );
+        assert!(matches!(
+            &replaced.changes.added[0],
+            Document::ForwardingRule { ssh_host, .. } if *ssh_host == Some(id(3))
+        ));
+        assert_eq!(
+            replaced
+                .changes
+                .updated
+                .iter()
+                .map(|update| update.document.key().id)
+                .collect::<Vec<_>>(),
+            [id(3), id(4), id(6)]
+        );
+        validate_import(&replaced.changes, &existing).unwrap();
+    }
+
+    #[test]
+    fn opened_secrets_follow_the_fresh_profile_ids() {
+        let secrets = Secrets {
+            keys: vec![Key {
+                id: id(70),
+                label: "deploy".into(),
+                secret: Zeroizing::new("not a parsable key".into()),
+                passphrase: Some(Zeroizing::new("key passphrase".into())),
+            }],
+            credentials: vec![
+                Credential {
+                    profile: id(3),
+                    password: Some(Zeroizing::new("hunter2".into())),
+                    key: Some(id(70)),
+                },
+                Credential {
+                    profile: id(99),
+                    password: Some(Zeroizing::new("orphan".into())),
+                    key: None,
+                },
+                Credential {
+                    profile: id(4),
+                    password: None,
+                    key: Some(id(71)),
+                },
+            ],
+        };
+        let backup = backup(Some((&secrets, "correct horse")));
+        let opened = backup.open("correct horse").unwrap();
+
+        let plan = plan(backup, opened).unwrap();
+
+        let a = plan
+            .preview
+            .documents()
+            .iter()
+            .find(|document| name(document) == "a.example")
+            .unwrap()
+            .key()
+            .id;
+        assert_eq!(
+            plan.credentials
+                .iter()
+                .map(|credential| (
+                    credential.profile,
+                    credential.password.as_deref().map(String::as_str),
+                    credential.key
+                ))
+                .collect::<Vec<_>>(),
+            [(a, Some("hunter2"), Some(0))]
+        );
+        assert_eq!(
+            plan.keys
+                .iter()
+                .map(|key| (
+                    key.label.as_str(),
+                    key.private_key.as_str(),
+                    key.passphrase.as_str(),
+                    key.fingerprint.is_none()
+                ))
+                .collect::<Vec<_>>(),
+            [("deploy", "not a parsable key", "key passphrase", true)]
+        );
+    }
+}

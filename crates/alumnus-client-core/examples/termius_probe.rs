@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use alumnus_client_core::termius;
+use alumnus_client_core::{host_import, termius};
 
 fn main() {
     let dir = std::env::var_os("TERMIUS_DB")
@@ -54,13 +54,13 @@ fn main() {
     );
     println!("skipped {:?}", export.skipped);
     let plan = match termius::plan(export) {
-        Ok(plan) => plan,
+        Ok((plan, _)) => plan,
         Err(error) => {
             eprintln!("plan failed: {error}");
             std::process::exit(1);
         }
     };
-    let credentials = |test: &dyn Fn(&termius::Credential) -> bool| {
+    let credentials = |test: &dyn Fn(&host_import::Credential) -> bool| {
         plan.credentials
             .iter()
             .filter(|credential| test(credential))

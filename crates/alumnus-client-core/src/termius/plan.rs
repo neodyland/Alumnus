@@ -1,45 +1,8 @@
-use uuid::Uuid;
-use zeroize::Zeroizing;
+use super::{Error, Export, Skipped};
+use crate::host_import::{Credential, Host, Plan, Preview};
 
-use super::{Error, Export, Key, Skipped};
-use crate::{
-    host_import::{Host, Preview},
-    keychain::KeyEntry,
-};
-
-/// What a Termius export turns into: hosts, groups, and snippets ready for one library write, the
-/// keys to add to the keychain first, and the credentials to attach to the new profiles after.
-pub struct Plan {
-    pub preview: Preview,
-    pub keys: Vec<Key>,
-    pub credentials: Vec<Credential>,
-    pub skipped: Skipped,
-}
-
-impl Plan {
-    /// For each of [`Plan::keys`], the first Keychain entry with the same public-key fingerprint.
-    pub fn existing_keys(&self, entries: &[KeyEntry]) -> Vec<Option<Uuid>> {
-        self.keys
-            .iter()
-            .map(|key| {
-                let fingerprint = key.fingerprint.as_deref()?;
-                entries
-                    .iter()
-                    .find(|entry| entry.fingerprint == fingerprint)
-                    .map(|entry| entry.id)
-            })
-            .collect()
-    }
-}
-
-pub struct Credential {
-    pub profile: Uuid,
-    pub password: Option<Zeroizing<String>>,
-    /// Index into [`Plan::keys`].
-    pub key: Option<usize>,
-}
-
-pub fn plan(export: Export) -> Result<Plan, Error> {
+/// Turns a Termius export into an import, with the records it left out.
+pub fn plan(export: Export) -> Result<(Plan, Skipped), Error> {
     let mut preview = Preview::default();
     let paths: Vec<Vec<&str>> = (0..export.groups.len())
         .map(|index| {
@@ -84,10 +47,12 @@ pub fn plan(export: Export) -> Result<Plan, Error> {
     for snippet in &export.snippets {
         preview.snippet(&snippet.label, &snippet.script)?;
     }
-    Ok(Plan {
-        preview,
-        keys: export.keys,
-        credentials,
-        skipped: export.skipped,
-    })
+    Ok((
+        Plan {
+            preview,
+            keys: export.keys,
+            credentials,
+        },
+        export.skipped,
+    ))
 }

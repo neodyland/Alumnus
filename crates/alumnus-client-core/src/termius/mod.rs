@@ -10,14 +10,14 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use crypto_secretbox::{KeyInit as _, Nonce, XSalsa20Poly1305, aead::Aead as _};
 use zeroize::Zeroizing;
 
-use crate::ssh::DEFAULT_PORT;
+use crate::{host_import::Key, ssh::DEFAULT_PORT};
 use indexeddb::Value;
 
 mod indexeddb;
 mod leveldb;
 mod plan;
 
-pub use plan::{Credential, Plan, plan};
+pub use plan::plan;
 
 const STORES: [&str; 6] = [
     "hosts",
@@ -75,24 +75,6 @@ pub struct Group {
     pub label: String,
     /// Index into [`Export::groups`].
     pub parent: Option<usize>,
-}
-
-pub struct Key {
-    pub label: String,
-    pub private_key: Zeroizing<String>,
-    pub passphrase: Zeroizing<String>,
-    /// SHA-256 fingerprint of the public key, when the key can be parsed.
-    pub fingerprint: Option<String>,
-}
-
-fn fingerprint(private_key: &str, passphrase: &str) -> Option<String> {
-    crate::keys::describe(private_key, None)
-        .or_else(|error| match passphrase {
-            "" => Err(error),
-            passphrase => crate::keys::describe(private_key, Some(passphrase)),
-        })
-        .ok()
-        .map(|info| info.fingerprint)
 }
 
 pub struct Snippet {
@@ -415,12 +397,7 @@ impl Reader {
                 continue;
             }
             index.insert(id.to_bits(), keys.len());
-            keys.push(Key {
-                label: label.to_string(),
-                fingerprint: fingerprint(&private_key, &passphrase),
-                private_key,
-                passphrase,
-            });
+            keys.push(Key::new(label.to_string(), private_key, passphrase));
         }
         (keys, index)
     }

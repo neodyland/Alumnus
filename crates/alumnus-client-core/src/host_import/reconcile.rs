@@ -20,6 +20,7 @@ pub struct Duplicates {
     pub hosts: usize,
     pub groups: usize,
     pub snippets: usize,
+    pub packages: usize,
 }
 
 /// One library write: documents to create, and existing documents to overwrite in place.
@@ -54,6 +55,7 @@ enum Identity {
     },
     Group(Vec<String>),
     Snippet(String),
+    Package(String),
 }
 
 fn identities(documents: &[Document]) -> impl Iterator<Item = (Identity, &Document)> {
@@ -90,6 +92,7 @@ fn identities(documents: &[Document]) -> impl Iterator<Item = (Identity, &Docume
             }
             Document::Group { id, .. } => Identity::Group(group_path(&names, *id)?),
             Document::Snippet { name, .. } => Identity::Snippet(name.trim().to_owned()),
+            Document::SnippetPackage { name, .. } => Identity::Package(name.trim().to_owned()),
             _ => return None,
         };
         Some((identity, document))
@@ -116,13 +119,15 @@ fn sort_name(document: &Document) -> &str {
     match document {
         Document::Profile { name, .. }
         | Document::Group { name, .. }
-        | Document::Snippet { name, .. } => name,
+        | Document::Snippet { name, .. }
+        | Document::SnippetPackage { name, .. } => name,
         _ => "",
     }
 }
 
 /// Matches `imported` against the library's `existing` documents. `imported` must list groups
-/// before their children, as a [`super::Preview`] does.
+/// before their children and snippet packages before their snippets, as a [`super::Preview`]
+/// does. Forwarding rules have no identity, so they are always added.
 pub fn reconcile(imported: &[Document], existing: &[Document], mode: Mode) -> Reconciled {
     let mut candidates: Vec<_> = identities(existing).collect();
     candidates.sort_by_key(|(_, document)| (sort_name(document), document.key().id));
@@ -131,30 +136,29 @@ pub fn reconcile(imported: &[Document], existing: &[Document], mode: Mode) -> Re
         index.entry(identity).or_insert(document);
     }
     let mut reconciled = Reconciled::default();
-    let mut matches: HashMap<Uuid, &Document> = HashMap::new();
+    let mut replaced: HashMap<Uuid, &Document> = HashMap::new();
+    let mut claimed = HashSet::new();
     for (identity, document) in identities(imported) {
-        if let Some(&found) = index.get(&identity) {
-            matches.insert(document.key().id, found);
+        let Some(&found) = index.get(&identity) else {
+            continue;
+        };
+        let duplicates = &mut reconciled.duplicates;
+        match document {
+            Document::Profile { .. } => duplicates.hosts += 1,
+            Document::Group { .. } => duplicates.groups += 1,
+            Document::SnippetPackage { .. } => duplicates.packages += 1,
+            _ => duplicates.snippets += 1,
+        }
+        if mode == Mode::Replace && claimed.insert(found.key()) {
+            replaced.insert(document.key().id, found);
+            reconciled.remap.insert(document.key().id, found.key().id);
         }
     }
-    let mut claimed = HashSet::new();
+    let remap = |id: Uuid| Some(*reconciled.remap.get(&id).unwrap_or(&id));
     for document in imported {
-        let id = document.key().id;
-        let found = matches.get(&id).copied();
-        if found.is_some() {
-            let duplicates = &mut reconciled.duplicates;
-            match document {
-                Document::Profile { .. } => duplicates.hosts += 1,
-                Document::Group { .. } => duplicates.groups += 1,
-                _ => duplicates.snippets += 1,
-            }
-        }
-        let remap = |id: Option<Uuid>| id.map(|id| *reconciled.remap.get(&id).unwrap_or(&id));
-        let Some(existing) =
-            found.filter(|found| mode == Mode::Replace && claimed.insert(found.key()))
-        else {
+        let Some(&existing) = replaced.get(&document.key().id) else {
             let mut document = document.clone();
-            document.set_parent_group(remap(document.parent_group()));
+            super::map_references(&mut document, remap);
             reconciled.changes.added.push(document);
             continue;
         };
@@ -184,8 +188,8 @@ pub fn reconcile(imported: &[Document], existing: &[Document], mode: Mode) -> Re
                 *existing_port = *port;
                 existing_username.clone_from(username);
                 existing_tags.clone_from(tags);
-                if group_id.is_some() {
-                    updated.set_parent_group(remap(*group_id));
+                if let Some(group) = group_id {
+                    updated.set_parent_group(remap(*group));
                 }
             }
             (
@@ -195,15 +199,12 @@ pub fn reconcile(imported: &[Document], existing: &[Document], mode: Mode) -> Re
                     ..
                 },
             ) => existing_script.clone_from(script),
-            _ => {}
+            _ => continue,
         }
-        if !matches!(document, Document::Group { .. }) {
-            reconciled.changes.updated.push(Update {
-                expected: existing.clone(),
-                document: updated,
-            });
-        }
-        reconciled.remap.insert(id, existing.key().id);
+        reconciled.changes.updated.push(Update {
+            expected: existing.clone(),
+            document: updated,
+        });
     }
     reconciled
 }

@@ -2,10 +2,10 @@ use std::rc::Rc;
 
 use alumnus_client_core::{
     credentials::{self, ProfileCredentials},
-    host_import::{self, Format, Mode, Preview, Reconciled},
+    host_import::{self, Format, Mode, Plan, Preview, Reconciled},
     keychain::{KeyEntry, KeyUpdate},
     replica,
-    termius::{self, LocalKey, Plan},
+    termius::{self, LocalKey, Skipped},
 };
 use alumnus_sync_protocol::Document;
 use gpui::{
@@ -40,17 +40,19 @@ const SOURCES: [(Format, &str, IconName); 5] = [
     (Format::SshConfig, "ssh_config", IconName::FileCode),
 ];
 
-enum Source {
-    File { name: String, preview: Preview },
-    Termius(Plan),
+enum Origin {
+    File(String),
+    Termius(Skipped),
+}
+
+struct Source {
+    origin: Origin,
+    plan: Plan,
 }
 
 impl Source {
     fn preview(&self) -> &Preview {
-        match self {
-            Self::File { preview, .. } => preview,
-            Self::Termius(plan) => &plan.preview,
-        }
+        &self.plan.preview
     }
 }
 
@@ -91,7 +93,7 @@ struct Written {
     failed_credentials: usize,
 }
 
-/// How an import lands in the destination: the reconciled documents, and for each Termius key the
+/// How an import lands in the destination: the reconciled documents, and for each planned key the
 /// Keychain entry it duplicates.
 struct Matched {
     reconciled: Reconciled,
@@ -104,10 +106,7 @@ impl Matched {
         let existing = hosts.library_documents(library);
         Self {
             reconciled: host_import::reconcile(documents, existing, mode),
-            keys: match source {
-                Source::File { .. } => Vec::new(),
-                Source::Termius(plan) => plan.existing_keys(hosts.keychain.read(cx).entries()),
-            },
+            keys: source.plan.existing_keys(hosts.keychain.read(cx).entries()),
         }
     }
 
@@ -285,8 +284,15 @@ impl ImportPage {
                                 .unwrap_or_default()
                                 .to_string_lossy()
                                 .into_owned();
-                            host_import::read(&path, format)
-                                .map(|preview| Some(Source::File { name, preview }))
+                            host_import::read(&path, format).map(|preview| {
+                                Some(Source {
+                                    origin: Origin::File(name),
+                                    plan: Plan {
+                                        preview,
+                                        ..Default::default()
+                                    },
+                                })
+                            })
                         })
                         .await
                         .ok(),
@@ -340,11 +346,11 @@ impl ImportPage {
             let _ = page.update_in(cx, |page, window, cx| {
                 page.reading = None;
                 match result {
-                    Ok(plan) => {
+                    Ok(source) => {
                         page.key_needed = false;
                         page.key_input
                             .update(cx, |input, cx| input.set_value("", window, cx));
-                        page.stage = Stage::Review(Source::Termius(plan));
+                        page.stage = Stage::Review(source);
                     }
                     Err(TermiusFailure::NeedKey) => page.key_needed = true,
                     Err(TermiusFailure::WrongKey) => {
@@ -412,17 +418,9 @@ impl ImportPage {
             Mode::Add => vec![None; keys.len()],
             Mode::Replace => keys,
         };
-        let (keys, writes) = match source {
-            Source::File { .. } => (Vec::new(), Vec::new()),
-            Source::Termius(plan) => (
-                key_updates(plan, &reused, &fallback_label),
-                credential_writes(plan, &reconciled, scope.as_deref()),
-            ),
-        };
-        let unassociated = match source {
-            Source::Termius(plan) => plan.credentials.len() - writes.len(),
-            Source::File { .. } => 0,
-        };
+        let keys = key_updates(&source.plan, &reused, &fallback_label);
+        let writes = credential_writes(&source.plan, &reconciled, scope.as_deref());
+        let unassociated = source.plan.credentials.len() - writes.len();
         let reused_keys = reused.iter().flatten().count();
         let counts = self.text(tr!(
             "import_result",
@@ -556,13 +554,14 @@ impl ImportPage {
     }
 
     fn summary(&self, source: &Source) -> String {
-        match source {
-            Source::File { preview, .. } => self.text(tr!(
+        let plan = &source.plan;
+        match source.origin {
+            Origin::File(_) => self.text(tr!(
                 "import_hosts_counts",
-                hosts = preview.hosts,
-                groups = preview.groups()
+                hosts = plan.preview.hosts,
+                groups = plan.preview.groups()
             )),
-            Source::Termius(plan) => self.text(tr!(
+            Origin::Termius(_) => self.text(tr!(
                 "import_termius_counts",
                 hosts = plan.preview.hosts,
                 groups = plan.preview.groups(),
@@ -579,8 +578,7 @@ impl ImportPage {
         if preview.skipped != 0 {
             lines.push(self.text(tr!("import_hosts_skipped", count = preview.skipped)));
         }
-        if let Source::Termius(plan) = source {
-            let skipped = plan.skipped;
+        if let Origin::Termius(skipped) = source.origin {
             for (count, line) in [
                 (
                     skipped.shared,
@@ -831,9 +829,9 @@ impl ImportPage {
     fn review(&self, source: &Source, cx: &Context<Self>) -> Div {
         let preview = source.preview();
         let empty = preview.documents().is_empty();
-        let name = match source {
-            Source::File { name, .. } => name.clone(),
-            Source::Termius(_) => self.text(tr!("import_termius_title")),
+        let name = match &source.origin {
+            Origin::File(name) => name.clone(),
+            Origin::Termius(_) => self.text(tr!("import_termius_title")),
         };
         ui::section(self.text(tr!("import_hosts_preview")))
             .child(Self::muted(name))
@@ -890,7 +888,7 @@ impl ImportPage {
     }
 }
 
-fn read_termius(pasted: Option<LocalKey>) -> Result<Plan, TermiusFailure> {
+fn read_termius(pasted: Option<LocalKey>) -> Result<Source, TermiusFailure> {
     let dir = termius::locate().ok_or(TermiusFailure::NotFound)?;
     let key = match pasted {
         Some(key) => key,
@@ -900,9 +898,13 @@ fn read_termius(pasted: Option<LocalKey>) -> Result<Plan, TermiusFailure> {
         termius::Error::WrongKey => TermiusFailure::WrongKey,
         _ => TermiusFailure::Read,
     })?;
-    termius::plan(export).map_err(|error| match error {
+    let (plan, skipped) = termius::plan(export).map_err(|error| match error {
         termius::Error::Import(host_import::Error::TooManyRecords) => TermiusFailure::TooMany,
         _ => TermiusFailure::Read,
+    })?;
+    Ok(Source {
+        origin: Origin::Termius(skipped),
+        plan,
     })
 }
 

@@ -1,7 +1,6 @@
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use alumnus_sync_protocol::Document;
-use uuid::Uuid;
 
 use super::*;
 
@@ -193,7 +192,7 @@ fn export_resolves_references_and_plan_attaches_credentials() {
             unreadable: 0,
         }
     );
-    let plan = plan(export).unwrap();
+    let (plan, _) = plan(export).unwrap();
     assert_eq!(
         (
             plan.preview.hosts,
@@ -273,39 +272,4 @@ fn wrong_key_is_reported_when_nothing_opens() {
     let mut reader = reader();
     reader.cipher = XSalsa20Poly1305::new((&[9u8; 32]).into());
     assert!(matches!(reader.export(&records()), Err(Error::WrongKey)));
-}
-
-#[test]
-fn keys_match_keychain_entries_by_public_key_fingerprint() {
-    let generated =
-        crate::keys::generate(crate::keys::KeyGeneration::Ed25519, Some("passphrase")).unwrap();
-    let info = crate::keys::describe(&generated, None).unwrap();
-    let key = |label: &str, private_key: &str| Key {
-        label: label.into(),
-        fingerprint: fingerprint(private_key, "passphrase"),
-        private_key: Zeroizing::new(private_key.into()),
-        passphrase: Zeroizing::new("passphrase".into()),
-    };
-    let entry = |id: u128, fingerprint: &str| crate::keychain::KeyEntry {
-        id: Uuid::from_u128(id),
-        label: "Saved".into(),
-        algorithm: info.algorithm.clone(),
-        public_key: info.public_key.clone(),
-        fingerprint: fingerprint.into(),
-        passphrase_saved: false,
-    };
-    let plan = Plan {
-        preview: Default::default(),
-        keys: vec![key("deploy", &generated), key("broken", "not a key")],
-        credentials: Vec::new(),
-        skipped: Skipped::default(),
-    };
-
-    let existing = plan.existing_keys(&[
-        entry(1, "SHA256:other"),
-        entry(2, &info.fingerprint),
-        entry(3, &info.fingerprint),
-    ]);
-
-    assert_eq!(existing, [Some(Uuid::from_u128(2)), None]);
 }

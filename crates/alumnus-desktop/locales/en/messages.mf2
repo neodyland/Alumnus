@@ -191,6 +191,24 @@ import_duplicates_replace =
   one {{1 existing record will be updated.}}
   * {{{$count} existing records will be updated.}}
 import_result = Added {$added} · Updated {$updated}
+export_title = Export
+export_description = Save one library to an Alumnus backup file. You can import the file again on this page.
+export_library = Library
+export_include_secrets = Include passwords and keys
+export_secrets_help = Saved passwords and keys are encrypted with this passphrase. Alumnus cannot recover it if you forget it.
+export_passphrase = Passphrase
+export_passphrase_confirm = Confirm passphrase
+export_passphrase_required = Enter a passphrase to protect passwords and keys.
+export_passphrase_mismatch = The passphrases do not match.
+export_action = Export…
+export_unavailable = This library is unavailable. Select another library.
+export_failed = The backup could not be saved. Please try again.
+export_done = Backup saved
+export_counts = Hosts {$hosts} · Groups {$groups} · Snippets {$snippets} · Port forwarding rules {$rules}
+export_secret_counts = Keys {$keys} · Credentials {$credentials}
+export_not_exported = Group identities and encrypted records not exported: {$count}
+export_secrets_failed = Passwords and keys that could not be read: {$count}
+export_path = Saved to {$path}
 edit_connection = Edit connection
 edit_host_details = Edit Host Details
 record_move_to = Move to

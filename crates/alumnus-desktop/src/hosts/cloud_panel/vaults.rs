@@ -150,6 +150,19 @@ impl Cloud {
             .is_some_and(|current| Arc::ptr_eq(current, replica))
     }
 
+    pub(in crate::hosts) fn can_read(&self, library: Library) -> bool {
+        match library {
+            Library::Local => true,
+            Library::Cloud(_) => self.can_write(library),
+            Library::Team(id, team) => {
+                self.can_write(Library::Cloud(id))
+                    && self
+                        .connection(id)
+                        .is_some_and(|connection| connection.team(team).is_some())
+            }
+        }
+    }
+
     pub(in crate::hosts) fn can_write(&self, library: Library) -> bool {
         match library {
             Library::Local => true,

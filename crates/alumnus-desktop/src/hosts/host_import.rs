@@ -23,7 +23,7 @@ use tokio::runtime::Handle;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use super::{Hosts, Library, Scope, Workspace, cloud_panel::ReplicaView};
+use super::{Hosts, Library, Scope, Workspace, cloud_panel::ReplicaView, host_export::ExportPanel};
 use crate::{
     tr,
     ui::{
@@ -141,6 +141,7 @@ pub(super) struct ImportPage {
     saving: bool,
     mode: Mode,
     error: Option<String>,
+    pub(super) export: Entity<ExportPanel>,
 }
 
 impl Hosts {
@@ -219,6 +220,7 @@ impl Hosts {
             page.storage.refresh(options, destination, window, cx);
             cx.notify();
         });
+        self.prepare_export(window, cx);
     }
 }
 
@@ -234,6 +236,9 @@ impl ImportPage {
             page.destination = destination;
             page.error = None;
             cx.notify();
+        });
+        let export = cx.new(|cx| {
+            ExportPanel::new(hosts.clone(), runtime.clone(), messages.clone(), window, cx)
         });
         let key_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -254,6 +259,7 @@ impl ImportPage {
             saving: false,
             mode: Mode::Add,
             error: None,
+            export,
         }
     }
 
@@ -748,7 +754,13 @@ impl ImportPage {
             .when(self.reading == Some(Reading::File), |section| {
                 section.child(ui::loading(self.text(tr!("import_hosts_reading")), cx))
             });
-        div().flex().flex_col().gap_4().child(termius).child(files)
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(termius)
+            .child(files)
+            .child(self.export.clone())
     }
 
     fn mode_choice(&self, cx: &Context<Self>) -> Div {

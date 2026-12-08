@@ -22,7 +22,7 @@ if [[ -n $identity && -z $notary_profile || -z $identity && -n $notary_profile ]
     exit 2
 fi
 
-lipo -verify_arch arm64 "$binary"
+lipo "$binary" -verify_arch arm64
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 work_dir=$(mktemp -d "${TMPDIR:-/tmp}/alumnus-macos.XXXXXXXX")
 trap 'python3 -c "import shutil, sys; shutil.rmtree(sys.argv[1])" "$work_dir"' EXIT

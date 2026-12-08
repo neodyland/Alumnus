@@ -9,13 +9,14 @@ use alumnus_client_core::{
 };
 use alumnus_sync_protocol::Document;
 use gpui::{
-    App, Div, Entity, FontWeight, PathPromptOptions, ScrollHandle, WeakEntity, Window, div,
+    Anchor, App, Div, Entity, FontWeight, PathPromptOptions, ScrollHandle, WeakEntity, Window, div,
     prelude::*, px,
 };
 use gpui_component::{
-    Disableable as _, FocusableExt as _, Selectable as _,
+    Disableable as _, FocusableExt as _,
     button::{Button, ButtonVariants as _},
     input::InputState,
+    menu::DropdownMenu as _,
 };
 use gpui_kit_assets::IconName;
 use mf2::{Message, native::NativeI18n};
@@ -33,6 +34,8 @@ use crate::{
 };
 
 mod backup_source;
+
+const TILE_LINE: f32 = 16.;
 
 const SOURCES: [(Format, &str, IconName); 5] = [
     (Format::Putty, "PuTTY", IconName::SquareTerminal),
@@ -141,7 +144,7 @@ pub(super) struct ImportPage {
     stage: Stage,
     reading: Option<Reading>,
     key_needed: bool,
-    other_terminals: bool,
+    termius_open: bool,
     key_input: Entity<InputState>,
     backup: Option<backup_source::Locked>,
     backup_input: Entity<InputState>,
@@ -263,7 +266,7 @@ impl ImportPage {
             stage: Stage::Choose,
             reading: None,
             key_needed: false,
-            other_terminals: false,
+            termius_open: false,
             key_input,
             backup: None,
             backup_input,
@@ -706,7 +709,7 @@ impl ImportPage {
         Button::new(id)
             .ghost()
             .w(px(76.))
-            .h(px(102.))
+            .h(px(112.))
             .p_0()
             .accessibility_label(name.clone())
             .focus_ring(window.last_input_was_keyboard())
@@ -731,6 +734,11 @@ impl ImportPage {
                     )
                     .child(
                         div()
+                            .w_full()
+                            .h(px(2. * TILE_LINE))
+                            .line_height(px(TILE_LINE))
+                            .text_center()
+                            .whitespace_normal()
                             .text_size(px(TEXT_SM))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(name),
@@ -739,6 +747,8 @@ impl ImportPage {
     }
 
     fn sources(&self, window: &Window, cx: &Context<Self>) -> Div {
+        let page = cx.weak_entity();
+        let termius = self.text(tr!("import_termius_title"));
         div()
             .flex()
             .flex_wrap()
@@ -755,11 +765,22 @@ impl ImportPage {
                     IconName::Ellipsis,
                     window,
                 )
-                .selected(self.other_terminals)
-                .on_click(cx.listener(|page, _, _, cx| {
-                    page.other_terminals = !page.other_terminals;
-                    cx.notify();
-                })),
+                .dropdown_menu_with_anchor(Anchor::TopLeft, move |menu, _, _| {
+                    let page = page.clone();
+                    menu.item(
+                        ui::popup_menu_item(termius.clone(), IconName::SquareTerminal).on_click(
+                            move |_, window, cx| {
+                                let page = page.clone();
+                                window.defer(cx, move |window, cx| {
+                                    let _ = page.update(cx, |page, cx| {
+                                        page.termius_open = true;
+                                        page.read_termius(window, cx);
+                                    });
+                                });
+                            },
+                        ),
+                    )
+                }),
             )
     }
 
@@ -811,7 +832,7 @@ impl ImportPage {
             .flex_col()
             .gap_4()
             .child(files)
-            .when(self.other_terminals, |page| page.child(termius))
+            .when(self.termius_open, |page| page.child(termius))
             .child(self.backup_section(cx))
             .child(self.export.clone())
     }

@@ -148,6 +148,7 @@ pub fn export(documents: &[Document]) -> Export {
 }
 
 /// A backup file read back.
+#[derive(Clone)]
 pub struct Backup {
     pub library: String,
     pub created_at: String,

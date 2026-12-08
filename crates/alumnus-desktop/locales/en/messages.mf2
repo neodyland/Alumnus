@@ -184,6 +184,11 @@ import_duplicate_snippets =
   .match $count
   one {{1 snippet}}
   * {{{$count} snippets}}
+import_duplicate_packages =
+  .input {$count :integer}
+  .match $count
+  one {{1 snippet package}}
+  * {{{$count} snippet packages}}
 import_duplicates_add = Already in {$library}: {$records}. Adding creates duplicates.
 import_duplicates_replace =
   .input {$count :integer}
@@ -191,6 +196,20 @@ import_duplicates_replace =
   one {{1 existing record will be updated.}}
   * {{{$count} existing records will be updated.}}
 import_result = Added {$added} · Updated {$updated}
+import_backup_title = Alumnus backup
+import_backup_description = Hosts, groups, snippets, and port forwarding rules from a backup made with Export below, with passwords and keys when the backup includes them.
+import_backup_action = Choose backup file
+import_backup_choose = Choose an Alumnus backup
+import_backup_locked = {$file} includes passwords and keys. Enter the passphrase it was exported with.
+import_backup_passphrase = Backup passphrase
+import_backup_unlock = Unlock backup
+import_backup_wrong = The passphrase is wrong, or the backup was changed after export.
+import_backup_invalid = This file is not an Alumnus backup.
+import_backup_version = This backup was made by a newer version of Alumnus.
+import_backup_file_large = Choose a backup of 16 MiB or less.
+import_backup_read_failed = Could not read the backup file.
+import_backup_counts = Hosts {$hosts} · Groups {$groups} · Snippets {$snippets} · Port forwarding rules {$rules} · Keys {$keys} · Credentials {$credentials}
+import_backup_key_label = Imported key
 export_title = Export
 export_description = Save one library to an Alumnus backup file. You can import the file again on this page.
 export_library = Library

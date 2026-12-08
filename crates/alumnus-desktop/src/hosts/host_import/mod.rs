@@ -32,6 +32,8 @@ use crate::{
     },
 };
 
+mod backup_source;
+
 const SOURCES: [(Format, &str, IconName); 5] = [
     (Format::Putty, "PuTTY", IconName::SquareTerminal),
     (Format::MobaXterm, "MobaXterm", IconName::Monitor),
@@ -43,6 +45,7 @@ const SOURCES: [(Format, &str, IconName); 5] = [
 enum Origin {
     File(String),
     Termius(Skipped),
+    Backup(String),
 }
 
 struct Source {
@@ -71,6 +74,7 @@ enum Stage {
 enum Reading {
     File,
     Termius,
+    Backup,
 }
 
 enum TermiusFailure {
@@ -138,6 +142,8 @@ pub(super) struct ImportPage {
     reading: Option<Reading>,
     key_needed: bool,
     key_input: Entity<InputState>,
+    backup: Option<backup_source::Locked>,
+    backup_input: Entity<InputState>,
     saving: bool,
     mode: Mode,
     error: Option<String>,
@@ -240,6 +246,7 @@ impl ImportPage {
         let export = cx.new(|cx| {
             ExportPanel::new(hosts.clone(), runtime.clone(), messages.clone(), window, cx)
         });
+        let backup_input = cx.new(|cx| InputState::new(window, cx).masked(true));
         let key_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .masked(true)
@@ -256,6 +263,8 @@ impl ImportPage {
             reading: None,
             key_needed: false,
             key_input,
+            backup: None,
+            backup_input,
             saving: false,
             mode: Mode::Add,
             error: None,
@@ -390,7 +399,10 @@ impl ImportPage {
         let library = self.destination;
         let mode = self.mode;
         let summary = self.summary(source);
-        let fallback_label = self.text(tr!("import_termius_key_label"));
+        let fallback_label = self.text(match source.origin {
+            Origin::Backup(_) => tr!("import_backup_key_label"),
+            _ => tr!("import_termius_key_label"),
+        });
         let Some(target) = self
             .hosts
             .update(cx, |hosts, cx| {
@@ -575,6 +587,20 @@ impl ImportPage {
                 credentials = plan.credentials.len(),
                 snippets = plan.preview.snippets
             )),
+            Origin::Backup(_) => self.text(tr!(
+                "import_backup_counts",
+                hosts = plan.preview.hosts,
+                groups = plan.preview.groups(),
+                snippets = plan.preview.snippets,
+                rules = plan
+                    .preview
+                    .documents()
+                    .iter()
+                    .filter(|document| matches!(document, Document::ForwardingRule { .. }))
+                    .count(),
+                keys = plan.keys.len(),
+                credentials = plan.credentials.len()
+            )),
         }
     }
 
@@ -630,13 +656,17 @@ impl ImportPage {
                     .iter()
                     .filter(|record| !matches!(record, Document::Profile { .. })),
             )
-            .take(VISIBLE_RECORDS)
             .filter_map(|record| match record {
                 Document::Profile { name, host, .. } => Some((IconName::Server, name, Some(host))),
                 Document::Group { name, .. } => Some((IconName::LayoutGrid, name, None)),
                 Document::Snippet { name, .. } => Some((IconName::Braces, name, None)),
+                Document::SnippetPackage { name, .. } => Some((IconName::Package, name, None)),
+                Document::ForwardingRule { name, .. } => {
+                    Some((IconName::ArrowLeftRight, name, None))
+                }
                 _ => None,
-            });
+            })
+            .take(VISIBLE_RECORDS);
         div()
             .w_full()
             .rounded(px(ui::CONTROL_RADIUS))
@@ -759,6 +789,7 @@ impl ImportPage {
             .flex_col()
             .gap_4()
             .child(termius)
+            .child(self.backup_section(cx))
             .child(files)
             .child(self.export.clone())
     }
@@ -818,6 +849,10 @@ impl ImportPage {
                         duplicates.snippets,
                         tr!("import_duplicate_snippets", count = duplicates.snippets),
                     ),
+                    (
+                        duplicates.packages,
+                        tr!("import_duplicate_packages", count = duplicates.packages),
+                    ),
                 ]
                 .into_iter()
                 .filter(|(count, _)| *count != 0)
@@ -844,6 +879,7 @@ impl ImportPage {
         let name = match &source.origin {
             Origin::File(name) => name.clone(),
             Origin::Termius(_) => self.text(tr!("import_termius_title")),
+            Origin::Backup(name) => name.clone(),
         };
         ui::section(self.text(tr!("import_hosts_preview")))
             .child(Self::muted(name))

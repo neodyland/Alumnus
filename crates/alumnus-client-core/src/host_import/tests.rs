@@ -139,3 +139,232 @@ fn ssh_config_applies_static_defaults_in_file_order() {
             if host == "example.net" && username == "operator" && *port == Some(expected)));
     }
 }
+
+mod reconciling {
+    use alumnus_sync_protocol::{Document, ProxyKind, ProxySettings, TerminalSettings};
+    use uuid::Uuid;
+
+    use super::super::{Duplicates, Host, Mode, Preview, Update, reconcile};
+
+    fn existing_profile(id: u128, host: &str, port: Option<u16>, group: Option<u128>) -> Document {
+        Document::Profile {
+            id: Uuid::from_u128(id),
+            name: "Saved".into(),
+            host: host.into(),
+            port,
+            username: "alice".into(),
+            group_id: group.map(Uuid::from_u128),
+            backspace: None,
+            terminal: TerminalSettings {
+                mosh: true,
+                ..Default::default()
+            },
+            proxy: Some(ProxySettings {
+                kind: ProxyKind::Socks5,
+                host: "proxy.example".into(),
+                port: 1080,
+                requires_authentication: false,
+            }),
+            tags: vec!["old".into()],
+            jump_hosts: None,
+            use_host_defaults: false,
+            use_host_credentials: false,
+            prefer_group_credentials: false,
+        }
+    }
+
+    fn existing_group(id: u128, name: &str, parent: Option<u128>) -> Document {
+        Document::Group {
+            id: Uuid::from_u128(id),
+            name: name.into(),
+            parent_id: parent.map(Uuid::from_u128),
+            settings: Default::default(),
+        }
+    }
+
+    fn existing_snippet(id: u128, name: &str, script: &str) -> Document {
+        Document::Snippet {
+            id: Uuid::from_u128(id),
+            name: name.into(),
+            script: script.into(),
+            package_id: None,
+            targets: Vec::new(),
+        }
+    }
+
+    fn import_host(preview: &mut Preview, address: &str, username: &str, group: &[&str]) -> Uuid {
+        preview
+            .host(
+                Host {
+                    name: "Imported",
+                    address,
+                    username,
+                    port: Some(22),
+                    tags: vec!["new".into()],
+                },
+                group,
+            )
+            .unwrap()
+            .unwrap()
+    }
+
+    #[test]
+    fn hosts_match_on_canonical_address_default_port_and_username() {
+        let existing = [
+            existing_profile(1, "Server.EXAMPLE", None, None),
+            existing_profile(2, "::1", Some(22), None),
+        ];
+        let mut preview = Preview::default();
+        let by_name = import_host(&mut preview, " server.example ", "alice", &[]);
+        let by_address = import_host(&mut preview, "[0:0:0:0:0:0:0:1]", "alice", &[]);
+        let other_user = import_host(&mut preview, "server.example", "bob", &[]);
+
+        let reconciled = reconcile(preview.documents(), &existing, Mode::Replace);
+
+        assert_eq!(
+            reconciled.duplicates,
+            Duplicates {
+                hosts: 2,
+                groups: 0,
+                snippets: 0
+            }
+        );
+        assert_eq!(reconciled.remap.len(), 2);
+        assert_eq!(reconciled.remap[&by_name], Uuid::from_u128(1));
+        assert_eq!(reconciled.remap[&by_address], Uuid::from_u128(2));
+        assert_eq!(
+            reconciled
+                .changes
+                .added
+                .iter()
+                .map(|document| document.key().id)
+                .collect::<Vec<_>>(),
+            [other_user]
+        );
+    }
+
+    #[test]
+    fn replaced_profiles_take_the_imported_endpoint_and_keep_their_settings() {
+        let existing = [existing_profile(1, "server.example", None, None)];
+        let mut preview = Preview::default();
+        import_host(&mut preview, "SERVER.example", "alice", &[]);
+
+        let reconciled = reconcile(preview.documents(), &existing, Mode::Replace);
+
+        let mut expected = existing_profile(1, "SERVER.example", Some(22), None);
+        if let Document::Profile { name, tags, .. } = &mut expected {
+            *name = "Imported".into();
+            *tags = vec!["new".into()];
+        }
+        assert_eq!(
+            reconciled.changes.updated,
+            [Update {
+                expected: existing[0].clone(),
+                document: expected,
+            }]
+        );
+        assert!(reconciled.changes.added.is_empty());
+    }
+
+    #[test]
+    fn replace_merges_groups_by_path_and_reparents_their_children() {
+        let existing = [
+            existing_group(1, "Prod", None),
+            existing_group(2, "Web", Some(9)),
+            existing_group(9, "Staging", None),
+        ];
+        let mut preview = Preview::default();
+        let in_prod = import_host(&mut preview, "a.example", "alice", &["Prod"]);
+        let in_web = import_host(&mut preview, "b.example", "alice", &["Prod", "Web"]);
+
+        let reconciled = reconcile(preview.documents(), &existing, Mode::Replace);
+
+        let added = &reconciled.changes.added;
+        let web = added
+            .iter()
+            .find(|document| matches!(document, Document::Group { name, .. } if name == "Web"))
+            .unwrap();
+        assert_eq!(web.parent_group(), Some(Uuid::from_u128(1)));
+        assert_eq!(
+            added
+                .iter()
+                .map(|document| (document.key().id, document.parent_group()))
+                .filter(|(id, _)| *id != web.key().id)
+                .collect::<Vec<_>>(),
+            [
+                (in_prod, Some(Uuid::from_u128(1))),
+                (in_web, Some(web.key().id))
+            ]
+        );
+        assert_eq!(reconciled.duplicates.groups, 1);
+        assert!(reconciled.changes.updated.is_empty());
+    }
+
+    #[test]
+    fn replace_updates_a_snippet_script_by_trimmed_name() {
+        let existing = [existing_snippet(1, "uptime", "uptime")];
+        let mut preview = Preview::default();
+        preview.snippet(" uptime ", "uptime -p").unwrap();
+
+        let reconciled = reconcile(preview.documents(), &existing, Mode::Replace);
+
+        assert_eq!(
+            reconciled.changes.updated,
+            [Update {
+                expected: existing[0].clone(),
+                document: existing_snippet(1, "uptime", "uptime -p"),
+            }]
+        );
+        assert_eq!(reconciled.duplicates.snippets, 1);
+    }
+
+    #[test]
+    fn add_counts_duplicates_and_writes_every_record_new() {
+        let existing = [
+            existing_group(1, "Prod", None),
+            existing_profile(2, "a.example", Some(22), Some(1)),
+            existing_snippet(3, "uptime", "uptime"),
+        ];
+        let mut preview = Preview::default();
+        import_host(&mut preview, "a.example", "alice", &["Prod"]);
+        import_host(&mut preview, "b.example", "alice", &["Prod"]);
+        preview.snippet("uptime", "uptime").unwrap();
+
+        let reconciled = reconcile(preview.documents(), &existing, Mode::Add);
+
+        assert_eq!(
+            reconciled.duplicates,
+            Duplicates {
+                hosts: 1,
+                groups: 1,
+                snippets: 1
+            }
+        );
+        assert_eq!(reconciled.changes.added, preview.documents());
+        assert!(reconciled.changes.updated.is_empty());
+        assert!(reconciled.remap.is_empty());
+    }
+
+    #[test]
+    fn duplicates_pick_the_first_existing_record_and_update_it_once() {
+        let mut second = existing_profile(1, "a.example", Some(22), None);
+        let mut first = existing_profile(2, "a.example", Some(22), None);
+        if let (Document::Profile { name: second, .. }, Document::Profile { name: first, .. }) =
+            (&mut second, &mut first)
+        {
+            *second = "Beta".into();
+            *first = "Alpha".into();
+        }
+        let existing = [second, first];
+        let mut preview = Preview::default();
+        let claimed = import_host(&mut preview, "a.example", "alice", &[]);
+        let extra = import_host(&mut preview, "a.example", "alice", &[]);
+
+        let reconciled = reconcile(preview.documents(), &existing, Mode::Replace);
+
+        assert_eq!(reconciled.remap[&claimed], Uuid::from_u128(2));
+        assert_eq!(reconciled.changes.updated.len(), 1);
+        assert_eq!(reconciled.changes.added[0].key().id, extra);
+        assert_eq!(reconciled.duplicates.hosts, 2);
+    }
+}

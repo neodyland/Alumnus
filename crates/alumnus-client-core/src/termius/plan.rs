@@ -2,7 +2,10 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use super::{Error, Export, Key, Skipped};
-use crate::host_import::{Host, Preview};
+use crate::{
+    host_import::{Host, Preview},
+    keychain::KeyEntry,
+};
 
 /// What a Termius export turns into: hosts, groups, and snippets ready for one library write, the
 /// keys to add to the keychain first, and the credentials to attach to the new profiles after.
@@ -11,6 +14,22 @@ pub struct Plan {
     pub keys: Vec<Key>,
     pub credentials: Vec<Credential>,
     pub skipped: Skipped,
+}
+
+impl Plan {
+    /// For each of [`Plan::keys`], the first Keychain entry with the same public-key fingerprint.
+    pub fn existing_keys(&self, entries: &[KeyEntry]) -> Vec<Option<Uuid>> {
+        self.keys
+            .iter()
+            .map(|key| {
+                let fingerprint = key.fingerprint.as_deref()?;
+                entries
+                    .iter()
+                    .find(|entry| entry.fingerprint == fingerprint)
+                    .map(|entry| entry.id)
+            })
+            .collect()
+    }
 }
 
 pub struct Credential {

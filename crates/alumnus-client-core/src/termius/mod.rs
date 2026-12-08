@@ -81,6 +81,18 @@ pub struct Key {
     pub label: String,
     pub private_key: Zeroizing<String>,
     pub passphrase: Zeroizing<String>,
+    /// SHA-256 fingerprint of the public key, when the key can be parsed.
+    pub fingerprint: Option<String>,
+}
+
+fn fingerprint(private_key: &str, passphrase: &str) -> Option<String> {
+    crate::keys::describe(private_key, None)
+        .or_else(|error| match passphrase {
+            "" => Err(error),
+            passphrase => crate::keys::describe(private_key, Some(passphrase)),
+        })
+        .ok()
+        .map(|info| info.fingerprint)
 }
 
 pub struct Snippet {
@@ -405,6 +417,7 @@ impl Reader {
             index.insert(id.to_bits(), keys.len());
             keys.push(Key {
                 label: label.to_string(),
+                fingerprint: fingerprint(&private_key, &passphrase),
                 private_key,
                 passphrase,
             });

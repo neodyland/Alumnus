@@ -8,5 +8,7 @@ mod ssh_config;
 mod tests;
 
 mod preview;
+mod reconcile;
 
 pub use preview::*;
+pub use reconcile::*;

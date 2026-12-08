@@ -22,13 +22,16 @@ jobs:
           - os: windows-2025
             artifact: windows-x64
             target: x86_64-pc-windows-msvc
+            self_hosted: '{"group": "windows-ci", "labels": ["um790pro"]}'
           - os: macos-15
             artifact: macos-arm64
             target: aarch64-apple-darwin
+            self_hosted: ""
           - os: ubuntu-24.04
             artifact: linux-x64
             target: x86_64-unknown-linux-gnu
-    runs-on: ${{ matrix.os }}
+            self_hosted: '{"group": "debian-ci", "labels": ["um790pro"]}'
+    runs-on: ${{ matrix.self_hosted != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(matrix.self_hosted) || matrix.os }}
     env:
       MACOSX_DEPLOYMENT_TARGET: "15.0"
     steps:
@@ -108,7 +111,7 @@ jobs:
           if-no-files-found: error
 
   server:
-    runs-on: ubuntu-24.04
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('{"group": "debian-ci", "labels": ["um790pro"]}') || 'ubuntu-24.04' }}
     services:
       postgres:
         image: postgres:17-alpine
@@ -141,7 +144,7 @@ jobs:
           if-no-files-found: error
 
   windows-features:
-    runs-on: windows-2025
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('{"group": "windows-ci", "labels": ["um790pro"]}') || 'windows-2025' }}
     strategy:
       fail-fast: false
       matrix:

@@ -388,6 +388,10 @@ impl ImportPage {
         let owner = self.hosts.clone();
         let cloud = replica.clone();
         let connection = library.connection();
+        let changes = host_import::Changes {
+            added: documents.clone(),
+            updated: Vec::new(),
+        };
         let write = self.runtime.spawn(async move {
             let mut imported = Vec::new();
             for update in keys {
@@ -398,7 +402,7 @@ impl ImportPage {
             }
             let view = match cloud {
                 Some(replica) => replica
-                    .import_hosts(documents)
+                    .import_hosts(changes)
                     .await
                     .map(|(documents, issues)| ReplicaView::cloud(documents, issues))
                     .map_err(|error| match error {
@@ -406,7 +410,7 @@ impl ImportPage {
                         _ => WriteFailure::Save,
                     }),
                 None => store
-                    .import_local_hosts(&documents)
+                    .import_local_hosts(&changes)
                     .await
                     .map(ReplicaView::local)
                     .map_err(|_| WriteFailure::Save),

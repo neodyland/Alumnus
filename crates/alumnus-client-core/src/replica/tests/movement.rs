@@ -1,4 +1,6 @@
 use super::*;
+use crate::host_import::{Changes, Update};
+use crate::store::StoreError;
 
 #[tokio::test]
 async fn moving_a_host_unlinks_confirmed_references_and_rebinds_its_identity() {
@@ -121,6 +123,13 @@ async fn moving_a_host_unlinks_confirmed_references_and_rebinds_its_identity() {
     );
 }
 
+fn added(documents: &[Document]) -> Changes {
+    Changes {
+        added: documents.to_vec(),
+        updated: Vec::new(),
+    }
+}
+
 #[tokio::test]
 pub(super) async fn host_import_keeps_batches_atomic_in_local_storage_and_the_replica() {
     let (store, replica) = storage_replica(Vec::new()).await;
@@ -132,15 +141,18 @@ pub(super) async fn host_import_keeps_batches_atomic_in_local_storage_and_the_re
         unreachable!();
     };
     let original = vec![parent.clone(), host];
-    store.import_local_hosts(&original).await.unwrap();
-    replica.import_hosts(original.clone()).await.unwrap();
+    store.import_local_hosts(&added(&original)).await.unwrap();
+    replica.import_hosts(added(&original)).await.unwrap();
     assert!(replica.has_pending_changes().await.unwrap());
 
     let Some(new_group) = group(Uuid::new_v4(), "New").into_document() else {
         unreachable!();
     };
-    let conflicting = vec![new_group, parent];
-    assert!(store.import_local_hosts(&conflicting).await.is_err());
+    let conflicting = added(&[new_group, parent]);
+    assert!(matches!(
+        store.import_local_hosts(&conflicting).await,
+        Err(StoreError::HostsChanged)
+    ));
     assert!(matches!(
         replica.import_hosts(conflicting).await,
         Err(Error::Conflict)
@@ -151,6 +163,71 @@ pub(super) async fn host_import_keeps_batches_atomic_in_local_storage_and_the_re
     ] {
         assert_eq!(documents.len(), original.len());
         assert!(original.iter().all(|document| documents.contains(document)));
+    }
+}
+
+#[tokio::test]
+pub(super) async fn host_import_updates_unchanged_records_and_rejects_changed_ones() {
+    let (store, replica) = storage_replica(Vec::new()).await;
+    let group_id = Uuid::new_v4();
+    let Some(parent) = group(group_id, "Imported").into_document() else {
+        unreachable!();
+    };
+    let Some(host) = profile(Uuid::new_v4(), group_id).into_document() else {
+        unreachable!();
+    };
+    let original = [parent, host.clone()];
+    store.import_local_hosts(&added(&original)).await.unwrap();
+    replica.import_hosts(added(&original)).await.unwrap();
+
+    let mut renamed = host.clone();
+    if let Document::Profile { name, .. } = &mut renamed {
+        *name = "Renamed".into();
+    }
+    let Some(child) = profile(Uuid::new_v4(), group_id).into_document() else {
+        unreachable!();
+    };
+    let changes = Changes {
+        added: vec![child.clone()],
+        updated: vec![Update {
+            expected: host.clone(),
+            document: renamed.clone(),
+        }],
+    };
+    let stored = store.import_local_hosts(&changes).await.unwrap();
+    let (synced, _) = replica.import_hosts(changes.clone()).await.unwrap();
+    for documents in [stored, synced] {
+        assert_eq!(documents.len(), 3);
+        assert!(documents.contains(&renamed));
+        assert!(documents.contains(&child));
+        assert!(!documents.contains(&host));
+    }
+
+    let stale = Changes {
+        added: vec![
+            profile(Uuid::new_v4(), group_id)
+                .into_document()
+                .unwrap_or_else(|| unreachable!()),
+        ],
+        updated: vec![Update {
+            expected: host,
+            document: renamed.clone(),
+        }],
+    };
+    assert!(matches!(
+        store.import_local_hosts(&stale).await,
+        Err(StoreError::HostsChanged)
+    ));
+    assert!(matches!(
+        replica.import_hosts(stale).await,
+        Err(Error::Conflict)
+    ));
+    for documents in [
+        store.local_documents().await.unwrap(),
+        replica.documents().await.unwrap(),
+    ] {
+        assert_eq!(documents.len(), 3);
+        assert!(documents.contains(&renamed));
     }
 }
 

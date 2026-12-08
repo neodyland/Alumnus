@@ -1,4 +1,4 @@
-use super::{Format, parse, read, validate_import};
+use super::{Format, Mode, parse, read, reconcile, validate_import};
 use alumnus_sync_protocol::Document;
 
 fn names(records: &[Document]) -> Vec<&str> {
@@ -37,7 +37,7 @@ fn csv_imports_groups_and_quoted_fields_and_skips_other_protocols() {
         matches!(&records[2], Document::Profile { port: Some(2222), tags, username, .. }
         if tags == &["blue", "green"] && username == "deploy")
     );
-    validate_import(records).unwrap();
+    validate_import(&reconcile(records, &[], Mode::Add).changes, &[]).unwrap();
 }
 
 #[test]
@@ -144,7 +144,7 @@ mod reconciling {
     use alumnus_sync_protocol::{Document, ProxyKind, ProxySettings, TerminalSettings};
     use uuid::Uuid;
 
-    use super::super::{Duplicates, Host, Mode, Preview, Update, reconcile};
+    use super::super::{Duplicates, Host, Mode, Preview, Update, reconcile, validate_import};
 
     fn existing_profile(id: u128, host: &str, port: Option<u16>, group: Option<u128>) -> Document {
         Document::Profile {
@@ -241,6 +241,7 @@ mod reconciling {
                 .collect::<Vec<_>>(),
             [other_user]
         );
+        validate_import(&reconciled.changes, &existing).unwrap();
     }
 
     #[test]
@@ -298,6 +299,7 @@ mod reconciling {
         );
         assert_eq!(reconciled.duplicates.groups, 1);
         assert!(reconciled.changes.updated.is_empty());
+        validate_import(&reconciled.changes, &existing).unwrap();
     }
 
     #[test]

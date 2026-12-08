@@ -84,10 +84,28 @@ pub(super) fn parse(text: &str, format: Format) -> Result<Preview, Error> {
     Ok(preview)
 }
 
-pub(crate) fn validate_import(documents: &[Document]) -> Result<(), InvalidField> {
-    let mut keys = std::collections::HashSet::new();
-    for document in documents {
-        let key = document.key();
+/// Checks an import against the library's `existing` documents: only importable kinds, no key
+/// written twice, updates that keep their key, and every parent group either in the library or
+/// added before its children.
+pub(crate) fn validate_import(
+    changes: &Changes,
+    existing: &[Document],
+) -> Result<(), InvalidField> {
+    let mut groups: HashSet<Uuid> = existing
+        .iter()
+        .filter(|document| matches!(document, Document::Group { .. }))
+        .map(|document| document.key().id)
+        .collect();
+    let mut keys = HashSet::new();
+    let updates = changes.updated.iter().map(|update| {
+        let importable = update.document.key() == update.expected.key()
+            && matches!(
+                update.document,
+                Document::Profile { .. } | Document::Snippet { .. }
+            );
+        (&update.document, importable)
+    });
+    let added = changes.added.iter().map(|document| {
         let importable = match document {
             Document::Group { .. } | Document::Profile { .. } => true,
             Document::Snippet {
@@ -97,18 +115,22 @@ pub(crate) fn validate_import(documents: &[Document]) -> Result<(), InvalidField
             } => targets.is_empty(),
             _ => false,
         };
+        (document, importable)
+    });
+    for (document, importable) in added.chain(updates) {
+        let key = document.key();
         if !importable
             || !keys.insert(key)
-            || document.parent_group().is_some_and(|id| {
-                !keys.contains(&alumnus_sync_protocol::EntityKey {
-                    kind: EntityKind::Group,
-                    id,
-                })
-            })
+            || document
+                .parent_group()
+                .is_some_and(|id| !groups.contains(&id))
         {
             return Err(InvalidField::ParentGroup);
         }
         document.validate()?;
+        if key.kind == EntityKind::Group {
+            groups.insert(key.id);
+        }
     }
     Ok(())
 }

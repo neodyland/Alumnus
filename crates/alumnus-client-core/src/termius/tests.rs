@@ -263,7 +263,9 @@ fn export_resolves_references_and_plan_attaches_credentials() {
         Some("hunter2")
     );
     assert_eq!(credential.key, Some(0));
-    crate::host_import::validate_import(documents).unwrap();
+    let changes =
+        crate::host_import::reconcile(documents, &[], crate::host_import::Mode::Add).changes;
+    crate::host_import::validate_import(&changes, &[]).unwrap();
 }
 
 #[test]

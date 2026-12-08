@@ -13,7 +13,7 @@ use gpui::{
     prelude::*, px,
 };
 use gpui_component::{
-    Disableable as _, FocusableExt as _,
+    Disableable as _, FocusableExt as _, Selectable as _,
     button::{Button, ButtonVariants as _},
     input::InputState,
 };
@@ -141,6 +141,7 @@ pub(super) struct ImportPage {
     stage: Stage,
     reading: Option<Reading>,
     key_needed: bool,
+    other_terminals: bool,
     key_input: Entity<InputState>,
     backup: Option<backup_source::Locked>,
     backup_input: Entity<InputState>,
@@ -262,6 +263,7 @@ impl ImportPage {
             stage: Stage::Choose,
             reading: None,
             key_needed: false,
+            other_terminals: false,
             key_input,
             backup: None,
             backup_input,
@@ -700,56 +702,76 @@ impl ImportPage {
             })
     }
 
+    fn tile(&self, id: &'static str, name: String, icon: IconName, window: &Window) -> Button {
+        Button::new(id)
+            .ghost()
+            .w(px(76.))
+            .h(px(102.))
+            .p_0()
+            .accessibility_label(name.clone())
+            .focus_ring(window.last_input_was_keyboard())
+            .disabled(self.reading.is_some() || self.saving)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(68.))
+                            .rounded(px(ui::SECTION_RADIUS))
+                            .border_1()
+                            .border_color(DIVIDER.rgb())
+                            .bg(CONTROL.rgb())
+                            .child(ui::icon(icon, 22.)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(TEXT_SM))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(name),
+                    ),
+            )
+    }
+
     fn sources(&self, window: &Window, cx: &Context<Self>) -> Div {
         div()
             .flex()
             .flex_wrap()
             .gap_4()
             .children(SOURCES.into_iter().map(|(format, name, icon)| {
-                Button::new(name)
-                    .ghost()
-                    .w(px(76.))
-                    .h(px(102.))
-                    .p_0()
-                    .accessibility_label(name)
-                    .focus_ring(window.last_input_was_keyboard())
-                    .disabled(self.reading.is_some() || self.saving)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .size(px(68.))
-                                    .rounded(px(ui::SECTION_RADIUS))
-                                    .border_1()
-                                    .border_color(DIVIDER.rgb())
-                                    .bg(CONTROL.rgb())
-                                    .child(ui::icon(icon, 22.)),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(TEXT_SM))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(name),
-                            ),
-                    )
-                    .on_click(
-                        cx.listener(move |page, _, window, cx| {
-                            page.choose_file(format, window, cx)
-                        }),
-                    )
+                self.tile(name, name.to_owned(), icon, window).on_click(
+                    cx.listener(move |page, _, window, cx| page.choose_file(format, window, cx)),
+                )
             }))
+            .child(
+                self.tile(
+                    "import-other-terminals",
+                    self.text(tr!("import_other_terminals")),
+                    IconName::Ellipsis,
+                    window,
+                )
+                .selected(self.other_terminals)
+                .on_click(cx.listener(|page, _, _, cx| {
+                    page.other_terminals = !page.other_terminals;
+                    cx.notify();
+                })),
+            )
     }
 
     fn choose(&self, window: &Window, cx: &Context<Self>) -> Div {
         let termius = ui::section(self.text(tr!("import_termius_title")))
             .child(Self::muted(self.text(tr!("import_termius_description"))))
+            .child(
+                div()
+                    .text_size(px(TEXT_SM))
+                    .text_color(MUTED.rgb())
+                    .child(self.text(tr!("import_termius_trademark"))),
+            )
             .when(self.key_needed, |section| {
                 section
                     .child(Self::muted(self.text(tr!("import_termius_key_help"))))
@@ -788,9 +810,9 @@ impl ImportPage {
             .flex()
             .flex_col()
             .gap_4()
-            .child(termius)
-            .child(self.backup_section(cx))
             .child(files)
+            .when(self.other_terminals, |page| page.child(termius))
+            .child(self.backup_section(cx))
             .child(self.export.clone())
     }
 

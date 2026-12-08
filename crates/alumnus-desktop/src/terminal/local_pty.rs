@@ -1,5 +1,6 @@
 use std::{
     error::Error,
+    ffi::OsString,
     io::{self, Read, Write},
     path::PathBuf,
     sync::{Arc, LazyLock, Mutex},
@@ -10,18 +11,28 @@ use std::{
 #[cfg(unix)]
 use std::{
     fs::File,
-    os::fd::{AsRawFd, BorrowedFd},
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd},
+        unix::process::CommandExt as _,
+    },
+    process::{Child as ProcessChild, Command as ProcessCommand, Stdio},
 };
 
 use alumnus_client_core::ssh::{Command, TerminalSize};
-use portable_pty::{CommandBuilder, ExitStatus, MasterPty, PtySize, native_pty_system};
+use portable_pty::{CommandBuilder, ExitStatus, PtySize};
+#[cfg(windows)]
+use portable_pty::{MasterPty, native_pty_system};
 use tokio::{runtime::Handle, sync::mpsc};
 use tokio_util::sync::{CancellationToken, DropGuard};
 
 use super::{START_SIZE, local::Event};
 
 type PtyResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
-type Master = Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>;
+#[cfg(unix)]
+type MasterHandle = UnixMaster;
+#[cfg(windows)]
+type MasterHandle = Box<dyn MasterPty + Send>;
+type Master = Arc<Mutex<Option<MasterHandle>>>;
 
 #[cfg(unix)]
 type Reader = File;
@@ -34,6 +45,95 @@ type Writer = Box<dyn Write + Send>;
 
 const CHILD_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const EXIT_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
+
+pub(super) struct PtyCommand {
+    program: PathBuf,
+    args: Vec<OsString>,
+    cwd: Option<PathBuf>,
+    env: Vec<(OsString, Option<OsString>)>,
+}
+
+impl PtyCommand {
+    pub(super) fn new(program: impl Into<PathBuf>) -> Self {
+        Self {
+            program: program.into(),
+            args: Vec::new(),
+            cwd: None,
+            env: Vec::new(),
+        }
+    }
+
+    pub(super) fn arg(&mut self, arg: impl Into<OsString>) {
+        self.args.push(arg.into());
+    }
+
+    pub(super) fn cwd(&mut self, directory: impl Into<PathBuf>) {
+        self.cwd = Some(directory.into());
+    }
+
+    pub(super) fn env(&mut self, key: impl Into<OsString>, value: impl Into<OsString>) {
+        self.env.push((key.into(), Some(value.into())));
+    }
+
+    pub(super) fn env_remove(&mut self, key: impl Into<OsString>) {
+        self.env.push((key.into(), None));
+    }
+
+    #[cfg(windows)]
+    fn into_portable(self) -> CommandBuilder {
+        let mut command = CommandBuilder::new(self.program);
+        command.args(self.args);
+        if let Some(directory) = self.cwd {
+            command.cwd(directory);
+        }
+        for (key, value) in self.env {
+            match value {
+                Some(value) => command.env(key, value),
+                None => command.env_remove(key),
+            }
+        }
+        command
+    }
+
+    #[cfg(unix)]
+    fn into_std(self) -> ProcessCommand {
+        let mut command = ProcessCommand::new(self.program);
+        command.args(self.args);
+        if let Some(directory) = self.cwd {
+            command.current_dir(directory);
+        }
+        for (key, value) in self.env {
+            match value {
+                Some(value) => {
+                    command.env(key, value);
+                }
+                None => {
+                    command.env_remove(key);
+                }
+            }
+        }
+        command
+    }
+}
+
+#[cfg(unix)]
+struct UnixMaster(File);
+
+#[cfg(unix)]
+impl UnixMaster {
+    fn resize(&self, size: PtySize) -> io::Result<()> {
+        let window = libc::winsize {
+            ws_row: size.rows,
+            ws_col: size.cols,
+            ws_xpixel: size.pixel_width,
+            ws_ypixel: size.pixel_height,
+        };
+        if unsafe { libc::ioctl(self.0.as_raw_fd(), libc::TIOCSWINSZ, &window) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
 
 pub(crate) fn default_shell() -> PathBuf {
     static SHELL: LazyLock<PathBuf> = LazyLock::new(system_shell);
@@ -64,7 +164,7 @@ pub(super) fn spawn(
     runtime: &Handle,
     shell: PathBuf,
 ) -> (mpsc::Sender<Command>, mpsc::Receiver<Event>, DropGuard) {
-    let mut command = CommandBuilder::new(shell);
+    let mut command = PtyCommand::new(shell);
     if let Some(directories) = directories::BaseDirs::new() {
         command.cwd(directories.home_dir());
     }
@@ -73,7 +173,7 @@ pub(super) fn spawn(
 
 pub(super) fn spawn_command(
     runtime: &Handle,
-    mut command: CommandBuilder,
+    mut command: PtyCommand,
     size: TerminalSize,
 ) -> (mpsc::Sender<Command>, mpsc::Receiver<Event>, DropGuard) {
     command.env("TERM", "xterm-256color");
@@ -101,26 +201,24 @@ pub(super) fn spawn_command(
 
 fn run(
     runtime: &Handle,
-    command: CommandBuilder,
+    command: PtyCommand,
     size: TerminalSize,
     input: mpsc::Receiver<Command>,
     events: &mpsc::Sender<Event>,
     cancel: &CancellationToken,
 ) -> PtyResult<ExitStatus> {
-    let pair = native_pty_system().openpty(pty_size(size))?;
-    let (reader, writer) = open_io(&*pair.master)?;
-    let mut child = pair.slave.spawn_command(command)?;
-    drop(pair.slave);
-    let master = Arc::new(Mutex::new(Some(pair.master)));
+    let (master_handle, reader, writer, mut child) = start_pty(command, size)?;
+    let master = Arc::new(Mutex::new(Some(master_handle)));
     let stop_io = CancellationToken::new();
-    let stop_read = cancel.child_token();
+    let stop_read = CancellationToken::new();
     let _ = events.try_send(Event::Started);
 
     let read_task = runtime.spawn_blocking({
         let runtime = runtime.clone();
         let events = events.clone();
+        let cancel = cancel.clone();
         let stop = stop_read.clone();
-        move || read_output(&runtime, reader, &events, &stop)
+        move || read_output(&runtime, reader, events, &cancel, &stop)
     });
     let mut write_task = runtime.spawn_blocking({
         let runtime = runtime.clone();
@@ -131,7 +229,7 @@ fn run(
 
     let result: PtyResult<ExitStatus> = (|| {
         loop {
-            if let Some(status) = child.try_wait()? {
+            if let Some(status) = try_wait_child(&mut child)? {
                 return Ok(status);
             }
             if cancel.is_cancelled() {
@@ -139,7 +237,7 @@ fn run(
             }
             if write_task.is_finished() {
                 let written = runtime.block_on(&mut write_task);
-                if let Some(status) = child.try_wait()? {
+                if let Some(status) = try_wait_child(&mut child)? {
                     return Ok(status);
                 }
                 written??;
@@ -151,20 +249,29 @@ fn run(
 
     stop_io.cancel();
     if result.is_err() {
-        let _ = child.kill();
-        let _ = child.wait();
+        #[cfg(unix)]
+        {
+            // Closing every master descriptor before waiting avoids blocking on
+            // macOS TTY drain while still letting SIGHUP/SIGKILL terminate the child.
+            stop_read.cancel();
+            drop_master(&master);
+            wait_until_finished(&write_task, EXIT_DRAIN_TIMEOUT);
+            wait_until_finished(&read_task, EXIT_DRAIN_TIMEOUT);
+            let _ = child.kill();
+            reap_child_bounded(&mut child, EXIT_DRAIN_TIMEOUT);
+            return result;
+        }
+        #[cfg(windows)]
+        {
+            let _ = child.kill();
+            reap_child_bounded(&mut child, EXIT_DRAIN_TIMEOUT);
+        }
     }
     // ConPTY can wait for its output pipe to drain when the master is dropped.
-    // The reader keeps draining even after the tab has been closed.
-    let pty = master
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .take();
-    drop(pty);
-    let deadline = Instant::now() + EXIT_DRAIN_TIMEOUT;
-    while !read_task.is_finished() && Instant::now() < deadline {
-        thread::sleep(CHILD_POLL_INTERVAL);
-    }
+    // The reader keeps draining until EOF or the drain timeout expires.
+    drop_master(&master);
+    wait_until_finished(&write_task, EXIT_DRAIN_TIMEOUT);
+    wait_until_finished(&read_task, EXIT_DRAIN_TIMEOUT);
     if read_task.is_finished() {
         if result.is_ok() {
             runtime.block_on(read_task)??;
@@ -175,28 +282,184 @@ fn run(
     result
 }
 
+fn drop_master(master: &Master) {
+    let pty = master
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .take();
+    drop(pty);
+}
+
+fn wait_until_finished<T>(task: &tokio::task::JoinHandle<T>, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    while !task.is_finished() && Instant::now() < deadline {
+        thread::sleep(CHILD_POLL_INTERVAL);
+    }
+}
+
 #[cfg(windows)]
-fn open_io(pty: &dyn MasterPty) -> PtyResult<(Reader, Writer)> {
-    Ok((pty.try_clone_reader()?, pty.take_writer()?))
+fn start_pty(
+    command: PtyCommand,
+    size: TerminalSize,
+) -> PtyResult<(
+    MasterHandle,
+    Reader,
+    Writer,
+    Box<dyn portable_pty::Child + Send + Sync>,
+)> {
+    let pair = native_pty_system().openpty(pty_size(size))?;
+    let reader = pair.master.try_clone_reader()?;
+    let writer = pair.master.take_writer()?;
+    let child = pair.slave.spawn_command(command.into_portable())?;
+    drop(pair.slave);
+    Ok((pair.master, reader, writer, child))
+}
+
+#[cfg(windows)]
+fn try_wait_child(
+    child: &mut Box<dyn portable_pty::Child + Send + Sync>,
+) -> io::Result<Option<ExitStatus>> {
+    child.try_wait()
+}
+
+#[cfg(windows)]
+fn reap_child_bounded(child: &mut Box<dyn portable_pty::Child + Send + Sync>, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
+            return;
+        }
+        thread::sleep(CHILD_POLL_INTERVAL);
+    }
 }
 
 #[cfg(unix)]
-fn open_io(pty: &dyn MasterPty) -> PtyResult<(Reader, Writer)> {
-    let fd = pty
-        .as_raw_fd()
-        .ok_or_else(|| io::Error::other("The local PTY has no file descriptor"))?;
-    // The master owns the original descriptor for the duration of both clones.
-    let fd = unsafe { BorrowedFd::borrow_raw(fd) };
-    let reader = File::from(fd.try_clone_to_owned()?);
-    let writer = File::from(fd.try_clone_to_owned()?);
-    // Nonblocking I/O lets the workers exit even if a background job still has the slave open.
-    let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
-    if flags < 0
-        || unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
-    {
+fn start_pty(
+    command: PtyCommand,
+    size: TerminalSize,
+) -> PtyResult<(MasterHandle, Reader, Writer, ProcessChild)> {
+    let pty = pty_size(size);
+    let window = libc::winsize {
+        ws_row: pty.rows,
+        ws_col: pty.cols,
+        ws_xpixel: pty.pixel_width,
+        ws_ypixel: pty.pixel_height,
+    };
+    let mut master_fd = -1;
+    let mut slave_fd = -1;
+    #[cfg(target_os = "macos")]
+    let opened = {
+        let mut window = window;
+        unsafe {
+            libc::openpty(
+                &mut master_fd,
+                &mut slave_fd,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut window,
+            )
+        }
+    };
+    #[cfg(not(target_os = "macos"))]
+    let opened = unsafe {
+        libc::openpty(
+            &mut master_fd,
+            &mut slave_fd,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            &window,
+        )
+    };
+    if opened != 0 {
         return Err(io::Error::last_os_error().into());
     }
-    Ok((reader, writer))
+    // Wrap both descriptors immediately so any setup failure closes them cleanly.
+    let master = File::from(unsafe { OwnedFd::from_raw_fd(master_fd) });
+    let slave = File::from(unsafe { OwnedFd::from_raw_fd(slave_fd) });
+    set_cloexec(&master)?;
+    set_cloexec(&slave)?;
+    set_nonblocking(&master)?;
+
+    let reader = master.try_clone()?;
+    let writer = master.try_clone()?;
+
+    let mut process = command.into_std();
+    process
+        .stdin(Stdio::from(slave.try_clone()?))
+        .stdout(Stdio::from(slave.try_clone()?))
+        .stderr(Stdio::from(slave));
+
+    // Only async-signal-safe syscalls may run between fork and exec in a
+    // multithreaded process; avoid portable-pty's /dev/fd directory scan.
+    unsafe {
+        process.pre_exec(|| {
+            for signal in [
+                libc::SIGCHLD,
+                libc::SIGHUP,
+                libc::SIGINT,
+                libc::SIGQUIT,
+                libc::SIGTERM,
+                libc::SIGALRM,
+            ] {
+                libc::signal(signal, libc::SIG_DFL);
+            }
+            let empty: libc::sigset_t = std::mem::zeroed();
+            libc::sigprocmask(libc::SIG_SETMASK, &empty, std::ptr::null_mut());
+            if libc::setsid() == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            #[cfg(target_os = "macos")]
+            let request = libc::c_ulong::from(libc::TIOCSCTTY);
+            #[cfg(not(target_os = "macos"))]
+            let request = libc::TIOCSCTTY;
+            if libc::ioctl(0, request, 0) == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+
+    let child = process.spawn()?;
+    Ok((UnixMaster(master), reader, writer, child))
+}
+
+#[cfg(unix)]
+fn set_cloexec(file: &File) -> io::Result<()> {
+    let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFD) };
+    if flags < 0
+        || unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn set_nonblocking(file: &File) -> io::Result<()> {
+    // Nonblocking I/O lets the workers exit even if a background job still has the slave open.
+    let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+    if flags < 0
+        || unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn try_wait_child(child: &mut ProcessChild) -> io::Result<Option<ExitStatus>> {
+    Ok(child.try_wait()?.map(ExitStatus::from))
+}
+
+#[cfg(unix)]
+fn reap_child_bounded(child: &mut ProcessChild, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
+            return;
+        }
+        thread::sleep(CHILD_POLL_INTERVAL);
+    }
 }
 
 #[cfg(unix)]
@@ -225,14 +488,22 @@ fn wait_for_io(file: &File, interest: libc::c_short, stop: &CancellationToken) -
 fn read_output(
     runtime: &Handle,
     mut reader: Reader,
-    events: &mpsc::Sender<Event>,
+    events: mpsc::Sender<Event>,
     cancel: &CancellationToken,
+    stop: &CancellationToken,
 ) -> io::Result<()> {
     let mut buffer = [0; 8192];
-    let mut discard = false;
+    let mut events = Some(events);
     loop {
+        if cancel.is_cancelled() {
+            events = None;
+        }
         #[cfg(unix)]
-        if !wait_for_io(&reader, libc::POLLIN, cancel)? {
+        if !wait_for_io(&reader, libc::POLLIN, stop)? {
+            return Ok(());
+        }
+        #[cfg(windows)]
+        if stop.is_cancelled() {
             return Ok(());
         }
         let size = match reader.read(&mut buffer) {
@@ -246,18 +517,21 @@ fn read_output(
             {
                 continue;
             }
-            #[cfg(target_os = "linux")]
-            // The Linux PTY master reports EIO when the last slave is closed.
+            #[cfg(unix)]
+            // The PTY master can report EIO once the last slave descriptor closes.
             Err(error) if error.raw_os_error() == Some(libc::EIO) => return Ok(()),
             Err(error) => return Err(error),
         };
-        if !discard {
-            discard = !runtime.block_on(async {
+        if let Some(sender) = &events {
+            let keep = runtime.block_on(async {
                 tokio::select! {
                     _ = cancel.cancelled() => false,
-                    sent = events.send(Event::Output(buffer[..size].to_vec())) => sent.is_ok(),
+                    sent = sender.send(Event::Output(buffer[..size].to_vec())) => sent.is_ok(),
                 }
             });
+            if !keep {
+                events = None;
+            }
         }
     }
 }

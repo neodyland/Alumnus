@@ -2,15 +2,15 @@ use std::rc::Rc;
 
 use alumnus_client_core::{
     credentials::{self, ProfileCredentials},
-    host_import::{self, Format, Preview},
+    host_import::{self, Format, Mode, Preview, Reconciled},
     keychain::{KeyEntry, KeyUpdate},
     replica,
     termius::{self, LocalKey, Plan},
 };
 use alumnus_sync_protocol::Document;
 use gpui::{
-    Div, Entity, FontWeight, PathPromptOptions, ScrollHandle, WeakEntity, Window, div, prelude::*,
-    px,
+    App, Div, Entity, FontWeight, PathPromptOptions, ScrollHandle, WeakEntity, Window, div,
+    prelude::*, px,
 };
 use gpui_component::{
     Disableable as _, FocusableExt as _,
@@ -20,13 +20,14 @@ use gpui_component::{
 use gpui_kit_assets::IconName;
 use mf2::{Message, native::NativeI18n};
 use tokio::runtime::Handle;
+use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use super::{Hosts, Library, Scope, Workspace, cloud_panel::ReplicaView};
 use crate::{
     tr,
     ui::{
-        self, CONTROL, DIVIDER, ERROR, MUTED, SUCCESS, TEXT_LG, TEXT_SM,
+        self, CONTROL, DIVIDER, ERROR, MUTED, SUCCESS, TEXT_LG, TEXT_SM, WARNING,
         storage_select::StorageSelect,
     },
 };
@@ -58,6 +59,7 @@ enum Stage {
     Review(Source),
     Done {
         summary: String,
+        counts: String,
         failures: Vec<String>,
         destination: String,
     },
@@ -89,6 +91,36 @@ struct Written {
     failed_credentials: usize,
 }
 
+/// How an import lands in the destination: the reconciled documents, and for each Termius key the
+/// Keychain entry it duplicates.
+struct Matched {
+    reconciled: Reconciled,
+    keys: Vec<Option<Uuid>>,
+}
+
+impl Matched {
+    fn new(source: &Source, mode: Mode, library: Library, hosts: &Hosts, cx: &App) -> Self {
+        let documents = source.preview().documents();
+        let existing = hosts.library_documents(library);
+        Self {
+            reconciled: host_import::reconcile(documents, existing, mode),
+            keys: match source {
+                Source::File { .. } => Vec::new(),
+                Source::Termius(plan) => plan.existing_keys(hosts.keychain.read(cx).entries()),
+            },
+        }
+    }
+
+    fn duplicate_keys(&self) -> usize {
+        self.keys.iter().flatten().count()
+    }
+
+    /// Existing records the import updates, merges into, or reuses in Replace mode.
+    fn replaced(&self) -> usize {
+        self.reconciled.remap.len() + self.duplicate_keys()
+    }
+}
+
 /// A credential ready to save: the profile's credential association and its secrets.
 struct CredentialWrite {
     association: String,
@@ -108,6 +140,7 @@ pub(super) struct ImportPage {
     key_needed: bool,
     key_input: Entity<InputState>,
     saving: bool,
+    mode: Mode,
     error: Option<String>,
 }
 
@@ -220,6 +253,7 @@ impl ImportPage {
             key_needed: false,
             key_input,
             saving: false,
+            mode: Mode::Add,
             error: None,
         }
     }
@@ -342,8 +376,8 @@ impl ImportPage {
             return;
         }
         let library = self.destination;
+        let mode = self.mode;
         let summary = self.summary(source);
-        let documents = source.preview().documents().to_vec();
         let fallback_label = self.text(tr!("import_termius_key_label"));
         let Some(target) = self
             .hosts
@@ -360,9 +394,10 @@ impl ImportPage {
                 let scope = hosts.credential_scope(library);
                 let vault = hosts.keychain.read(cx).vault();
                 let label = library.label(hosts);
+                let matched = Matched::new(source, mode, library, hosts, cx);
                 hosts.pending = true;
                 cx.notify();
-                Some((store, replica, scope, vault, label))
+                Some((store, replica, scope, vault, label, matched))
             })
             .ok()
             .flatten()
@@ -371,33 +406,41 @@ impl ImportPage {
             cx.notify();
             return;
         };
-        let (store, replica, scope, vault, destination) = target;
+        let (store, replica, scope, vault, destination, matched) = target;
+        let Matched { reconciled, keys } = matched;
+        let reused = match mode {
+            Mode::Add => vec![None; keys.len()],
+            Mode::Replace => keys,
+        };
         let (keys, writes) = match source {
             Source::File { .. } => (Vec::new(), Vec::new()),
             Source::Termius(plan) => (
-                key_updates(plan, &fallback_label),
-                credential_writes(plan, &documents, scope.as_deref()),
+                key_updates(plan, &reused, &fallback_label),
+                credential_writes(plan, &reconciled, scope.as_deref()),
             ),
         };
         let unassociated = match source {
             Source::Termius(plan) => plan.credentials.len() - writes.len(),
             Source::File { .. } => 0,
         };
+        let reused_keys = reused.iter().flatten().count();
+        let counts = self.text(tr!(
+            "import_result",
+            added = reconciled.changes.added.len() + keys.iter().flatten().count(),
+            updated = reconciled.remap.len() + reused_keys
+        ));
+        let changes = reconciled.changes;
         self.error = None;
         self.saving = true;
         let owner = self.hosts.clone();
         let cloud = replica.clone();
         let connection = library.connection();
-        let changes = host_import::Changes {
-            added: documents.clone(),
-            updated: Vec::new(),
-        };
         let write = self.runtime.spawn(async move {
             let mut imported = Vec::new();
             for update in keys {
-                imported.push(match &vault {
-                    Some(vault) => vault.save(update).await.ok(),
-                    None => None,
+                imported.push(match (update, &vault) {
+                    (Some(update), Some(vault)) => vault.save(update).await.ok(),
+                    _ => None,
                 });
             }
             let view = match cloud {
@@ -430,10 +473,9 @@ impl ImportPage {
             for write in writes {
                 let value = ProfileCredentials {
                     password: write.password,
-                    key: write
-                        .key
-                        .and_then(|index| imported.get(index)?.as_ref())
-                        .map(|entry| entry.id),
+                    key: write.key.and_then(|index| {
+                        reused[index].or_else(|| Some(imported.get(index)?.as_ref()?.id))
+                    }),
                     host_fingerprint: None,
                 };
                 if value.password.is_none() && value.key.is_none()
@@ -445,7 +487,7 @@ impl ImportPage {
                     failed_credentials += 1;
                 }
             }
-            let failed_keys = imported.iter().filter(|entry| entry.is_none()).count();
+            let failed_keys = imported.iter().filter(|entry| entry.is_none()).count() - reused_keys;
             Ok(Written {
                 view: Some(view),
                 keys: imported.into_iter().flatten().collect(),
@@ -494,6 +536,7 @@ impl ImportPage {
                         }
                         page.stage = Stage::Done {
                             summary,
+                            counts,
                             failures,
                             destination,
                         };
@@ -710,6 +753,81 @@ impl ImportPage {
         div().flex().flex_col().gap_4().child(termius).child(files)
     }
 
+    fn mode_choice(&self, cx: &Context<Self>) -> Div {
+        let buttons = [
+            (Mode::Add, tr!("import_mode_add")),
+            (Mode::Replace, tr!("import_mode_replace")),
+        ]
+        .into_iter()
+        .map(|(mode, label)| {
+            Button::new(match mode {
+                Mode::Add => "import-mode-add",
+                Mode::Replace => "import-mode-replace",
+            })
+            .label(self.text(label))
+            .disabled(self.saving)
+            .on_click(cx.listener(move |page, _, _, cx| {
+                page.mode = mode;
+                cx.notify();
+            }))
+        })
+        .collect();
+        let selected = match self.mode {
+            Mode::Add => 0,
+            Mode::Replace => 1,
+        };
+        ui::labeled_field(
+            self.text(tr!("import_mode")),
+            ui::segments("import-mode", buttons, selected, cx),
+        )
+        .max_w(px(320.))
+    }
+
+    /// The notice for records that already exist in the destination, if any do.
+    fn duplicates(&self, source: &Source, cx: &App) -> Option<String> {
+        let hosts = self.hosts.upgrade()?;
+        let hosts = hosts.read(cx);
+        let matched = Matched::new(source, self.mode, self.destination, hosts, cx);
+        match self.mode {
+            Mode::Add => {
+                let duplicates = matched.reconciled.duplicates;
+                let records: Vec<_> = [
+                    (
+                        duplicates.hosts,
+                        tr!("import_duplicate_hosts", count = duplicates.hosts),
+                    ),
+                    (
+                        duplicates.groups,
+                        tr!("import_duplicate_groups", count = duplicates.groups),
+                    ),
+                    (
+                        matched.duplicate_keys(),
+                        tr!("import_duplicate_keys", count = matched.duplicate_keys()),
+                    ),
+                    (
+                        duplicates.snippets,
+                        tr!("import_duplicate_snippets", count = duplicates.snippets),
+                    ),
+                ]
+                .into_iter()
+                .filter(|(count, _)| *count != 0)
+                .map(|(_, message)| self.text(message))
+                .collect();
+                (!records.is_empty()).then(|| {
+                    self.text(tr!(
+                        "import_duplicates_add",
+                        library = self.destination.label(hosts),
+                        records = records.join(", ")
+                    ))
+                })
+            }
+            Mode::Replace => {
+                let count = matched.replaced();
+                (count != 0).then(|| self.text(tr!("import_duplicates_replace", count = count)))
+            }
+        }
+    }
+
     fn review(&self, source: &Source, cx: &Context<Self>) -> Div {
         let preview = source.preview();
         let empty = preview.documents().is_empty();
@@ -728,17 +846,22 @@ impl ImportPage {
                 section.child(Self::muted(self.text(tr!("import_hosts_empty"))))
             })
             .when(!empty, |section| {
-                section.child(
-                    ui::labeled_field(
-                        self.text(tr!("host_storage")),
-                        self.storage.render(
-                            "host-import-storage",
+                section
+                    .child(
+                        ui::labeled_field(
                             self.text(tr!("host_storage")),
-                            self.saving,
-                        ),
+                            self.storage.render(
+                                "host-import-storage",
+                                self.text(tr!("host_storage")),
+                                self.saving,
+                            ),
+                        )
+                        .max_w(px(320.)),
                     )
-                    .max_w(px(320.)),
-                )
+                    .child(self.mode_choice(cx))
+                    .when_some(self.duplicates(source, cx), |section, notice| {
+                        section.child(div().text_color(WARNING.rgb()).child(notice))
+                    })
             })
             .child(
                 div()
@@ -783,12 +906,18 @@ fn read_termius(pasted: Option<LocalKey>) -> Result<Plan, TermiusFailure> {
     })
 }
 
-fn key_updates(plan: &Plan, fallback_label: &str) -> Vec<KeyUpdate> {
+/// Keychain entries to add, or `None` for keys that reuse an existing entry.
+fn key_updates(
+    plan: &Plan,
+    reused: &[Option<Uuid>],
+    fallback_label: &str,
+) -> Vec<Option<KeyUpdate>> {
     plan.keys
         .iter()
-        .map(|key| {
+        .zip(reused)
+        .map(|(key, reused)| {
             let remember = !key.passphrase.is_empty();
-            KeyUpdate {
+            reused.is_none().then(|| KeyUpdate {
                 existing: None,
                 label: if key.label.trim().is_empty() {
                     fallback_label.to_owned()
@@ -799,28 +928,40 @@ fn key_updates(plan: &Plan, fallback_label: &str) -> Vec<KeyUpdate> {
                 passphrase: remember.then(|| key.passphrase.clone()),
                 remember_passphrase: remember,
                 comment: None,
-            }
+            })
         })
         .collect()
 }
 
-/// Credentials for the planned profiles, keyed the way the host editor keys them. Credentials
-/// whose profile has no association in the destination are left out.
+/// Credentials for the planned profiles, keyed the way the host editor keys them, under the id of
+/// the existing profile when the import updates one. Credentials whose profile has no association
+/// in the destination are left out.
 fn credential_writes(
     plan: &Plan,
-    documents: &[Document],
+    reconciled: &Reconciled,
     scope: Option<&str>,
 ) -> Vec<CredentialWrite> {
     let Some(scope) = scope else {
         return Vec::new();
     };
+    let changes = &reconciled.changes;
+    let documents: Vec<_> = changes
+        .added
+        .iter()
+        .chain(changes.updated.iter().map(|update| &update.document))
+        .cloned()
+        .collect();
     plan.credentials
         .iter()
         .filter_map(|credential| {
+            let profile = reconciled
+                .remap
+                .get(&credential.profile)
+                .unwrap_or(&credential.profile);
             let document = documents
                 .iter()
-                .find(|document| document.key().id == credential.profile)?;
-            let (id, target) = credentials::profile_target_in(document, documents)?;
+                .find(|document| document.key().id == *profile)?;
+            let (id, target) = credentials::profile_target_in(document, &documents)?;
             Some(CredentialWrite {
                 association: credentials::profile_id(scope, id, &target),
                 password: credential.password.clone(),
@@ -837,6 +978,7 @@ impl Render for ImportPage {
             Stage::Review(source) => self.review(source, cx),
             Stage::Done {
                 summary,
+                counts,
                 failures,
                 destination,
             } => ui::section(self.text(tr!("import_hosts_done")))
@@ -848,6 +990,7 @@ impl Render for ImportPage {
                         .child(ui::icon(IconName::Check, 16.).text_color(SUCCESS.rgb()))
                         .child(summary.clone()),
                 )
+                .child(div().child(counts.clone()))
                 .children(
                     failures
                         .iter()

@@ -162,6 +162,36 @@ import_termius_undecryptable = Records that could not be decrypted: {$count}
 import_termius_unreadable = Unreadable records skipped: {$count}
 import_termius_keys_failed = Keys not added to the Keychain: {$count}
 import_termius_credentials_failed = Host credentials not saved: {$count}
+import_mode = Records that already exist
+import_mode_add = Add
+import_mode_replace = Replace duplicates
+import_duplicate_hosts =
+  .input {$count :integer}
+  .match $count
+  one {{1 host}}
+  * {{{$count} hosts}}
+import_duplicate_groups =
+  .input {$count :integer}
+  .match $count
+  one {{1 group}}
+  * {{{$count} groups}}
+import_duplicate_keys =
+  .input {$count :integer}
+  .match $count
+  one {{1 key}}
+  * {{{$count} keys}}
+import_duplicate_snippets =
+  .input {$count :integer}
+  .match $count
+  one {{1 snippet}}
+  * {{{$count} snippets}}
+import_duplicates_add = Already in {$library}: {$records}. Adding creates duplicates.
+import_duplicates_replace =
+  .input {$count :integer}
+  .match $count
+  one {{1 existing record will be updated.}}
+  * {{{$count} existing records will be updated.}}
+import_result = Added {$added} · Updated {$updated}
 edit_connection = Edit connection
 edit_host_details = Edit Host Details
 record_move_to = Move to

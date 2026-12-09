@@ -1,6 +1,8 @@
 use std::{
+    mem,
     ptr::{self, NonNull},
     slice,
+    sync::LazyLock,
 };
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -18,10 +20,11 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use windows_sys::{
     Win32::{
-        Foundation::{ERROR_CANCELLED, NTE_USER_CANCELLED},
+        Foundation::{ERROR_CANCELLED, FreeLibrary, HMODULE, HWND, NTE_USER_CANCELLED},
         Networking::WindowsWebServices::*,
+        System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
     },
-    core::w,
+    core::{HRESULT, PCSTR, PCWSTR, s, w},
 };
 use zeroize::Zeroizing;
 
@@ -37,9 +40,12 @@ use russh::keys::{
     },
 };
 #[cfg(feature = "windows-hello")]
-use windows_sys::Win32::{
-    Foundation::{ERROR_SUCCESS, NTE_INVALID_PARAMETER},
-    System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW},
+use windows_sys::{
+    Win32::{
+        Foundation::{ERROR_SUCCESS, NTE_INVALID_PARAMETER},
+        System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW},
+    },
+    core::BOOL,
 };
 
 const APPLICATION: &str = "alumnus.neody.land";
@@ -139,11 +145,88 @@ impl Authenticator {
     }
 }
 
+// Load webauthn.dll dynamically so binaries still start on Windows editions without it
+// (such as Windows Server) and report Error::Unavailable only when WebAuthn is invoked.
+struct WebAuthnApi {
+    #[cfg(feature = "windows-hello")]
+    is_platform_available: unsafe extern "system" fn(*mut BOOL) -> HRESULT,
+    get_api_version: unsafe extern "system" fn() -> u32,
+    make_credential: unsafe extern "system" fn(
+        HWND,
+        *const WEBAUTHN_RP_ENTITY_INFORMATION,
+        *const WEBAUTHN_USER_ENTITY_INFORMATION,
+        *const WEBAUTHN_COSE_CREDENTIAL_PARAMETERS,
+        *const WEBAUTHN_CLIENT_DATA,
+        *const WEBAUTHN_AUTHENTICATOR_MAKE_CREDENTIAL_OPTIONS,
+        *mut *mut WEBAUTHN_CREDENTIAL_ATTESTATION,
+    ) -> HRESULT,
+    get_assertion: unsafe extern "system" fn(
+        HWND,
+        PCWSTR,
+        *const WEBAUTHN_CLIENT_DATA,
+        *const WEBAUTHN_AUTHENTICATOR_GET_ASSERTION_OPTIONS,
+        *mut *mut WEBAUTHN_ASSERTION,
+    ) -> HRESULT,
+    free_attestation: unsafe extern "system" fn(*const WEBAUTHN_CREDENTIAL_ATTESTATION),
+    free_assertion: unsafe extern "system" fn(*const WEBAUTHN_ASSERTION),
+}
+
+static WEBAUTHN_API: LazyLock<Option<WebAuthnApi>> = LazyLock::new(WebAuthnApi::load);
+
+impl WebAuthnApi {
+    fn load() -> Option<Self> {
+        let module = unsafe {
+            LoadLibraryExW(
+                w!("webauthn.dll"),
+                ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        };
+        if module.is_null() {
+            return None;
+        }
+        let Some(api) = Self::resolve_all(module) else {
+            unsafe { FreeLibrary(module) };
+            return None;
+        };
+        Some(api)
+    }
+
+    fn resolve_all(module: HMODULE) -> Option<Self> {
+        // Every target type matches the Windows WebAuthn C ABI exported by webauthn.dll.
+        unsafe {
+            Some(Self {
+                #[cfg(feature = "windows-hello")]
+                is_platform_available: resolve(
+                    module,
+                    s!("WebAuthNIsUserVerifyingPlatformAuthenticatorAvailable"),
+                )?,
+                get_api_version: resolve(module, s!("WebAuthNGetApiVersionNumber"))?,
+                make_credential: resolve(module, s!("WebAuthNAuthenticatorMakeCredential"))?,
+                get_assertion: resolve(module, s!("WebAuthNAuthenticatorGetAssertion"))?,
+                free_attestation: resolve(module, s!("WebAuthNFreeCredentialAttestation"))?,
+                free_assertion: resolve(module, s!("WebAuthNFreeAssertion"))?,
+            })
+        }
+    }
+}
+
+unsafe fn resolve<T: Copy>(module: HMODULE, name: PCSTR) -> Option<T> {
+    const { assert!(size_of::<T>() == size_of::<*const ()>()) };
+    let proc = unsafe { GetProcAddress(module, name) }?;
+    Some(unsafe { mem::transmute_copy(&proc) })
+}
+
+fn api() -> Result<&'static WebAuthnApi, Error> {
+    WEBAUTHN_API.as_ref().ok_or(Error::Unavailable)
+}
+
 #[cfg(feature = "windows-hello")]
 fn available() -> Result<bool, Error> {
+    let api = api()?;
     let mut available = 0;
     // The OS writes a BOOL to a valid out parameter.
-    check(unsafe { WebAuthNIsUserVerifyingPlatformAuthenticatorAvailable(&mut available) })?;
+    check(unsafe { (api.is_platform_available)(&mut available) })?;
     Ok(available != 0)
 }
 
@@ -236,6 +319,7 @@ fn make_credential(
     id: Uuid,
     authenticator: Authenticator,
 ) -> Result<(SkEcdsaSha2NistP256, Zeroizing<Vec<u8>>), Error> {
+    let api = api()?;
     let mut user_id = *id.as_bytes();
     let internal_name: Vec<u16> = id.to_string().encode_utf16().chain([0]).collect();
     let display_name: Vec<u16> = label.encode_utf16().chain([0]).collect();
@@ -270,7 +354,7 @@ fn make_credential(
     // Discoverable credentials let Windows offer installed passkey providers. Older
     // versions can still create non-discoverable credentials on a physical key.
     let prefer_resident = authenticator.attachment() == WEBAUTHN_AUTHENTICATOR_ATTACHMENT_ANY
-        && unsafe { WebAuthNGetApiVersionNumber() } >= WEBAUTHN_API_VERSION_3;
+        && unsafe { (api.get_api_version)() } >= WEBAUTHN_API_VERSION_3;
     let options = WEBAUTHN_AUTHENTICATOR_MAKE_CREDENTIAL_OPTIONS {
         dwVersion: if prefer_resident {
             WEBAUTHN_AUTHENTICATOR_MAKE_CREDENTIAL_OPTIONS_VERSION_4
@@ -288,7 +372,7 @@ fn make_credential(
     let data = client_data(&mut json);
     // All request buffers remain alive until the synchronous Win32 call returns.
     let status = unsafe {
-        WebAuthNAuthenticatorMakeCredential(
+        (api.make_credential)(
             window as _,
             &rp,
             &user,
@@ -426,6 +510,7 @@ fn sign(
     public: &VerifyingKey,
     mut message: Vec<u8>,
 ) -> Result<Vec<u8>, Error> {
+    let api = api()?;
     let mut allowed = WEBAUTHN_CREDENTIAL_EX {
         dwVersion: WEBAUTHN_CREDENTIAL_EX_CURRENT_VERSION,
         cbId: credential.len() as u32,
@@ -442,7 +527,7 @@ fn sign(
         cCredentials: 1,
         ppCredentials: &mut item,
     };
-    let supports_transports = unsafe { WebAuthNGetApiVersionNumber() } >= WEBAUTHN_API_VERSION_2;
+    let supports_transports = unsafe { (api.get_api_version)() } >= WEBAUTHN_API_VERSION_2;
     let mut legacy = WEBAUTHN_CREDENTIAL {
         dwVersion: WEBAUTHN_CREDENTIAL_CURRENT_VERSION,
         cbId: allowed.cbId,
@@ -483,7 +568,7 @@ fn sign(
     let data = client_data(&mut json);
     // All request buffers remain alive until the synchronous Win32 call returns.
     check(unsafe {
-        WebAuthNAuthenticatorGetAssertion(window as _, rp_id.as_ptr(), &data, &options, &mut result)
+        (api.get_assertion)(window as _, rp_id.as_ptr(), &data, &options, &mut result)
     })?;
     let result = Assertion(NonNull::new(result).ok_or(Error::InvalidData)?);
     let (data, signature) = result.read(credential)?;
@@ -671,7 +756,9 @@ impl Attestation {
 impl Drop for Attestation {
     fn drop(&mut self) {
         // This pointer came from WebAuthNAuthenticatorMakeCredential and is released once.
-        unsafe { WebAuthNFreeCredentialAttestation(self.0.as_ptr()) };
+        if let Some(api) = WEBAUTHN_API.as_ref() {
+            unsafe { (api.free_attestation)(self.0.as_ptr()) };
+        }
     }
 }
 
@@ -700,7 +787,9 @@ impl Assertion {
 impl Drop for Assertion {
     fn drop(&mut self) {
         // This pointer came from WebAuthNAuthenticatorGetAssertion and is released once.
-        unsafe { WebAuthNFreeAssertion(self.0.as_ptr()) };
+        if let Some(api) = WEBAUTHN_API.as_ref() {
+            unsafe { (api.free_assertion)(self.0.as_ptr()) };
+        }
     }
 }
 

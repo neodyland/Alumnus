@@ -46,6 +46,7 @@ async fn moving_a_host_unlinks_confirmed_references_and_rebinds_its_identity() {
         id: snippet,
         name: "Health check".into(),
         script: "uptime".into(),
+        inputs: Vec::new(),
         package_id: None,
         targets: vec![host],
     };
@@ -97,6 +98,13 @@ async fn moving_a_host_unlinks_confirmed_references_and_rebinds_its_identity() {
             .await
             .unwrap(),
     ]);
+    transfer
+        .rebind_identity_link_associations(
+            &[("new-host-link".into(), "final-host-link".into())].into(),
+        )
+        .await
+        .unwrap();
+    identity_value.links[0].association = "final-host-link".into();
     let result = replica
         .move_records(MoveDestination::Cloud, transfer)
         .await
@@ -165,6 +173,7 @@ pub(super) async fn moving_a_snippet_checks_the_package_and_the_current_draft() 
         id: Uuid::new_v4(),
         name: "Print status".into(),
         script: "echo ready".into(),
+        inputs: Vec::new(),
         package_id: None,
         targets: Vec::new(),
     };
@@ -559,6 +568,7 @@ pub(super) async fn moving_a_snippet_retains_available_targets_and_unlinks_sourc
         id,
         name: "Check status".into(),
         script: "echo ready".into(),
+        inputs: Vec::new(),
         package_id: None,
         targets: vec![local_only, available],
     };
@@ -568,6 +578,7 @@ pub(super) async fn moving_a_snippet_retains_available_targets_and_unlinks_sourc
         id: new_id,
         name: "Check status".into(),
         script: "echo ready".into(),
+        inputs: Vec::new(),
         package_id: None,
         targets,
     };
@@ -630,6 +641,7 @@ pub(super) async fn moving_a_package_only_detaches_source_members_and_moving_all
             package_id,
             name: "Check status".into(),
             script: "echo ready".into(),
+            inputs: Vec::new(),
             targets: Vec::new(),
         };
         let host_id = Uuid::new_v4();

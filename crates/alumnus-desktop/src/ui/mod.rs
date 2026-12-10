@@ -26,6 +26,7 @@ pub mod confirmation_dialog;
 mod floating_field;
 pub mod remove_dialog;
 pub mod search_select;
+pub(crate) mod snippet_prompt;
 pub mod storage_select;
 mod theme;
 pub mod value_menu;

@@ -8,17 +8,26 @@ pub(in crate::hosts) struct CredentialForm {
     edited_passwords: std::collections::HashSet<String>,
     pub(in crate::hosts) ready: bool,
     pub(super) password_allowed: bool,
+    private_username: Option<String>,
+    previous_login_credentials: Option<ProfileCredentials>,
+    username_invalid: bool,
     pub(super) original: ProfileCredentials,
     pub(in crate::hosts) key: Option<Uuid>,
     pub(super) error: bool,
     pub(super) identity_matches: Vec<IdentityLink>,
     pub(super) identity_match_task: Option<gpui::Task<()>>,
+    pub(super) team_storage: Option<super::team::TeamCredentialStorage>,
+    pub(super) team_storage_request: Option<Uuid>,
     pub(in crate::hosts) key_picker: Picker,
     pub(super) username_placeholder: std::cell::RefCell<String>,
     pub(in crate::hosts) username_picker: identity_picker::UsernamePicker,
 }
 
 impl CredentialForm {
+    pub(in crate::hosts) fn username_invalid(&self) -> bool {
+        self.username_invalid
+    }
+
     pub(in crate::hosts) fn new(
         draft: Uuid,
         messages: &NativeI18n,
@@ -38,11 +47,16 @@ impl CredentialForm {
             edited_passwords: Default::default(),
             ready: false,
             password_allowed: false,
+            private_username: None,
+            previous_login_credentials: None,
+            username_invalid: false,
             original: ProfileCredentials::default(),
             key: None,
             error: false,
             identity_matches: Vec::new(),
             identity_match_task: None,
+            team_storage: None,
+            team_storage_request: None,
             key_picker: Picker::new(Pick::Key, draft, messages, window, cx),
             username_placeholder: std::cell::RefCell::new(messages.format(&tr!("username"))),
             username_picker: identity_picker::UsernamePicker::new(cx),
@@ -52,6 +66,7 @@ impl CredentialForm {
     pub(super) fn snapshot(&self, cx: &App) -> ProfileCredentials {
         let password = self.password.read(cx).value();
         ProfileCredentials {
+            username: self.private_username.clone(),
             password: (self.password_allowed && !password.is_empty())
                 .then(|| Zeroizing::new(password.to_string())),
             key: self.key,
@@ -92,7 +107,7 @@ impl CredentialWrites {
         self.running.is_some() || !self.waiting.is_empty()
     }
 
-    pub(super) fn latest(&self, association: &str) -> Option<ProfileCredentials> {
+    pub(in crate::hosts) fn latest(&self, association: &str) -> Option<ProfileCredentials> {
         self.waiting
             .iter()
             .rev()
@@ -216,16 +231,19 @@ impl Hosts {
         cx: &mut Context<Self>,
     ) {
         if let Some((association, target)) = self.form_association(cx)
-            && let Some(profile) = self
-                .editor
-                .as_mut()
-                .and_then(|editor| editor.profile.as_mut())
+            && let Some(editor) = self.editor.as_mut()
+            && let Some(profile) = editor.profile.as_mut()
             && profile.credentials.ready
         {
             let form = &mut profile.credentials;
             form.association = Some(association);
+            let username = profile.username.read(cx).value();
+            form.private_username = (matches!(editor.library, Library::Team(..))
+                && username.trim() != target.username)
+                .then(|| username.trim().to_owned());
             form.target = Some(target);
             form.clear_identity_suggestion();
+            form.previous_login_credentials = None;
             form.original = ProfileCredentials {
                 host_fingerprint: form.original.host_fingerprint.clone(),
                 ..ProfileCredentials::default()
@@ -271,11 +289,27 @@ impl Hosts {
         if self
             .editor
             .as_ref()
+            .is_some_and(|editor| editor.has_invalid_personal_username())
+        {
+            return;
+        }
+        if self
+            .editor
+            .as_ref()
             .and_then(|editor| editor.profile.as_ref())
             .is_some_and(|profile| profile.credentials.association.as_deref() != Some(id.as_str()))
         {
             self.flush_profile_credentials(cx);
         }
+        let previous_association = self.editor.as_ref().and_then(|editor| {
+            if !matches!(editor.library, Library::Team(..)) {
+                return None;
+            }
+            let (host, previous) =
+                self.effective_profile_target(editor.library, editor.original.as_ref()?)?;
+            target.is_port_change_from(&previous).then_some(())?;
+            self.association(editor.library, host, &previous)
+        });
         let password_allowed = !target.username.is_empty();
         let placeholder = if password_allowed {
             self.text(tr!("password"))
@@ -292,11 +326,27 @@ impl Hosts {
         if form.association.as_deref() == Some(id.as_str()) {
             return;
         }
+        let team = matches!(editor.library, Library::Team(..));
+        let carries_username = team
+            && form
+                .target
+                .as_ref()
+                .is_some_and(|previous| target.is_port_change_from(previous))
+            && (form.ready || form.private_username.is_some());
+        let previous_username = if carries_username {
+            form.private_username.take()
+        } else {
+            None
+        };
+        let previous_association = previous_association.filter(|_| !carries_username);
         form.association = Some(id.clone());
         form.target = Some(target);
         form.changed = false;
         form.ready = false;
         form.password_allowed = password_allowed;
+        form.private_username = previous_username;
+        form.previous_login_credentials = None;
+        form.username_invalid = false;
         form.key = None;
         form.key_picker.set_display(String::new(), window, cx);
         form.original = ProfileCredentials::default();
@@ -308,11 +358,24 @@ impl Hosts {
         });
         let draft = editor.draft;
         let pending = self.credential_writes.latest(&id);
+        let previous = previous_association.map(|id| {
+            let pending = self.credential_writes.latest(&id);
+            (id, pending)
+        });
         let lookup = self.runtime.spawn_blocking({
             let id = id.clone();
-            move || match pending {
-                Some(value) => Ok(Some(value)),
-                None => ProfileCredentials::load(&id),
+            move || {
+                let value = match pending {
+                    Some(value) => Some(value),
+                    None => ProfileCredentials::load(&id)?,
+                };
+                let previous_username = match previous {
+                    Some((id, pending)) if value.is_none() => pending
+                        .or_else(|| ProfileCredentials::load(&id).ok().flatten())
+                        .and_then(|value| value.username),
+                    _ => None,
+                };
+                Ok::<_, credentials::CredentialError>((value, previous_username))
             }
         });
         cx.spawn_in(window, async move |this, cx| {
@@ -325,12 +388,33 @@ impl Hosts {
                     && !profile.credentials.ready
                 {
                     let form = &mut profile.credentials;
-                    let Ok(Ok(value)) = result else {
+                    let Ok(Ok((value, previous_username))) = result else {
                         form.error = true;
                         cx.notify();
                         return;
                     };
-                    let mut value = value.unwrap_or_default();
+                    let mut value = value.unwrap_or_else(|| ProfileCredentials {
+                        username: previous_username.or_else(|| form.private_username.clone()),
+                        ..ProfileCredentials::default()
+                    });
+                    if team && let Some(target) = &form.target {
+                        let username = value.username.as_deref().unwrap_or(&target.username);
+                        form.private_username.clone_from(&value.username);
+                        form.password_allowed = !username.is_empty();
+                        let placeholder = this.messages.format(&if form.password_allowed {
+                            tr!("password")
+                        } else {
+                            tr!("host_password_requires_username")
+                        });
+                        form.password.update(cx, |input, cx| {
+                            input.set_placeholder(placeholder, window, cx);
+                        });
+                        profile
+                            .username
+                            .update(cx, |input, cx| input.set_value(username, window, cx));
+                    } else {
+                        value.username = None;
+                    }
                     if !form.password_allowed {
                         value.password = None;
                     }
@@ -352,6 +436,58 @@ impl Hosts {
         .detach();
     }
 
+    pub(in crate::hosts) fn update_team_username(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(profile) = self
+            .editor
+            .as_mut()
+            .and_then(|editor| editor.profile.as_mut())
+        else {
+            return;
+        };
+        let form = &mut profile.credentials;
+        let Some(target) = form.target.as_ref().filter(|_| form.ready) else {
+            return;
+        };
+        let input = profile.username.read(cx).value();
+        let username = input.trim();
+        form.username_invalid =
+            !username.is_empty() && !alumnus_sync_protocol::valid_text(username, 255);
+        let current = form.private_username.as_deref().unwrap_or(&target.username);
+        if form.username_invalid || username == current {
+            return;
+        }
+        let draft = form.snapshot(cx);
+        let credentials = change_personal_login(
+            &target.username,
+            username,
+            &form.original,
+            draft,
+            &mut form.previous_login_credentials,
+        );
+        form.private_username = credentials.username;
+        form.password_allowed = !username.is_empty();
+        let placeholder = self.messages.format(&if form.password_allowed {
+            tr!("password")
+        } else {
+            tr!("host_password_requires_username")
+        });
+        form.password.update(cx, |input, cx| {
+            input.set_value(
+                credentials.password.as_deref().map_or("", String::as_str),
+                window,
+                cx,
+            );
+            input.set_placeholder(placeholder, window, cx);
+        });
+        form.key = credentials.key;
+        form.clear_identity_suggestion();
+        self.update_key_display(window, cx);
+    }
+
     pub(in crate::hosts) fn credentials_dirty(&self, cx: &App) -> bool {
         self.editor
             .as_ref()
@@ -363,7 +499,12 @@ impl Hosts {
     }
 
     pub(in crate::hosts) fn flush_profile_credentials(&mut self, cx: &mut Context<Self>) {
-        if !self.credentials_dirty(cx) {
+        if !self.credentials_dirty(cx)
+            || self
+                .editor
+                .as_ref()
+                .is_some_and(|editor| editor.has_invalid_personal_username())
+        {
             return;
         }
         let connection = self
@@ -387,6 +528,7 @@ impl Hosts {
             form.mark_password_edited();
         }
         let previous = std::mem::replace(&mut form.original, value.clone());
+        form.previous_login_credentials = None;
         form.changed = true;
         form.error = false;
         self.credential_writes
@@ -518,17 +660,24 @@ impl Hosts {
                     .aria_label(self.text(tr!("password")))
                     .prefix(ui::icon(IconName::LockKeyhole, 14.).text_color(MUTED.rgb()))
                     .mask_toggle()
-                    .disabled(!form.ready || !form.password_allowed)
+                    .disabled(!form.ready || !form.password_allowed || form.username_invalid)
                     .bg(SURFACE.rgb()),
                 px(crate::ui::FIELD_HEIGHT),
             ))
             .child(self.search_picker(
                 &form.key_picker,
-                form.ready,
+                form.ready && !form.username_invalid,
                 form.key.map(|_| self.text(tr!("clear_assigned_key"))),
                 window,
                 cx,
             ))
+            .when(form.username_invalid, |body| {
+                body.child(
+                    div()
+                        .text_color(ERROR.rgb())
+                        .child(self.text(tr!("username_invalid"))),
+                )
+            })
             .when(form.error, |body| {
                 body.child(div().text_color(ERROR.rgb()).child(if form.ready {
                     self.text(tr!("host_credentials_save_failed"))
@@ -627,7 +776,8 @@ impl Hosts {
     ) -> Option<Div> {
         let form = &profile.credentials;
         let count = form.identity_matches.len();
-        if count < 2
+        if form.username_invalid
+            || count < 2
             || form
                 .association
                 .as_deref()
@@ -702,11 +852,14 @@ impl Hosts {
         )
     }
 
-    pub(super) fn current_identity_link(
+    fn current_identity_link(
         &self,
         cx: &App,
-    ) -> Option<(IdentityLink, Target, Library, ProfileCredentials)> {
+    ) -> Option<(IdentityLink, String, Library, ProfileCredentials)> {
         let editor = self.editor.as_ref()?;
+        if editor.profile.as_ref()?.credentials.username_invalid {
+            return None;
+        }
         let (association, target) = self.form_association(cx)?;
         let mut credentials = self.draft_credentials(&association, cx)?;
         if credentials.host_fingerprint.as_deref() == Some("") {
@@ -721,7 +874,13 @@ impl Hosts {
             label: name,
             fingerprint: credentials.host_fingerprint.clone(),
         };
-        Some((link, target, editor.library, credentials))
+        let username = login_username(
+            matches!(editor.library, Library::Team(..)),
+            &target.username,
+            &credentials,
+        )
+        .to_owned();
+        Some((link, username, editor.library, credentials))
     }
 
     pub(super) fn create_host_identity(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -732,7 +891,7 @@ impl Hosts {
         {
             return;
         }
-        let Some((link, target, library, credentials)) = self.current_identity_link(cx) else {
+        let Some((link, username, library, credentials)) = self.current_identity_link(cx) else {
             return;
         };
         let matches = self
@@ -762,26 +921,26 @@ impl Hosts {
         }
         let identity = Identity {
             label: String::new(),
-            username: target.username,
+            username,
             password: credentials.password,
             key: credentials.key,
             links,
         };
         self.switch_workspace_then(Workspace::Keychain, window, cx, move |hosts, window, cx| {
             hosts.keychain.update(cx, |keychain, cx| {
-                keychain.new_identity(Some((identity, library.personal_connection())), window, cx)
+                keychain.new_identity(Some((identity, library.connection())), window, cx)
             });
         });
     }
 
     pub(super) fn refresh_identity_matches(&mut self, cx: &mut Context<Self>) {
         let current = self.current_identity_link(cx);
-        let matching = current.as_ref().filter(|(link, target, _, credentials)| {
-            !target.username.is_empty()
+        let matching = current.as_ref().filter(|(link, username, _, credentials)| {
+            !username.is_empty()
                 && (credentials.password.is_some() || credentials.key.is_some())
                 && !self.keychain.read(cx).has_identity_link(&link.association)
         });
-        let Some((link, target, library, credentials)) = matching else {
+        let Some((link, username, library, credentials)) = matching else {
             if let Some(profile) = self
                 .editor
                 .as_mut()
@@ -795,6 +954,7 @@ impl Hosts {
         let draft = editor.draft;
         let key = editor.key;
         let library = *library;
+        let team = matches!(library, Library::Team(..));
         let candidates = self
             .library_documents(library)
             .iter()
@@ -803,7 +963,7 @@ impl Hosts {
                     return None;
                 }
                 let (id, other) = self.effective_profile_target(library, document)?;
-                if other.username != target.username {
+                if !team && other.username != *username {
                     return None;
                 }
                 let association = self.association(library, id, &other)?;
@@ -816,20 +976,20 @@ impl Hosts {
                     return None;
                 };
                 let pending = self.draft_credentials(&association, cx);
-                Some((association, name.clone(), pending))
+                Some((association, name.clone(), other.username, pending))
             })
             .collect::<Vec<_>>();
         let sample = credentials.clone();
+        let username = username.clone();
         let link = link.clone();
         let source = link.association.clone();
         let job = self.runtime.spawn_blocking(move || {
             let mut matches = vec![link];
-            for (association, label, pending) in candidates {
+            for (association, label, document_username, pending) in candidates {
                 let candidate =
                     pending.or_else(|| ProfileCredentials::load(&association).ok().flatten());
                 if let Some(candidate) = candidate
-                    && candidate.password == sample.password
-                    && candidate.key == sample.key
+                    && matches_identity(team, &document_username, &candidate, &username, &sample)
                 {
                     matches.push(IdentityLink {
                         association,
@@ -918,5 +1078,96 @@ impl Hosts {
 
     pub(in crate::hosts) fn credentials_save_failed(&self, profile: &ProfileFields) -> bool {
         profile.credentials.error
+    }
+}
+
+fn login_username<'a>(
+    team: bool,
+    username: &'a str,
+    credentials: &'a ProfileCredentials,
+) -> &'a str {
+    if team {
+        credentials.username.as_deref().unwrap_or(username)
+    } else {
+        username
+    }
+}
+
+fn change_personal_login(
+    document_username: &str,
+    username: &str,
+    original: &ProfileCredentials,
+    draft: ProfileCredentials,
+    previous: &mut Option<ProfileCredentials>,
+) -> ProfileCredentials {
+    let original_username = login_username(true, document_username, original);
+    if login_username(true, document_username, &draft) == original_username {
+        *previous = Some(draft);
+    }
+    if username == original_username {
+        previous.take().unwrap_or_else(|| original.clone())
+    } else {
+        ProfileCredentials {
+            username: (username != document_username).then(|| username.to_owned()),
+            ..Default::default()
+        }
+    }
+}
+
+fn matches_identity(
+    team: bool,
+    document_username: &str,
+    candidate: &ProfileCredentials,
+    username: &str,
+    sample: &ProfileCredentials,
+) -> bool {
+    login_username(team, document_username, candidate) == username
+        && candidate.password == sample.password
+        && candidate.key == sample.key
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn undoing_a_personal_login_edit_restores_its_password_and_key() {
+        let original = ProfileCredentials {
+            username: Some("alice".into()),
+            password: Some(Zeroizing::new("original password".into())),
+            key: Some(Uuid::new_v4()),
+            ..Default::default()
+        };
+        let draft = ProfileCredentials {
+            password: Some(Zeroizing::new("edited password".into())),
+            ..original.clone()
+        };
+        let mut previous = None;
+        let changed = change_personal_login("", "alice1", &original, draft.clone(), &mut previous);
+        assert!(changed.password.is_none());
+        assert!(changed.key.is_none());
+        let restored = change_personal_login("", "alice", &original, changed, &mut previous);
+        assert!(restored == draft);
+    }
+
+    #[test]
+    fn team_identity_candidates_must_match_the_personal_login() {
+        let sample = ProfileCredentials {
+            username: Some("alice".into()),
+            key: Some(Uuid::new_v4()),
+            ..Default::default()
+        };
+        let username = login_username(true, "shared", &sample);
+        assert_eq!(username, "alice");
+        let mut candidate = ProfileCredentials {
+            username: Some("bob".into()),
+            key: sample.key,
+            ..Default::default()
+        };
+        assert!(!matches_identity(
+            true, "shared", &candidate, username, &sample
+        ));
+        candidate.username = Some("alice".into());
+        assert!(matches_identity(true, "", &candidate, username, &sample));
     }
 }

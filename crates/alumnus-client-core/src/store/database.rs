@@ -1,4 +1,6 @@
 use super::*;
+pub use alumnus_sync_protocol::InterfaceTheme;
+use alumnus_sync_protocol::{InterfacePalette, InterfaceThemeSettings};
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -33,6 +35,16 @@ pub struct CloudSettings {
     pub teams: Vec<alumnus_sync_protocol::TeamVault>,
 }
 
+impl CloudSettings {
+    pub fn upsert_team(&mut self, team: alumnus_sync_protocol::TeamVault) {
+        if let Some(previous) = self.teams.iter_mut().find(|vault| vault.id == team.id) {
+            *previous = team;
+        } else {
+            self.teams.push(team);
+        }
+    }
+}
+
 #[derive(Clone, serde::Deserialize, serde::Serialize)]
 pub struct CloudConnection {
     pub id: Uuid,
@@ -52,6 +64,10 @@ pub struct AppearancePreferences {
     pub reduce_motion: bool,
     #[serde(default)]
     pub theme: InterfaceTheme,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interface_palette: Option<InterfacePalette>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme_sync: Option<ThemeSyncPreference>,
     #[serde(default)]
     pub terminal: TerminalPreferences,
     #[serde(default)]
@@ -60,13 +76,20 @@ pub struct AppearancePreferences {
     pub shortcuts: ShortcutPreferences,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum InterfaceTheme {
-    #[default]
-    Auto,
-    Light,
-    Dark,
+impl AppearancePreferences {
+    pub fn interface_theme(&self) -> InterfaceThemeSettings {
+        InterfaceThemeSettings {
+            theme: self.theme,
+            palette: self.interface_palette.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+pub struct ThemeSyncPreference {
+    pub connection: Uuid,
+    pub change: Uuid,
+    pub dirty: bool,
 }
 
 #[derive(Clone, serde::Deserialize, serde::Serialize)]
@@ -289,12 +312,72 @@ impl Store {
         .await
     }
 
+    pub async fn save_cloud_team(
+        &self,
+        id: Uuid,
+        team: alumnus_sync_protocol::TeamVault,
+    ) -> Result<(), StoreError> {
+        self.update_cloud_preferences(|preferences| {
+            let connection = preferences
+                .connections
+                .iter_mut()
+                .find(|connection| connection.id == id)
+                .ok_or(StoreError::MissingCloud)?;
+            connection.settings.upsert_team(team);
+            Ok(())
+        })
+        .await
+    }
+
     pub async fn remove_cloud_connection(&self, id: Uuid) -> Result<(), StoreError> {
         self.remove_cloud_connection_with_secrets(
             id,
             std::sync::Arc::new(crate::credentials::SystemSecretStore),
         )
         .await
+    }
+
+    pub async fn reset_cloud_cache(&self, id: Uuid) -> Result<(), StoreError> {
+        let mut tx = self.begin_write().await?;
+        let preferences = Self::read_cloud_preferences(&mut *tx).await?;
+        let settings = preferences
+            .connections
+            .into_iter()
+            .find(|connection| connection.id == id)
+            .map(|connection| connection.settings)
+            .ok_or(StoreError::MissingCloud)?;
+        let account = settings.account.ok_or(StoreError::MissingCloud)?;
+        let api = crate::sync_api::SyncApi::new(&settings.server)
+            .map_err(|_| StoreError::MissingCloud)?;
+        let server = api.server();
+        let teams = format!("{server}?vault=");
+        let reset = Uuid::new_v4().to_string();
+
+        sqlx::query(
+            "INSERT INTO replica_backups (reset_id, server, issuer, subject, state)
+             SELECT ?, server, issuer, subject, state FROM replicas
+             WHERE issuer = ? AND subject = ?
+             AND (server IN (?, ?, ?) OR substr(server, 1, length(?)) = ?)",
+        )
+        .bind(&reset)
+        .bind(&account.issuer)
+        .bind(&account.subject)
+        .bind(server.as_str())
+        .bind(format!("{server}?personal"))
+        .bind(format!("{server}?credentials"))
+        .bind(&teams)
+        .bind(&teams)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "DELETE FROM replicas WHERE (server, issuer, subject) IN
+             (SELECT server, issuer, subject FROM replica_backups WHERE reset_id = ?)",
+        )
+        .bind(&reset)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     pub(crate) async fn remove_cloud_connection_with_secrets(
@@ -351,19 +434,24 @@ impl Store {
         .map_err(|_| StoreError::Credentials)??;
         let mut tx = self.begin_write().await?;
         if let Some((server, account)) = personal {
-            sqlx::query(
+            let teams = format!("{server}?vault=");
+            for query in [
                 "DELETE FROM replicas WHERE issuer = ? AND subject = ?
                  AND (server IN (?, ?, ?) OR substr(server, 1, length(?)) = ?)",
-            )
-            .bind(&account.issuer)
-            .bind(&account.subject)
-            .bind(&server)
-            .bind(format!("{server}?personal"))
-            .bind(format!("{server}?credentials"))
-            .bind(format!("{server}?vault="))
-            .bind(format!("{server}?vault="))
-            .execute(&mut *tx)
-            .await?;
+                "DELETE FROM replica_backups WHERE issuer = ? AND subject = ?
+                 AND (server IN (?, ?, ?) OR substr(server, 1, length(?)) = ?)",
+            ] {
+                sqlx::query(query)
+                    .bind(&account.issuer)
+                    .bind(&account.subject)
+                    .bind(&server)
+                    .bind(format!("{server}?personal"))
+                    .bind(format!("{server}?credentials"))
+                    .bind(&teams)
+                    .bind(&teams)
+                    .execute(&mut *tx)
+                    .await?;
+            }
         }
         sqlx::query("DELETE FROM cloud_ssh_secrets WHERE connection = ?")
             .bind(id.to_string())

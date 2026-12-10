@@ -31,6 +31,7 @@ pub(in crate::hosts) struct Cloud {
     pub(super) selected: Option<Uuid>,
     pub(super) default_connection: Option<Uuid>,
     pub(super) server_input: Option<Entity<InputState>>,
+    _server_input_events: Option<Subscription>,
     pub(super) login_task: Option<AbortHandle>,
     pub(super) login_attempt: Option<Uuid>,
     pub(super) login_in_browser: bool,
@@ -223,17 +224,30 @@ impl Hosts {
         cx: &mut Context<Self>,
     ) {
         self.cloud.vault_controls.prepare(window, cx);
+        if self.cloud.server_input.is_some() {
+            return;
+        }
         let server = self
             .cloud
             .selected()
             .map(|connection| connection.settings.server.clone());
-        self.cloud.server_input.get_or_insert_with(|| {
-            cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder("https://sync.example.com")
-                    .default_value(server.unwrap_or_default())
-            })
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("https://sync.example.com")
+                .default_value(server.unwrap_or_default())
         });
+        self.cloud._server_input_events =
+            Some(
+                cx.subscribe_in(&input, window, |hosts, _, event, window, cx| {
+                    if matches!(event, InputEvent::PressEnter { .. })
+                        && hosts.shell.workspace == Workspace::CloudSync
+                        && hosts.shell.active_tab.is_none()
+                    {
+                        hosts.discover_sign_in(window, cx);
+                    }
+                }),
+            );
+        self.cloud.server_input = Some(input);
     }
 
     pub(super) fn select_cloud(
@@ -462,9 +476,43 @@ impl Hosts {
     }
 
     pub(super) fn sync_cloud(&mut self, selected: Option<Uuid>, cx: &mut Context<Self>) {
+        self.sync_interface_theme(selected, cx);
         self.sync_connections(selected, cx);
         self.keychain
             .update(cx, |keychain, cx| keychain.sync_private(selected, cx));
+    }
+
+    pub(crate) fn theme_sync_accounts(&self) -> Vec<(Uuid, String)> {
+        self.cloud
+            .connections
+            .iter()
+            .map(|account| {
+                let server = account.server_label();
+                let subject = account.subject();
+                let label = if subject.is_empty() {
+                    server.to_owned()
+                } else {
+                    format!("{subject} · {server}")
+                };
+                (account.id, label)
+            })
+            .collect()
+    }
+
+    pub(crate) fn sync_interface_theme(&mut self, selected: Option<Uuid>, cx: &mut Context<Self>) {
+        let Some(id) = self.appearance.read(cx).theme_sync_connection() else {
+            return;
+        };
+        if selected.is_some_and(|selected| selected != id) {
+            return;
+        }
+        if let Some(connection) = self.cloud.connection(id) {
+            let authorization = connection.authorization.clone();
+            let replica = connection.replica.clone();
+            self.appearance.update(cx, |appearance, cx| {
+                appearance.sync_interface_theme(authorization, replica, cx);
+            });
+        }
     }
 
     pub(super) fn unlock_personal_hosts(

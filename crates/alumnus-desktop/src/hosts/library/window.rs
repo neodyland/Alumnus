@@ -330,6 +330,9 @@ impl Render for Hosts {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if std::mem::take(&mut self.refresh_synced_editors) {
             self.refresh_synced_host_editor(window, cx);
+            if self.show_details {
+                self.refresh_team_credential_storage(cx);
+            }
             self.refresh_synced_snippet_editor(window, cx);
             self.refresh_synced_forwarding_editor(window, cx);
         }

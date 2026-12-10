@@ -1,19 +1,23 @@
-use std::time::{Duration, Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use crate::{
-    Account, Tokens,
+    Account, Tokens, credentials,
     oidc::{self, Provider},
     replica::Replica,
     store::CloudSettings,
     sync_api,
 };
-use alumnus_sync_protocol::{TeamVault, VaultRole};
-use tokio::sync::Mutex;
+use alumnus_sync_protocol::{
+    Document, EntityKey, EntityKind, InterfaceThemeExchange, InterfaceThemeSettings, Mutation,
+    TeamCredentialEditRecord, TeamCredentialRecord, TeamCredentialUpdate, TeamVault, VaultRole,
+};
+use tokio::{sync::Mutex, time};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use zeroize::Zeroizing;
-
-use crate::credentials;
 
 const REFRESH_TOKEN: &str = "Alumnus OIDC refresh token";
 static REFRESH_TOKEN_WRITES: Mutex<()> = Mutex::const_new(());
@@ -45,12 +49,15 @@ pub enum VaultAction {
     Create(String),
     Join(String),
     Invite(Uuid, VaultRole),
+    SetArchive(Uuid, bool),
+    ViewArchive(Uuid),
 }
 
 pub enum VaultResult {
     Teams(Vec<TeamVault>),
     Team(TeamVault),
     Invitation(String),
+    Archive(Uuid, Vec<Document>),
 }
 
 pub enum VaultError {
@@ -58,9 +65,161 @@ pub enum VaultError {
     Request(sync_api::Error),
 }
 
+#[derive(Clone)]
+pub struct TeamCredentialAccess {
+    authorization: Arc<Mutex<Authorization>>,
+    replica: Arc<Replica>,
+    vault: Uuid,
+    host: Uuid,
+}
+
+impl TeamCredentialAccess {
+    pub fn new(
+        authorization: Arc<Mutex<Authorization>>,
+        replica: Arc<Replica>,
+        vault: Uuid,
+        host: Uuid,
+    ) -> Self {
+        Self {
+            authorization,
+            replica,
+            vault,
+            host,
+        }
+    }
+
+    pub async fn load(
+        &self,
+    ) -> Result<Option<TeamCredentialEditRecord<Zeroizing<String>>>, VaultError> {
+        let mut authorization = self.authorization.lock().await;
+        self.load_record(&mut authorization).await
+    }
+
+    pub async fn load_before(
+        &self,
+        deadline: time::Instant,
+    ) -> Option<TeamCredentialRecord<Zeroizing<String>>> {
+        if time::Instant::now() >= deadline {
+            return None;
+        }
+        let mut authorization = time::timeout_at(deadline, self.authorization.clone().lock_owned())
+            .await
+            .ok()?;
+        let access = self.clone();
+        // Let an in-flight refresh finish even if SSH stops waiting for shared credentials.
+        let lookup = tokio::spawn(async move {
+            if time::Instant::now() >= deadline {
+                return None;
+            }
+            access
+                .load_for_connection(&mut authorization, deadline)
+                .await
+                .ok()
+                .flatten()
+        });
+        time::timeout_at(deadline, lookup).await.ok()?.ok()?
+    }
+
+    async fn load_for_connection(
+        &self,
+        authorization: &mut Authorization,
+        deadline: time::Instant,
+    ) -> Result<Option<TeamCredentialRecord<Zeroizing<String>>>, VaultError> {
+        authorization
+            .with_access(
+                |access| async move {
+                    if time::Instant::now() >= deadline {
+                        return Ok(None);
+                    }
+                    let request = self
+                        .replica
+                        .api()
+                        .team_host_credentials(&access, self.vault, self.host);
+                    time::timeout_at(deadline, request)
+                        .await
+                        .unwrap_or(Ok(None))
+                },
+                sync_api::Error::is_unauthorized,
+            )
+            .await
+            .map_err(VaultError::from)
+    }
+
+    pub async fn load_for_editing(
+        &self,
+        target: &crate::ssh::Target,
+    ) -> Result<Option<TeamCredentialEditRecord<Zeroizing<String>>>, VaultError> {
+        let mut authorization = self.authorization.lock().await;
+        match authorization.synchronize_vault(&self.replica).await {
+            Status::Synced | Status::Syncing | Status::CreationLimit => {}
+            status => return Err(VaultError::Status(status)),
+        }
+        let key = EntityKey {
+            kind: EntityKind::Profile,
+            id: self.host,
+        };
+        if !self
+            .replica
+            .has_synced_ssh_endpoint(key, target)
+            .await
+            .map_err(|_| VaultError::Status(Status::Offline))?
+        {
+            return Err(VaultError::Status(Status::Offline));
+        }
+        self.load_record(&mut authorization).await
+    }
+
+    async fn load_record(
+        &self,
+        authorization: &mut Authorization,
+    ) -> Result<Option<TeamCredentialEditRecord<Zeroizing<String>>>, VaultError> {
+        authorization
+            .with_access(
+                |access| async move {
+                    self.replica
+                        .api()
+                        .team_host_credential_record(&access, self.vault, self.host)
+                        .await
+                },
+                sync_api::Error::is_unauthorized,
+            )
+            .await
+            .map_err(VaultError::from)
+    }
+
+    pub async fn save(
+        &self,
+        update: &TeamCredentialUpdate<Zeroizing<String>>,
+    ) -> Result<Option<Uuid>, VaultError> {
+        self.authorization
+            .lock()
+            .await
+            .with_access(
+                |access| async move {
+                    self.replica
+                        .api()
+                        .set_team_host_credentials(&access, self.vault, self.host, update)
+                        .await
+                },
+                sync_api::Error::is_unauthorized,
+            )
+            .await
+            .map_err(VaultError::from)
+    }
+}
+
 enum RequestFailure<E> {
     Authorization(Status),
     Request(E),
+}
+
+impl From<RequestFailure<sync_api::Error>> for VaultError {
+    fn from(value: RequestFailure<sync_api::Error>) -> Self {
+        match value {
+            RequestFailure::Authorization(status) => Self::Status(status),
+            RequestFailure::Request(error) => Self::Request(error),
+        }
+    }
 }
 
 impl Authorization {
@@ -130,6 +289,25 @@ impl Authorization {
         self.sync_replica(replica, true, cancel).await
     }
 
+    pub async fn exchange_interface_theme(
+        &mut self,
+        replica: &Replica,
+        exchange: &InterfaceThemeExchange,
+    ) -> Option<InterfaceThemeSettings> {
+        self.with_access(
+            |access| async move {
+                replica
+                    .api()
+                    .exchange_interface_theme(&access, exchange)
+                    .await
+            },
+            sync_api::Error::is_unauthorized,
+        )
+        .await
+        .ok()
+        .filter(InterfaceThemeSettings::is_valid)
+    }
+
     pub async fn sync_replica(
         &mut self,
         replica: &Replica,
@@ -168,11 +346,12 @@ impl Authorization {
     }
 
     pub(crate) async fn flush_vault(&mut self, replica: &Replica) -> bool {
-        matches!(
-            self.synchronize(replica, Some(10_000), &CancellationToken::new())
-                .await,
-            Status::Synced
-        )
+        matches!(self.synchronize_vault(replica).await, Status::Synced)
+    }
+
+    async fn synchronize_vault(&mut self, replica: &Replica) -> Status {
+        self.synchronize(replica, Some(10_000), &CancellationToken::new())
+            .await
     }
 
     async fn synchronize(
@@ -227,7 +406,10 @@ impl Authorization {
         self.with_access(
             |access| async move {
                 match action {
-                    VaultAction::List => api.teams(&access).await.map(VaultResult::Teams),
+                    VaultAction::List => api
+                        .teams_with_archives(&access)
+                        .await
+                        .map(VaultResult::Teams),
                     VaultAction::Create(name) => api
                         .create_team(&access, name.clone())
                         .await
@@ -239,15 +421,35 @@ impl Authorization {
                         .invite(&access, *id, *role)
                         .await
                         .map(|link| VaultResult::Invitation(link.to_string())),
+                    VaultAction::SetArchive(id, archived) => api
+                        .set_vault_archived(&access, *id, *archived)
+                        .await
+                        .map(VaultResult::Team),
+                    VaultAction::ViewArchive(id) => {
+                        let snapshot = api.in_team(*id).snapshot(&access).await?;
+                        let documents = snapshot
+                            .records
+                            .into_iter()
+                            .filter_map(|record| match record.mutation {
+                                Mutation::Put { document }
+                                    if !matches!(
+                                        document.as_ref(),
+                                        Document::Credential { .. } | Document::Encrypted { .. }
+                                    ) =>
+                                {
+                                    Some(*document)
+                                }
+                                _ => None,
+                            })
+                            .collect();
+                        Ok(VaultResult::Archive(*id, documents))
+                    }
                 }
             },
             sync_api::Error::is_unauthorized,
         )
         .await
-        .map_err(|failure| match failure {
-            RequestFailure::Authorization(status) => VaultError::Status(status),
-            RequestFailure::Request(error) => VaultError::Request(error),
-        })
+        .map_err(VaultError::from)
     }
 
     async fn with_access<T, E, Response>(

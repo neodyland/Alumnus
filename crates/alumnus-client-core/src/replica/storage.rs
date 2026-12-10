@@ -136,6 +136,18 @@ impl StorageMove {
         self.identity_links = edits;
     }
 
+    pub(crate) async fn rebind_identity_link_associations(
+        &mut self,
+        associations: &HashMap<String, String>,
+    ) -> Result<(), crate::private_vault::Error> {
+        if !associations.is_empty() {
+            for edit in &mut self.identity_links {
+                edit.rebind_associations(associations).await?;
+            }
+        }
+        Ok(())
+    }
+
     async fn update_identity_links(&self, tx: &mut sqlx::SqliteConnection) -> Result<(), Error> {
         for edit in &self.identity_links {
             edit.apply(tx).await.map_err(|_| Error::Conflict)?;

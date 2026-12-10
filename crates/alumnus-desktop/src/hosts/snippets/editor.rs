@@ -7,7 +7,9 @@ use gpui_component::{
 };
 use gpui_kit_assets::IconName;
 
-use super::{Document, EntityKind, Hosts, Library, SnippetEditor, Uuid, snippet_name};
+use super::{
+    Document, EntityKind, Hosts, Library, SnippetAction, SnippetEditor, Uuid, snippet_name,
+};
 use crate::{
     hosts::Workspace,
     tr,
@@ -147,9 +149,42 @@ impl Hosts {
                             }),
                     )
                     .when(!package, |body| {
-                        body.child(self.share_snippet(editor, valid, cx))
-                            .child(self.snippet_targets(editor, writable, cx))
-                            .child(self.run_button(library, document, valid, cx))
+                        body.when(writable || !editor.inputs.is_empty(), |body| {
+                            body.child(self.snippet_inputs_editor(editor, writable, cx))
+                        })
+                        .child(self.share_snippet(editor, valid, cx))
+                        .child(self.snippet_targets(editor, writable, cx))
+                        .child({
+                            let copy = document.clone();
+                            let copied = self.snippets.snippet_copy.as_ref().is_some_and(
+                                |(scope, id, _)| *scope == library && *id == editor.id,
+                            );
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(self.run_button(library, document, valid, cx))
+                                .child(
+                                    ui::copy_button(
+                                        "copy-snippet",
+                                        copied,
+                                        self.text(tr!("copy")),
+                                        &self.messages,
+                                    )
+                                    .disabled(!valid)
+                                    .on_click(cx.listener(
+                                        move |hosts, _, window, cx| {
+                                            hosts.use_snippet(
+                                                library,
+                                                &copy,
+                                                SnippetAction::Copy,
+                                                window,
+                                                cx,
+                                            );
+                                        },
+                                    )),
+                                )
+                        })
                     }),
             )
             .children(
@@ -397,7 +432,12 @@ impl Hosts {
                         menu.item(PopupMenuItem::new(label.clone()).on_click(
                             move |_, window, cx| {
                                 let _ = weak.update(cx, |hosts, cx| {
-                                    if let Document::Snippet { name, script, .. } = &document
+                                    if let Document::Snippet {
+                                        name,
+                                        script,
+                                        inputs,
+                                        ..
+                                    } = &document
                                         && hosts.cloud.can_write(library)
                                     {
                                         hosts.edit_snippet(
@@ -406,6 +446,7 @@ impl Hosts {
                                                 id: Uuid::new_v4(),
                                                 name: name.clone(),
                                                 script: script.clone(),
+                                                inputs: inputs.clone(),
                                                 package_id: None,
                                                 targets: Vec::new(),
                                             },

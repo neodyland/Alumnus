@@ -172,11 +172,17 @@ impl Keychain {
             identity.label.clone(),
             identity.username.clone(),
             ProfileCredentials {
+                username: None,
                 password: identity.password.clone(),
                 key: identity.key,
                 host_fingerprint: link.fingerprint.clone(),
             },
         ))
+    }
+
+    pub(crate) fn linked_username<'a>(&'a self, association: &'a str) -> Option<&'a str> {
+        self.linked_identity(association)
+            .map(|(record, _)| record.identity.username.as_str())
     }
 
     pub(super) fn linked_identities<'a>(
@@ -242,6 +248,7 @@ impl Keychain {
         association: Option<&str>,
     ) -> ProfileCredentials {
         ProfileCredentials {
+            username: None,
             password: identity.password.clone(),
             key: identity.key,
             host_fingerprint: identity

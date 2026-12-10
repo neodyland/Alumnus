@@ -42,9 +42,13 @@ pub fn router_with_proxy(
         .route("/sync/snapshot", get(snapshot))
         .route("/sync/changes", get(changes))
         .route(
+            "/preferences/interface-theme",
+            post(exchange_interface_theme),
+        )
+        .route(
             "/sync/operations",
             post(operation).layer(DefaultBodyLimit::max(
-                alumnus_sync_protocol::MAX_SEALED_HOST + 8192,
+                alumnus_sync_protocol::MAX_SEALED_SNIPPET + 8192,
             )),
         )
         .route("/credentials/snapshot", get(credential_snapshot))
@@ -56,6 +60,23 @@ pub fn router_with_proxy(
             )),
         )
         .route("/vaults", get(team_vaults).post(create_vault))
+        .route(
+            "/vaults/{vault}/hosts/{host}/credentials",
+            get(team_host_credentials)
+                .put(set_team_host_credentials)
+                .layer(DefaultBodyLimit::max(
+                    alumnus_sync_protocol::MAX_TEAM_CREDENTIAL_REQUEST,
+                )),
+        )
+        .route(
+            "/vaults/{vault}/hosts/{host}/credentials/connection",
+            get(team_host_credentials),
+        )
+        .route(
+            "/vaults/{vault}/hosts/{host}/credentials/edit",
+            get(team_host_credential_record),
+        )
+        .route("/vaults/{id}/archive", put(set_vault_archive))
         .merge(join)
         .route(
             "/vaults/{id}/invites",
@@ -324,6 +345,49 @@ pub(super) async fn operation(
     Ok(Json(change).into_response())
 }
 
+async fn team_host_credentials(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+    ApiParameter(Path((vault, host))): ApiParameter<Path<(Uuid, Uuid)>>,
+) -> Result<Json<Option<TeamCredentialRecord<Zeroizing<String>>>>, Error> {
+    let account = personal_account(&state, &principal).await?;
+    Ok(Json(
+        state
+            .sync
+            .team_host_credentials(account, vault, host)
+            .await?,
+    ))
+}
+
+async fn team_host_credential_record(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+    ApiParameter(Path((vault, host))): ApiParameter<Path<(Uuid, Uuid)>>,
+) -> Result<Json<Option<TeamCredentialEditRecord<Zeroizing<String>>>>, Error> {
+    let account = personal_account(&state, &principal).await?;
+    Ok(Json(
+        state
+            .sync
+            .team_host_credential_record(account, vault, host)
+            .await?,
+    ))
+}
+
+async fn set_team_host_credentials(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+    ApiParameter(Path((vault, host))): ApiParameter<Path<(Uuid, Uuid)>>,
+    ApiJson(update): ApiJson<TeamCredentialUpdate<Zeroizing<String>>>,
+) -> Result<Json<Option<Uuid>>, Error> {
+    let account = personal_account(&state, &principal).await?;
+    Ok(Json(
+        state
+            .sync
+            .set_team_host_credentials(account, vault, host, update)
+            .await?,
+    ))
+}
+
 pub(super) async fn vault_members(
     State(state): State<Arc<AppState>>,
     Extension(principal): Extension<Principal>,
@@ -484,12 +548,53 @@ pub(super) async fn personal_account(
         .await
 }
 
+async fn exchange_interface_theme(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+    ApiJson(exchange): ApiJson<alumnus_sync_protocol::InterfaceThemeExchange>,
+) -> Result<Json<alumnus_sync_protocol::InterfaceThemeSettings>, Error> {
+    let account = personal_account(&state, &principal).await?;
+    Ok(Json(
+        state
+            .sync
+            .exchange_interface_theme(account, exchange)
+            .await?,
+    ))
+}
+
+#[derive(Deserialize)]
+pub(super) struct TeamVaultQuery {
+    #[serde(default)]
+    include_archived: bool,
+}
+
 pub(super) async fn team_vaults(
     State(state): State<Arc<AppState>>,
     Extension(principal): Extension<Principal>,
+    ApiParameter(Query(query)): ApiParameter<Query<TeamVaultQuery>>,
 ) -> Result<Json<Vec<TeamVault>>, Error> {
     let account = personal_account(&state, &principal).await?;
-    Ok(Json(state.sync.team_vaults(account).await?))
+    Ok(Json(
+        state
+            .sync
+            .team_vaults(account, query.include_archived)
+            .await?,
+    ))
+}
+
+pub(super) async fn set_vault_archive(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+    ApiParameter(Path(id)): ApiParameter<Path<Uuid>>,
+    ApiJson(request): ApiJson<SetVaultArchive>,
+) -> Result<Json<TeamVault>, Error> {
+    let account = personal_account(&state, &principal).await?;
+    Ok(Json(
+        state
+            .sync
+            .set_vault_archived(account, id, request.archived)
+            .await?,
+    ))
 }
 
 pub(super) async fn create_vault(
@@ -549,6 +654,11 @@ impl IntoResponse for Error {
                 StatusCode::SERVICE_UNAVAILABLE,
                 ErrorCode::Unavailable,
                 "Sync is busy. Try again shortly.",
+            ),
+            Error::TeamCredentialsUnavailable => error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                ErrorCode::Unavailable,
+                "Team credential storage is not configured",
             ),
             Error::Forbidden => error(
                 StatusCode::FORBIDDEN,

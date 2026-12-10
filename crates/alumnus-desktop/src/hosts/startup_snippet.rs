@@ -1,3 +1,4 @@
+use alumnus_client_core::snippet::SnippetTemplate;
 use alumnus_sync_protocol::EntityKind;
 use gpui::{Context, Window};
 
@@ -50,7 +51,7 @@ impl Hosts {
     }
 
     pub(super) fn startup_snippet(&self, library: Library, id: Uuid) -> Option<StartupSnippet> {
-        let record @ Document::Snippet { script, .. } =
+        let record @ Document::Snippet { script, inputs, .. } =
             self.snippet_document(library, id, EntityKind::Snippet)?
         else {
             return None;
@@ -59,7 +60,7 @@ impl Hosts {
         Some(StartupSnippet {
             id,
             label: self.startup_snippet_label(library, record),
-            script: script.clone(),
+            template: SnippetTemplate::new(script.clone(), inputs),
         })
     }
 

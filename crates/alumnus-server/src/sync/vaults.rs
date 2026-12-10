@@ -15,21 +15,29 @@ const MAX_MEMBERS: i64 = 128;
 const MAX_INVITES: i64 = 32;
 
 impl SyncService {
-    pub async fn team_vaults(&self, account: i64) -> Result<Vec<TeamVault>, Error> {
-        let rows: Vec<(Uuid, String, i16)> = sqlx::query_as(
-            "SELECT vault.id, vault.name, member.role FROM team_vault_members member
+    pub async fn team_vaults(
+        &self,
+        account: i64,
+        include_archived: bool,
+    ) -> Result<Vec<TeamVault>, Error> {
+        let rows: Vec<(Uuid, String, i16, bool)> = sqlx::query_as(
+            "SELECT vault.id, vault.name, member.role, vault.archived FROM team_vault_members member
              JOIN team_vaults vault ON vault.id = member.vault_id
-             WHERE member.account_id = $1 ORDER BY lower(vault.name), vault.id",
+             WHERE member.account_id = $1 AND (NOT vault.archived OR ($2 AND member.role = $3))
+             ORDER BY lower(vault.name), vault.id",
         )
         .bind(account)
+        .bind(include_archived)
+        .bind(OWNER)
         .fetch_all(&self.pool)
         .await?;
         rows.into_iter()
-            .map(|(id, name, role)| {
+            .map(|(id, name, role, archived)| {
                 Ok(TeamVault {
                     id,
                     name,
                     role: decode_role(role)?,
+                    archived,
                 })
             })
             .collect()
@@ -83,12 +91,36 @@ impl SyncService {
             id,
             name: name.to_owned(),
             role: VaultRole::Owner,
+            archived: false,
+        })
+    }
+
+    pub async fn set_vault_archived(
+        &self,
+        account: i64,
+        id: Uuid,
+        archived: bool,
+    ) -> Result<TeamVault, Error> {
+        let mut tx = self.pool.begin().await?;
+        lock_owned_vault(&mut tx, account, id).await?;
+        let name =
+            sqlx::query_scalar("UPDATE team_vaults SET archived = $2 WHERE id = $1 RETURNING name")
+                .bind(id)
+                .bind(archived)
+                .fetch_one(&mut *tx)
+                .await?;
+        tx.commit().await?;
+        Ok(TeamVault {
+            id,
+            name,
+            role: VaultRole::Owner,
+            archived,
         })
     }
 
     pub async fn vault_stream(&self, account: i64, vault: Uuid, edit: bool) -> Result<i64, Error> {
-        let (stream, role): (i64, i16) = sqlx::query_as(
-            "SELECT vault.stream_id, member.role FROM team_vault_members member
+        let (stream, role, archived): (i64, i16, bool) = sqlx::query_as(
+            "SELECT vault.stream_id, member.role, vault.archived FROM team_vault_members member
              JOIN team_vaults vault ON vault.id = member.vault_id
              WHERE member.account_id = $1 AND member.vault_id = $2",
         )
@@ -97,7 +129,8 @@ impl SyncService {
         .fetch_optional(&self.pool)
         .await?
         .ok_or(Error::Forbidden)?;
-        if edit && !decode_role(role)?.can_edit() {
+        let role = decode_role(role)?;
+        if (archived && role != VaultRole::Owner) || (edit && (archived || !role.can_edit())) {
             return Err(Error::Forbidden);
         }
         Ok(stream)
@@ -113,7 +146,9 @@ impl SyncService {
         let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
         let digest = Sha256::digest(token.as_bytes());
         let mut tx = self.pool.begin().await?;
-        lock_owned_vault(&mut tx, account, vault).await?;
+        if lock_owned_vault(&mut tx, account, vault).await? {
+            return Err(Error::Forbidden);
+        }
         let active: i64 = sqlx::query_scalar("SELECT count(*) FROM team_vault_invites WHERE vault_id = $1 AND expires_at > CURRENT_TIMESTAMP")
             .bind(vault).fetch_one(&mut *tx).await?;
         if active >= MAX_INVITES {
@@ -137,10 +172,14 @@ impl SyncService {
         lock_account(&mut tx, account).await?;
         let (vault, invited): (Uuid, i16) = sqlx::query_as("SELECT vault_id, role FROM team_vault_invites WHERE token_digest = $1 AND expires_at > CURRENT_TIMESTAMP")
             .bind(digest.as_slice()).fetch_optional(&mut *tx).await?.ok_or(Error::InvalidInvitation)?;
-        sqlx::query("SELECT 1 FROM team_vaults WHERE id = $1 FOR UPDATE")
-            .bind(vault)
-            .fetch_one(&mut *tx)
-            .await?;
+        let archived: bool =
+            sqlx::query_scalar("SELECT archived FROM team_vaults WHERE id = $1 FOR UPDATE")
+                .bind(vault)
+                .fetch_one(&mut *tx)
+                .await?;
+        if archived {
+            return Err(Error::InvalidInvitation);
+        }
         let member = sqlx::query_as::<_, (String, i16)>(
             "SELECT vault.name, member.role FROM team_vault_members member
              JOIN team_vaults vault ON vault.id = member.vault_id
@@ -157,6 +196,7 @@ impl SyncService {
                 id: vault,
                 name: name.clone(),
                 role: decode_role(*role)?,
+                archived: false,
             };
             tx.commit().await?;
             return Ok(response);
@@ -199,6 +239,7 @@ impl SyncService {
             id,
             name,
             role: decode_role(role)?,
+            archived: false,
         })
     }
 
@@ -239,7 +280,9 @@ impl SyncService {
         role: Option<VaultRole>,
     ) -> Result<(), Error> {
         let mut tx = self.pool.begin().await?;
-        lock_owned_vault(&mut tx, account, vault).await?;
+        if lock_owned_vault(&mut tx, account, vault).await? && role.is_some() {
+            return Err(Error::Forbidden);
+        }
         let result = if let Some(role) = role {
             sqlx::query("UPDATE team_vault_members SET role = $3 WHERE vault_id = $1 AND account_id = $2 AND role <> $4")
                 .bind(vault).bind(member).bind(member_role(role)?).bind(OWNER).execute(&mut *tx).await?
@@ -314,10 +357,9 @@ async fn lock_owned_vault(
     tx: &mut Transaction<'_, Postgres>,
     account: i64,
     vault: Uuid,
-) -> Result<(), Error> {
-    sqlx::query("SELECT v.id FROM team_vaults v JOIN team_vault_members m ON v.id = m.vault_id WHERE v.id = $1 AND m.account_id = $2 AND m.role = $3 FOR UPDATE OF v")
-        .bind(vault).bind(account).bind(OWNER).fetch_optional(&mut **tx).await?.ok_or(Error::Forbidden)?;
-    Ok(())
+) -> Result<bool, Error> {
+    sqlx::query_scalar("SELECT v.archived FROM team_vaults v JOIN team_vault_members m ON v.id = m.vault_id WHERE v.id = $1 AND m.account_id = $2 AND m.role = $3 FOR UPDATE OF v")
+        .bind(vault).bind(account).bind(OWNER).fetch_optional(&mut **tx).await?.ok_or(Error::Forbidden)
 }
 
 fn decode_role(role: i16) -> Result<VaultRole, Error> {

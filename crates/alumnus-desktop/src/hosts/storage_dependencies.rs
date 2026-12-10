@@ -96,7 +96,7 @@ impl Hosts {
             parent = None;
             detached.push(self.move_reference_label(&label, self.text(tr!("groups"))));
         }
-        self.confirm_storage_unlinks(detached, window, cx, move |hosts, window, cx| {
+        self.confirm_storage_changes(detached, false, window, cx, move |hosts, window, cx| {
             if hosts.storage_busy() || !hosts.cloud.can_write(destination) {
                 return;
             }
@@ -128,17 +128,32 @@ impl Hosts {
         });
     }
 
-    pub(super) fn confirm_storage_unlinks(
+    pub(super) fn confirm_storage_changes(
         &mut self,
         detached: Vec<String>,
+        warn_shared_credentials: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
         apply: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) {
-        if detached.is_empty() {
+        if detached.is_empty() && !warn_shared_credentials {
             apply(self, window, cx);
             return;
         }
+        let title = if warn_shared_credentials {
+            self.text(tr!("storage_move_team_credentials_title"))
+        } else {
+            self.text(tr!("storage_move_unlink_title"))
+        };
+        let description = if warn_shared_credentials {
+            self.text(if detached.is_empty() {
+                tr!("storage_move_team_credentials_description")
+            } else {
+                tr!("storage_move_team_credentials_unlink_description")
+            })
+        } else {
+            self.text(tr!("storage_move_unlink_description"))
+        };
         let scroll = gpui::ScrollHandle::new();
         let detached = std::rc::Rc::new(detached);
         confirm_action_with_detail(
@@ -146,15 +161,19 @@ impl Hosts {
             cx,
             self.messages.clone(),
             Confirmation {
-                title: self.text(tr!("storage_move_unlink_title")),
-                description: self.text(tr!("storage_move_unlink_description")),
-                action_id: "confirm-storage-move-unlink",
+                title,
+                description,
+                action_id: "confirm-storage-move",
                 destructive: true,
-                action_label: self.text(tr!("storage_move_unlink_action")),
+                action_label: self.text(if detached.is_empty() {
+                    tr!("storage_move_team_credentials_action")
+                } else {
+                    tr!("storage_move_unlink_action")
+                }),
                 enabled: true,
             },
             move || {
-                Some(
+                (!detached.is_empty()).then(|| {
                     ui::vertical_scroll(div().id("storage-move-unlinked-records"), &scroll)
                         .max_h(px(176.))
                         .child(
@@ -162,8 +181,8 @@ impl Hosts {
                                 .gap_2()
                                 .children(detached.iter().cloned()),
                         )
-                        .into_any_element(),
-                )
+                        .into_any_element()
+                })
             },
             apply,
         );
@@ -370,7 +389,7 @@ impl Hosts {
                 .push(self.move_reference_label(&self.document_summary(before), self.text(reason)));
         }
         let (identities, removed) =
-            keychain.plan_identity_relinks(&relinks, &inherited, target_personal);
+            keychain.plan_identity_relinks(&relinks, &inherited, destination.connection());
         detached.extend(
             removed
                 .into_iter()

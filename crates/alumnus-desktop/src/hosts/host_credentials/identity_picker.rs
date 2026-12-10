@@ -7,7 +7,7 @@ use gpui_kit_assets::IconName;
 
 use super::ProfileCredentials;
 use crate::{
-    hosts::{Document, Editor, Hosts, ProfileFields, Uuid},
+    hosts::{Document, Editor, Hosts, Library, ProfileFields, Uuid},
     tr,
     ui::{
         self, CONTROL, MUTED,
@@ -62,10 +62,10 @@ impl Hosts {
         {
             return field;
         }
-        let cloud = editor.library.personal_connection();
+        let connection = editor.library.connection();
         let query = profile.username.read(cx).value().trim().to_lowercase();
         let identities: Vec<_> = keychain
-            .connection_identities(cloud)
+            .connection_identities(connection)
             .into_iter()
             .filter(|identity| identity.matches(&query))
             .collect();
@@ -82,7 +82,7 @@ impl Hosts {
             .enumerate()
             .map(|(index, identity)| {
                 let key_label = keychain
-                    .identity_in_scope(cloud, identity.id)
+                    .identity_in_scope(connection, identity.id)
                     .and_then(|record| record.key)
                     .and_then(|key| keychain.entries().iter().find(|entry| entry.id == key))
                     .map(|key| key.label.as_str());
@@ -158,17 +158,18 @@ impl Hosts {
     ) {
         let Some(editor) = &self.editor else { return };
         let keychain = self.keychain.read(cx);
+        let library = editor.library;
+        let private_team_link = matches!(library, Library::Team(..));
         if editor.draft != draft
-            || self.pending
-            || self.moving_storage
-            || self.delete.is_some()
-            || !self.cloud.can_write(editor.library)
+            || !self.can_edit_draft()
+            || (!private_team_link && !self.cloud.can_write(library))
+            || self.uses_shared_team_credentials(editor, cx)
             || keychain.busy()
         {
             return;
         }
-        let cloud = editor.library.personal_connection();
-        let Some(identity) = keychain.identity_in_scope(cloud, id) else {
+        let connection = library.connection();
+        let Some(identity) = keychain.identity_in_scope(connection, id) else {
             return;
         };
         let Some((original, mut target)) = self.form_association(cx) else {
@@ -177,7 +178,10 @@ impl Hosts {
         let Ok(Document::Profile { name, .. }) = editor.document(cx) else {
             return;
         };
-        target.username.clone_from(&identity.username);
+        let username = identity.username.clone();
+        if !private_team_link {
+            target.username.clone_from(&username);
+        }
         let Some(association) = self.association(editor.library, editor.key.id, &target) else {
             return;
         };
@@ -191,7 +195,6 @@ impl Hosts {
             .draft_credentials(&association, cx)
             .map(|value| value.host_fingerprint);
         let credential_id = association.clone();
-        let username = target.username;
         let lookup = self.runtime.spawn(async move {
             let pin = match draft_pin {
                 Some(pin) => pin,
@@ -221,10 +224,10 @@ impl Hosts {
                     return;
                 };
                 if !this.show_details
-                    || this.pending
-                    || this.moving_storage
-                    || this.delete.is_some()
-                    || !this.cloud.can_write(editor.library)
+                    || !this.can_edit_draft()
+                    || editor.library != library
+                    || (!private_team_link && !this.cloud.can_write(library))
+                    || this.uses_shared_team_credentials(editor, cx)
                     || this
                         .form_association(cx)
                         .is_none_or(|(current, _)| current != original)
@@ -235,7 +238,7 @@ impl Hosts {
                 if keychain.busy()
                     || keychain.has_identity_link(&association)
                     || keychain
-                        .identity_in_scope(cloud, id)
+                        .identity_in_scope(connection, id)
                         .is_none_or(|identity| identity.username != username)
                 {
                     return;
@@ -245,23 +248,22 @@ impl Hosts {
                     cx.notify();
                     return;
                 };
-                let Some(input) = editor
-                    .profile
-                    .as_ref()
-                    .map(|profile| profile.username.clone())
-                else {
-                    return;
-                };
-                this.flush_profile_credentials(cx);
-                if let Some(profile) = this
-                    .editor
-                    .as_mut()
-                    .and_then(|editor| editor.profile.as_mut())
-                {
+                if !private_team_link {
+                    this.flush_profile_credentials(cx);
+                    let Some(profile) = this
+                        .editor
+                        .as_mut()
+                        .and_then(|editor| editor.profile.as_mut())
+                    else {
+                        return;
+                    };
                     profile.dormant_username = None;
+                    profile
+                        .username
+                        .update(cx, |input, cx| input.set_value(username, window, cx));
+                    this.refresh_profile_credentials(window, cx);
+                    this.schedule_editor_save(cx);
                 }
-                input.update(cx, |input, cx| input.set_value(username, window, cx));
-                this.refresh_profile_credentials(window, cx);
                 this.keychain.update(cx, |keychain, cx| {
                     keychain.link_identity(
                         id,
@@ -270,11 +272,10 @@ impl Hosts {
                             label: name,
                             fingerprint,
                         },
-                        cloud,
+                        connection,
                         cx,
                     );
                 });
-                this.schedule_editor_save(cx);
             });
         })
         .detach();

@@ -1,7 +1,9 @@
-use alumnus_client_core::ssh::startup_snippet::Approval;
+use std::time::Duration;
+
+use alumnus_client_core::{snippet::SnippetTemplate, ssh::startup_snippet::Approval};
 use gpui::{Div, FontWeight, Role, ScrollHandle, Task, Window, div, prelude::*, px};
 use gpui_component::{
-    ActiveTheme as _, Disableable as _,
+    ActiveTheme as _, Disableable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
 };
 use uuid::Uuid;
@@ -12,17 +14,20 @@ use crate::{tr, ui};
 pub(crate) struct StartupSnippet {
     pub id: Uuid,
     pub label: String,
-    pub script: String,
+    pub template: SnippetTemplate,
 }
 
 struct Request {
-    snippet: StartupSnippet,
+    label: String,
+    script: String,
     approval: Approval,
 }
 
 #[derive(Default)]
 pub(super) struct StartupState {
     request: Option<Request>,
+    pending_input: Option<(StartupSnippet, String)>,
+    input_prompt: Option<(Uuid, ui::snippet_prompt::SnippetPrompt)>,
     task: Option<Task<()>>,
     scroll: ScrollHandle,
 }
@@ -38,22 +43,134 @@ impl Session {
         if self.shell().is_none() || !matches!(self.phase, Phase::Connected) {
             return;
         }
-        let (Some(snippet), Some((scope, profile))) = (snippet, self.profile.as_ref()) else {
+        let Some(snippet) = snippet.filter(|_| self.profile.is_some()) else {
             self.notice = Some(self.text(tr!("startup_snippet_missing")));
             cx.notify();
             return;
         };
-        let approval = Approval::new(
-            scope,
-            *profile,
-            &self.target,
-            host_fingerprint,
-            snippet.id,
-            &snippet.script,
+        if snippet.template.inputs().is_empty() {
+            self.prepare_startup_script(
+                snippet.id,
+                snippet.label,
+                snippet.template.into_script(),
+                host_fingerprint,
+                window,
+                cx,
+            );
+        } else if let Some(shell) = self.shell_mut() {
+            shell.startup.pending_input = Some((snippet, host_fingerprint.to_owned()));
+            self.schedule_startup_prompt(window, cx);
+        }
+    }
+
+    pub(super) fn schedule_startup_prompt(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if !self.active
+            || !self.shell().is_some_and(|shell| {
+                shell.startup.pending_input.is_some() && shell.startup.task.is_none()
+            })
+        {
+            return;
+        }
+        let clock = cx.background_executor().clone();
+        let task = cx.spawn_in(window, async move |session, cx| {
+            loop {
+                let waiting = session
+                    .update_in(cx, |session, window, cx| {
+                        if session.active && window.has_active_dialog(cx) {
+                            return true;
+                        }
+                        if let Some(shell) = session.shell_mut() {
+                            shell.startup.task = None;
+                        }
+                        if session.active {
+                            session.open_startup_prompt(window, cx);
+                        }
+                        false
+                    })
+                    .unwrap_or(false);
+                if !waiting {
+                    break;
+                }
+                clock.timer(Duration::from_millis(100)).await;
+            }
+        });
+        if let Some(shell) = self.shell_mut() {
+            shell.startup.task = Some(task);
+        }
+    }
+
+    fn open_startup_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(shell) = self.shell_mut() else {
+            return;
+        };
+        let Some((snippet, fingerprint)) = shell.startup.pending_input.take() else {
+            return;
+        };
+        let prompt = Uuid::new_v4();
+        let session = cx.weak_entity();
+        let handle = ui::snippet_prompt::prompt_for_values(
+            window,
+            cx,
+            self.messages.clone(),
+            self.text(tr!(
+                "startup_snippet_input_prompt",
+                host = self.target.host.as_str()
+            )),
+            self.text(tr!("startup_snippet_input_continue")),
+            snippet.template,
+            move |script, window, cx| {
+                let _ = session.update(cx, |session, cx| {
+                    if matches!(session.phase, Phase::Connected)
+                        && let Some(shell) = session.shell_mut()
+                        && shell
+                            .startup
+                            .input_prompt
+                            .as_ref()
+                            .is_some_and(|(id, _)| *id == prompt)
+                    {
+                        shell.startup.input_prompt = None;
+                        session.prepare_startup_script(
+                            snippet.id,
+                            snippet.label,
+                            script,
+                            &fingerprint,
+                            window,
+                            cx,
+                        );
+                    }
+                });
+            },
         );
+        if let Some(shell) = self.shell_mut() {
+            shell.startup.input_prompt = handle.map(|handle| (prompt, handle));
+        }
+    }
+
+    pub(crate) fn cancel_startup_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(shell) = self.shell_mut()
+            && let Some((_, prompt)) = shell.startup.input_prompt.take()
+        {
+            prompt.cancel(window, cx);
+        }
+    }
+
+    fn prepare_startup_script(
+        &mut self,
+        id: Uuid,
+        label: String,
+        script: String,
+        host_fingerprint: &str,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((scope, profile)) = self.profile.as_ref() else {
+            return;
+        };
+        let approval = Approval::new(scope, *profile, &self.target, host_fingerprint, id, &script);
         let request = Request {
             approval: approval.clone(),
-            snippet,
+            label,
+            script,
         };
         let check = self.runtime.spawn_blocking(move || approval.is_approved());
         let task = cx.spawn_in(window, async move |this, cx| {
@@ -68,7 +185,7 @@ impl Session {
                     return;
                 }
                 if approved {
-                    this.run_startup(&request.snippet.script, cx);
+                    this.run_startup(&request.script, cx);
                 } else {
                     shell.startup.request = Some(request);
                 }
@@ -110,7 +227,7 @@ impl Session {
                 if saved {
                     if let Some(request) = shell.startup.request.take() {
                         this.notice = None;
-                        this.run_startup(&request.snippet.script, cx);
+                        this.run_startup(&request.script, cx);
                         if this.active {
                             this.focus_current(window, cx);
                         }
@@ -150,7 +267,7 @@ impl Session {
             host = self.target.host.as_str(),
             port = port.as_str()
         ));
-        let preview = ui::visible_text(&request.snippet.script.replace("\r\n", "\n"), true);
+        let preview = ui::visible_text(&request.script.replace("\r\n", "\n"), true);
         Some(
             div()
                 .flex_shrink_0()
@@ -162,7 +279,7 @@ impl Session {
                 .py_2()
                 .child(div().font_weight(FontWeight::SEMIBOLD).child(self.text(tr!(
                     "startup_snippet_approval_title",
-                    snippet = ui::visible_text(&request.snippet.label, false)
+                    snippet = ui::visible_text(&request.label, false)
                 ))))
                 .child(div().text_color(ui::MUTED.rgb()).child(self.text(tr!(
                     "startup_snippet_approval_body",

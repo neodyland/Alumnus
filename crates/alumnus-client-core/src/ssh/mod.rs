@@ -53,4 +53,5 @@ mod protocol;
 
 use authentication::*;
 pub use connection::*;
+pub(crate) use key_export::shell_quote as posix_shell_quote;
 pub use protocol::*;

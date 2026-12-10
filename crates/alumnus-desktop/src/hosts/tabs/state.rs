@@ -595,6 +595,9 @@ impl Hosts {
             target.username.clear();
         }
         let association = self.association(profile.library, profile.id, target)?;
+        let team = self
+            .cloud
+            .team_credential_access(profile.library, profile.id);
         if !preferred
             && let Some((_, username, credentials)) =
                 self.keychain.read(cx).identity_for(&association)
@@ -602,6 +605,7 @@ impl Hosts {
             target.username = username;
             return Some(ConfiguredCredentials {
                 association,
+                team,
                 host: Some(credentials),
                 inherited: None,
                 prefer_group: false,
@@ -627,6 +631,7 @@ impl Hosts {
                 crate::keychain::Keychain::identity_credentials(identity, Some(&association))
             });
         Some(ConfiguredCredentials {
+            team,
             ambiguous_identity: !preferred
                 && self
                     .keychain
@@ -710,7 +715,10 @@ impl Hosts {
             return;
         };
         if let Some(session) = self.shell.tabs.remove(index).session() {
-            session.update(cx, |session, cx| session.disconnect(cx));
+            session.update(cx, |session, cx| {
+                session.cancel_startup_prompt(window, cx);
+                session.disconnect(cx);
+            });
         }
         if self.shell.active_tab == Some(id) {
             let next = self

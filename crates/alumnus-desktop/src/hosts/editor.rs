@@ -55,6 +55,12 @@ impl ProfileFields {
 }
 
 impl Editor {
+    pub(super) fn has_invalid_personal_username(&self) -> bool {
+        self.profile
+            .as_ref()
+            .is_some_and(|profile| profile.credentials.username_invalid())
+    }
+
     pub(super) fn new(
         document: Document,
         library: Library,
@@ -160,7 +166,14 @@ impl Editor {
                 terminal.theme,
             ),
         };
-        let name = cx.new(|cx| InputState::new(window, cx).default_value(name));
+        let name = cx.new(|cx| {
+            let input = InputState::new(window, cx).default_value(name);
+            if profile.is_some() {
+                input.placeholder(messages.format(&tr!("display_name")))
+            } else {
+                input
+            }
+        });
         let updates = std::iter::once(&name)
             .chain(group.iter().map(|group| &group.port))
             .chain(profile.iter().flat_map(|profile| {
@@ -198,6 +211,9 @@ impl Editor {
                             && profile.credentials.password == *input
                         {
                             profile.credentials.mark_password_edited();
+                        }
+                        if is_username && matches!(editor.library, Library::Team(..)) {
+                            this.update_team_username(window, cx);
                         }
                         this.refresh_profile_credentials(window, cx);
                         this.schedule_editor_save(cx);
@@ -257,10 +273,18 @@ impl Editor {
                     .to_owned(),
                     host: host.to_owned(),
                     port,
-                    username: profile
-                        .dormant_username
-                        .clone()
-                        .unwrap_or_else(|| profile.username.read(cx).value().trim().to_owned()),
+                    username: if matches!(self.library, Library::Team(..)) {
+                        // Team credentials are saved separately from the shared host document.
+                        match self.original.as_ref().or(self.initial.as_ref()) {
+                            Some(Document::Profile { username, .. }) => username.clone(),
+                            _ => String::new(),
+                        }
+                    } else {
+                        profile
+                            .dormant_username
+                            .clone()
+                            .unwrap_or_else(|| profile.username.read(cx).value().trim().to_owned())
+                    },
                     group_id: profile.group_id,
                     backspace: self.backspace.value,
                     jump_hosts: profile.chain.saved.clone(),
@@ -311,6 +335,7 @@ impl Hosts {
         if editor.library == Library::Local
             || editor.document(cx).as_ref().ok() != Some(original)
             || self.credentials_dirty(cx)
+            || editor.has_invalid_personal_username()
             || editor.chain().is_some_and(|chain| chain.is_open())
             || editor.profile.as_ref().is_some_and(|profile| {
                 profile.proxy.is_open()
@@ -372,6 +397,7 @@ impl Hosts {
                 cx,
             ));
             self.refresh_profile_credentials(window, cx);
+            self.refresh_team_credential_storage(cx);
             self.show_details = true;
             self.delete = None;
             self.error = None;
@@ -500,9 +526,14 @@ impl Hosts {
 
     pub(super) fn incomplete_inspector(&self, cx: &App) -> Option<IncompleteInspector> {
         match self.shell.workspace {
-            Workspace::Hosts if self.show_details => {
+            Workspace::Hosts => {
                 let editor = self.editor.as_ref()?;
-                if editor.document(cx).is_ok() && editor.save_error.is_none() {
+                if editor.has_invalid_personal_username() {
+                    return Some(IncompleteInspector::Host(editor.draft));
+                }
+                if !self.show_details
+                    || (editor.document(cx).is_ok() && editor.save_error.is_none())
+                {
                     return None;
                 }
                 let initial = editor.original.as_ref().or(editor.initial.as_ref());
@@ -583,6 +614,7 @@ impl Hosts {
             InvalidField::Credential => self.text(tr!("private_vault_error")),
             InvalidField::Script => self.text(tr!("snippet_script_invalid")),
             InvalidField::SnippetTargets => self.text(tr!("snippet_targets_invalid")),
+            InvalidField::SnippetInputs => self.text(tr!("snippet_inputs_invalid")),
         }
     }
 }

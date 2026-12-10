@@ -1,6 +1,53 @@
 use super::*;
 
 #[test]
+fn legacy_snippets_keep_the_original_script_and_serialized_shape() {
+    let json = serde_json::json!({
+        "kind": "snippet",
+        "id": Uuid::new_v4(),
+        "name": "Print template",
+        "script": "echo '{{name}}'",
+    });
+    let snippet: Document = serde_json::from_value(json.clone()).unwrap();
+    assert!(snippet.validate().is_ok());
+    assert!(matches!(&snippet, Document::Snippet { inputs, .. } if inputs.is_empty()));
+    assert_eq!(serde_json::to_value(snippet).unwrap(), json);
+}
+
+#[test]
+fn snippet_input_definitions_require_unique_names_and_single_line_defaults() {
+    let record = serde_json::json!({
+        "kind": "snippet",
+        "id": Uuid::new_v4(),
+        "name": "Deploy",
+        "script": "echo {{environment}} {{suffix}}",
+        "inputs": [
+            { "name": "environment", "default_value": "staging" },
+            { "name": "suffix", "optional": true, "escape": "powershell" },
+        ],
+    });
+    let snippet: Document = serde_json::from_value(record.clone()).unwrap();
+    assert!(snippet.validate().is_ok());
+    let Document::Snippet { inputs, .. } = &snippet else {
+        panic!("Expected a snippet");
+    };
+    assert_eq!(inputs[0].escape, SnippetInputEscape::Posix);
+    assert_eq!(inputs[1].escape, SnippetInputEscape::PowerShell);
+    assert_eq!(serde_json::to_value(&snippet).unwrap(), record);
+
+    for (field, value) in [
+        ("name", "environment"),
+        ("name", ""),
+        ("default_value", "one\ntwo"),
+    ] {
+        let mut invalid = record.clone();
+        invalid["inputs"][1][field] = value.into();
+        let snippet: Document = serde_json::from_value(invalid).unwrap();
+        assert_eq!(snippet.validate(), Err(InvalidField::SnippetInputs));
+    }
+}
+
+#[test]
 fn group_settings_inherit_each_field_from_the_nearest_ancestor() {
     let parent = Uuid::new_v4();
     let child = Uuid::new_v4();

@@ -181,6 +181,41 @@ impl PersonalVault {
 mod tests {
     use super::*;
     use crate::store::Store;
+    use alumnus_sync_protocol::{
+        MAX_SNIPPET_BYTES, MAX_SNIPPET_INPUTS, MAX_SNIPPET_TARGETS, SnippetInput,
+        SnippetInputEscape,
+    };
+
+    #[tokio::test]
+    async fn personal_vault_accepts_encrypted_snippets_at_the_input_size_limit() {
+        let store = Store::connect(sqlx::sqlite::SqliteConnectOptions::new().in_memory(true))
+            .await
+            .unwrap();
+        let master = [42; 32];
+        let vault = PersonalVault {
+            scope: "provider-check".into(),
+            keyring: PrivateVault::local(store),
+            key: Arc::new(Mutex::new(Some(zeroize::Zeroizing::new(master.to_vec())))),
+        };
+        let snippet = Document::Snippet {
+            id: Uuid::new_v4(),
+            name: "\"".repeat(200),
+            script: "\"".repeat(MAX_SNIPPET_BYTES),
+            inputs: (0..MAX_SNIPPET_INPUTS)
+                .map(|index| SnippetInput {
+                    name: format!("field{index:059}"),
+                    default_value: "\"".repeat(if index == 0 { MAX_SNIPPET_BYTES } else { 0 }),
+                    optional: true,
+                    escape: SnippetInputEscape::PowerShell,
+                })
+                .collect(),
+            package_id: Some(Uuid::new_v4()),
+            targets: (0..MAX_SNIPPET_TARGETS).map(|_| Uuid::new_v4()).collect(),
+        };
+        assert!(snippet.validate().is_ok());
+        let sealed = vault.encrypt(&snippet, &master, Uuid::new_v4()).unwrap();
+        assert_eq!(vault.decrypt(&sealed, &master).unwrap(), snippet);
+    }
 
     #[tokio::test]
     async fn retries_reuse_ciphertext_and_distinct_operations_use_distinct_nonces() {

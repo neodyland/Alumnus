@@ -1,4 +1,4 @@
-use gpui::{Anchor, Div, FontWeight, Window, div, prelude::*, px};
+use gpui::{Anchor, App, Div, FontWeight, Window, div, prelude::*, px};
 use gpui_component::{
     Disableable as _,
     button::{Button, ButtonVariants as _},
@@ -97,7 +97,7 @@ impl Hosts {
             .profile
             .as_ref()
             .is_some_and(|profile| profile.agent_forwarding.saving);
-        let can_connect = valid && !agent_saving;
+        let can_connect = valid && self.editor_connection_allowed(editor, cx);
         let saving = agent_saving
             || self.autosave.saving(editor, valid)
             || editor
@@ -354,8 +354,11 @@ impl Hosts {
                     .px_5()
                     .gap(px(10.))
                     .child(
-                        ui::FloatingField::input(&editor.name, self.text(tr!("display_name")))
-                            .disabled(!writable),
+                        Input::new(&editor.name)
+                            .disabled(!writable)
+                            .aria_label(self.text(tr!("display_name")))
+                            .h(px(ui::FIELD_HEIGHT))
+                            .bg(SURFACE.rgb()),
                     )
                     .when(writable, |body| {
                         body.child(self.parent_group_picker(
@@ -405,14 +408,11 @@ impl Hosts {
     }
 
     fn connect_from_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(editor) = self.editor.as_ref().filter(|editor| {
-            editor
-                .profile
-                .as_ref()
-                .is_some_and(|profile| !profile.agent_forwarding.saving)
-                && !self.pending
-                && self.delete.is_none()
-        }) else {
+        let Some(editor) = self
+            .editor
+            .as_ref()
+            .filter(|editor| self.editor_connection_allowed(editor, cx))
+        else {
             return;
         };
         match editor.document(cx) {
@@ -422,5 +422,15 @@ impl Hosts {
             }
             Err(error) => self.show_validation_error(error, cx),
         }
+    }
+
+    fn editor_connection_allowed(&self, editor: &Editor, cx: &App) -> bool {
+        !self.pending
+            && self.delete.is_none()
+            && editor.profile.as_ref().is_some_and(|profile| {
+                !profile.agent_forwarding.saving
+                    && (!profile.credentials.username_invalid()
+                        || self.uses_shared_team_credentials(editor, cx))
+            })
     }
 }

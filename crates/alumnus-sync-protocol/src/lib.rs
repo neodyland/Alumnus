@@ -5,10 +5,19 @@ use uuid::Uuid;
 
 mod environment;
 mod forwarding;
+mod interface_theme;
 mod proxy;
+mod snippet;
+mod team_credentials;
 pub use environment::{EnvironmentVariable, MAX_ENVIRONMENT_VARIABLES, validate_environment};
 pub use forwarding::{Forwarding, ForwardingEndpoint, ForwardingMode};
+pub use interface_theme::{
+    InterfaceColor, InterfacePalette, InterfacePaletteBase, InterfaceTheme, InterfaceThemeExchange,
+    InterfaceThemeSettings,
+};
 pub use proxy::{ProxyKind, ProxySettings, host_port, unbracket_host, valid_proxy_host};
+pub use snippet::{MAX_SNIPPET_INPUTS, SnippetInput, SnippetInputEscape};
+pub use team_credentials::*;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ClientConfiguration {
@@ -70,6 +79,14 @@ pub struct TeamVault {
     pub id: Uuid,
     pub name: String,
     pub role: VaultRole,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub archived: bool,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetVaultArchive {
+    pub archived: bool,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -268,6 +285,8 @@ pub enum Document {
         id: Uuid,
         name: String,
         script: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        inputs: Vec<SnippetInput>,
         #[serde(skip_serializing_if = "Option::is_none")]
         package_id: Option<Uuid>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -295,6 +314,28 @@ pub enum Document {
 }
 
 impl Document {
+    pub fn ssh_port_in(&self, documents: &[Document]) -> Option<u16> {
+        let Self::Profile {
+            port,
+            group_id,
+            use_host_defaults,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        Some(
+            port.or_else(|| {
+                if *use_host_defaults || group_id.is_none() {
+                    None
+                } else {
+                    inherited_group_settings(documents, *group_id).port
+                }
+            })
+            .unwrap_or(22),
+        )
+    }
+
     pub fn proxy(&self) -> Option<&ProxySettings> {
         match self {
             Self::Profile { proxy, .. } => proxy.as_ref(),
@@ -434,6 +475,7 @@ impl Document {
             Self::Snippet {
                 name,
                 script,
+                inputs,
                 targets,
                 ..
             } => {
@@ -448,6 +490,7 @@ impl Document {
                 {
                     return Err(InvalidField::Script);
                 }
+                snippet::validate_inputs(inputs)?;
                 let mut seen = HashSet::new();
                 if targets.len() > MAX_SNIPPET_TARGETS || targets.iter().any(|id| !seen.insert(id))
                 {
@@ -469,10 +512,12 @@ impl Document {
                 forwarding.validate()
             }
             Self::Encrypted { key, sealed } => {
-                if key.kind == EntityKind::Credential {
-                    return Err(InvalidField::Credential);
-                }
-                validate_sealed(sealed, MAX_SEALED_HOST)
+                let limit = match key.kind {
+                    EntityKind::Credential => return Err(InvalidField::Credential),
+                    EntityKind::Snippet => MAX_SEALED_SNIPPET,
+                    _ => MAX_SEALED_HOST,
+                };
+                validate_sealed(sealed, limit)
             }
         }
     }
@@ -611,6 +656,7 @@ pub const MAX_HOST_TAGS: usize = 16;
 pub const MAX_VAULT_RECORDS: usize = 1024;
 pub const MAX_SEALED_CREDENTIAL: usize = 192 * 1024;
 pub const MAX_SEALED_HOST: usize = 16 * 1024;
+pub const MAX_SEALED_SNIPPET: usize = 32 * 1024;
 pub const MAX_JUMP_HOSTS: usize = 8;
 pub const MAX_SNIPPET_BYTES: usize = 5000;
 pub const MAX_SNIPPET_TARGETS: usize = 16;
@@ -677,6 +723,8 @@ pub enum InvalidField {
     Script,
     #[error("Invalid snippet targets")]
     SnippetTargets,
+    #[error("Invalid snippet input fields")]
+    SnippetInputs,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

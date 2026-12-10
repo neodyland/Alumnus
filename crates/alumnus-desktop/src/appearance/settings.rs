@@ -69,6 +69,7 @@ pub(super) struct FontSetting {
 pub(super) enum Setting {
     Font(FontKind),
     Theme,
+    ThemeSync,
     Motion,
     Terminal,
     TerminalAppearance,
@@ -100,19 +101,41 @@ pub struct Appearance {
     pub(super) error: Option<Setting>,
     pub(super) load_failed: bool,
     pub(super) page: SettingsPage,
-    pub(super) scroll: [gpui::ScrollHandle; 3],
+    pub(super) scroll: [gpui::ScrollHandle; 4],
     pub(super) shortcut_editor: ShortcutEditor,
+    pub(super) owner: gpui::WeakEntity<crate::hosts::Hosts>,
+    pub(super) data_reset_blocked: bool,
+    pub(super) window: Option<gpui::AnyWindowHandle>,
+    pub(super) theme_sync_work: super::interface_theme::ThemeSyncWork,
+    pub(super) theme_sync_failed: bool,
+    pub(super) theme_sync_accounts: Vec<(uuid::Uuid, String)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum SettingsPage {
     General,
     Shortcuts,
+    Data,
     About,
 }
 
 impl Appearance {
-    pub fn new(runtime: Handle, messages: Rc<NativeI18n>, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        runtime: Handle,
+        messages: Rc<NativeI18n>,
+        owner: gpui::WeakEntity<crate::hosts::Hosts>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        if let Some(hosts) = owner.upgrade() {
+            cx.observe(&hosts, |this, hosts, cx| {
+                let accounts = hosts.read(cx).theme_sync_accounts();
+                if this.theme_sync_accounts != accounts {
+                    this.theme_sync_accounts = accounts;
+                    cx.notify();
+                }
+            })
+            .detach();
+        }
         Self {
             messages,
             runtime,
@@ -126,10 +149,17 @@ impl Appearance {
             page: SettingsPage::General,
             scroll: std::array::from_fn(|_| gpui::ScrollHandle::new()),
             shortcut_editor: ShortcutEditor::new(cx),
+            owner,
+            data_reset_blocked: false,
+            window: None,
+            theme_sync_work: Default::default(),
+            theme_sync_failed: false,
+            theme_sync_accounts: Vec::new(),
         }
     }
 
     pub fn load(&mut self, store: Option<Store>, window: &Window, cx: &mut Context<Self>) {
+        self.window = Some(window.window_handle());
         let Some(store) = store else {
             self.pending = false;
             self.load_failed = true;
@@ -196,7 +226,9 @@ impl Appearance {
 
     pub(super) fn apply(&self, setting: Setting, window: &mut Window, cx: &mut Context<Self>) {
         match setting {
-            Setting::Theme => ui::set_theme_preference(self.preferences.theme, window, cx),
+            Setting::Theme | Setting::ThemeSync => {
+                ui::set_theme_preference(self.preferences.interface_theme(), window, cx);
+            }
             Setting::Motion => cx.set_reduce_motion(self.preferences.reduce_motion),
             Setting::LocalTerminalPath => {}
             Setting::Shortcuts => crate::shortcuts::install(&self.preferences.shortcuts, cx),
@@ -227,7 +259,7 @@ impl Appearance {
 
     pub(super) fn save(
         &mut self,
-        next: AppearancePreferences,
+        mut next: AppearancePreferences,
         setting: Setting,
         window: &Window,
         cx: &mut Context<Self>,
@@ -235,6 +267,16 @@ impl Appearance {
         let Some(store) = self.store.clone().filter(|_| !self.pending) else {
             return;
         };
+        if setting == Setting::Theme
+            && let Some(sync) = &mut next.theme_sync
+        {
+            sync.change = uuid::Uuid::new_v4();
+            sync.dirty = true;
+        }
+        let sync_changed = next.theme_sync.map(|sync| sync.connection)
+            != self.preferences.theme_sync.map(|sync| sync.connection);
+        let sync_after_save =
+            next.theme_sync.is_some() && (setting == Setting::Theme || sync_changed);
         self.pending = true;
         self.error = None;
         let save = self.runtime.spawn(async move {
@@ -247,10 +289,17 @@ impl Appearance {
                 this.pending = false;
                 if let Ok(Ok(preferences)) = result {
                     this.preferences = preferences;
+                    if sync_changed {
+                        this.theme_sync_failed = false;
+                    }
+                    if sync_after_save {
+                        this.theme_sync_work.request();
+                    }
                 } else {
                     this.error = Some(setting);
                 }
                 this.apply(setting, window, cx);
+                this.resume_theme_sync(window, cx);
                 cx.notify();
             });
         })
@@ -574,6 +623,7 @@ impl Appearance {
             InterfaceTheme::Auto => self.messages.format(&tr!("appearance_theme_auto")),
             InterfaceTheme::Light => self.messages.format(&tr!("appearance_theme_light")),
             InterfaceTheme::Dark => self.messages.format(&tr!("appearance_theme_dark")),
+            InterfaceTheme::Custom => self.messages.format(&tr!("appearance_theme_custom")),
         }
     }
 
@@ -582,6 +632,7 @@ impl Appearance {
             InterfaceTheme::Auto,
             InterfaceTheme::Light,
             InterfaceTheme::Dark,
+            InterfaceTheme::Custom,
         ]
         .map(|option| (option, self.theme_label(option)));
         let theme = self.preferences.theme;
@@ -592,13 +643,11 @@ impl Appearance {
             .format(&tr!("appearance_theme_value", value = selected.as_str()));
         let owner = cx.weak_entity();
         div()
-            .mt_2()
             .child(
                 Button::new("interface-theme")
                     .ghost()
                     .w_full()
                     .h(px(ui::FIELD_HEIGHT))
-                    .px_3()
                     .accessibility_label(accessible)
                     .disabled(self.pending || self.store.is_none())
                     .child(
@@ -633,6 +682,14 @@ impl Appearance {
                                                 if settings.preferences.theme != option {
                                                     let mut next = settings.preferences.clone();
                                                     next.theme = option;
+                                                    if option == InterfaceTheme::Custom {
+                                                        next.interface_palette.get_or_insert_with(|| {
+                                                            alumnus_sync_protocol::InterfacePalette {
+                                                                base: ui::interface_palette_base(),
+                                                                ..Default::default()
+                                                            }
+                                                        });
+                                                    }
                                                     settings.save(next, Setting::Theme, window, cx);
                                                 }
                                             });
@@ -660,6 +717,7 @@ impl Appearance {
             .w_full()
             .max_w(px(600.))
             .mx_auto()
+            .child(self.interface_theme_settings(cx))
             .child(
                 ui::section(interface_font.clone())
                     .child(
@@ -694,6 +752,7 @@ impl Render for Appearance {
         let body = match self.page {
             SettingsPage::General => self.general_settings(window, cx),
             SettingsPage::Shortcuts => self.shortcut_settings(window, cx),
+            SettingsPage::Data => self.data_settings(cx),
             SettingsPage::About => self.about_settings(),
         };
         div()
@@ -746,6 +805,11 @@ impl Render for Appearance {
                                         self.messages.format(&tr!("settings_shortcuts")),
                                     ),
                                     (
+                                        SettingsPage::Data,
+                                        "settings-nav-data",
+                                        self.messages.format(&tr!("settings_data")),
+                                    ),
+                                    (
                                         SettingsPage::About,
                                         "settings-nav-about",
                                         self.messages.format(&tr!("settings_about")),
@@ -766,11 +830,11 @@ impl Render for Appearance {
                                         .on_click(cx.listener(move |settings, _, window, cx| {
                                             settings.shortcut_editor.cancel(window, cx);
                                             settings.page = page;
+                                            settings.data_reset_blocked = false;
                                             cx.notify();
                                         }))
                                 }),
-                            )
-                            .child(self.theme_picker(cx)),
+                            ),
                     )
                     .child(
                         ui::vertical_scroll(

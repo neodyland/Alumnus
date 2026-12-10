@@ -119,6 +119,15 @@ impl Hosts {
         cx: &Context<Self>,
     ) -> Div {
         let editable = writable && self.can_edit_draft();
+        let storage = self.team_credential_storage(editor, profile, editable, cx);
+        if self.uses_shared_team_credentials(editor, cx) {
+            return div().children(storage);
+        }
+        let editable = if matches!(editor.library, Library::Team(..)) {
+            self.can_edit_draft() && profile.credentials.ready
+        } else {
+            editable
+        };
         let inherited = self.profile_inherited_identity(editor, profile, cx);
         let inherited_identity = inherited.is_some() && self.uses_inherited_identity(profile, cx);
         let preferred = profile.dormant_username.is_some();
@@ -146,6 +155,7 @@ impl Hosts {
             .flex()
             .flex_col()
             .gap(px(10.))
+            .children(storage)
             .children(
                 (!preferred)
                     .then(|| self.identity_suggestion(profile, cx))
@@ -265,17 +275,24 @@ impl Hosts {
     }
 
     fn clear_host_username(&mut self, draft: Uuid, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(input) = self
+        let Some((library, input)) = self
             .editor
-            .as_ref()
+            .as_mut()
             .filter(|editor| editor.draft == draft)
-            .and_then(|editor| editor.profile.as_ref())
-            .map(|profile| profile.username.clone())
+            .and_then(|editor| {
+                let profile = editor.profile.as_mut()?;
+                profile.credentials.username_picker.reset();
+                profile.dormant_username = None;
+                Some((editor.library, profile.username.clone()))
+            })
         else {
             return;
         };
         self.flush_profile_credentials(cx);
         input.update(cx, |input, cx| input.set_value("", window, cx));
+        if matches!(library, Library::Team(..)) {
+            self.update_team_username(window, cx);
+        }
         self.refresh_profile_credentials(window, cx);
         self.schedule_editor_save(cx);
     }

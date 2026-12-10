@@ -10,5 +10,6 @@ mod tests;
 mod vaults;
 
 mod service;
+mod team_credentials;
 
 pub use service::*;

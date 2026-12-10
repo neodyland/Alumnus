@@ -329,18 +329,11 @@ impl Keychain {
             return;
         }
         let Some(record) = self
-            .private
-            .identities
-            .iter()
+            .identities_in_scope(cloud)
             .find(|record| record.document.key().id == id)
         else {
             return;
         };
-        if record.location != PrivateLocation::Local
-            && !cloud.is_some_and(|id| record.location == PrivateLocation::Personal(id))
-        {
-            return;
-        }
         let (location, previous) = (record.location, record.document.clone());
         let mut identity = record.identity.clone();
         identity.links.push(link);

@@ -58,6 +58,11 @@ pub fn describe(secret: &str, passphrase: Option<&str>) -> Result<KeyInfo, keys:
     })
 }
 
+pub fn is_shareable_private_key(secret: &str, passphrase: Option<&str>) -> bool {
+    keys::decode_secret_key(secret, passphrase)
+        .is_ok_and(|key| !key.algorithm().as_str().starts_with("sk-"))
+}
+
 pub fn generate(
     generation: KeyGeneration,
     passphrase: Option<&str>,

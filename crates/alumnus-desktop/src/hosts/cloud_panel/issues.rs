@@ -460,7 +460,12 @@ impl Hosts {
                 self.text(tr!("host_mosh")),
                 &old_terminal.mosh,
                 &terminal.mosh,
-                |enabled| self.mosh_label(*enabled).to_string(),
+                |enabled| {
+                    enabled.map_or_else(
+                        || self.text(tr!("inherit_setting")),
+                        |enabled| self.mosh_label(enabled).to_string(),
+                    )
+                },
             ),
         ]
         .into_iter()

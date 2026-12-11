@@ -2,6 +2,7 @@ use std::collections::HashSet;
 
 use alumnus_client_core::private_vault::{Credential, Identity, IdentityLink};
 use gpui::FocusHandle;
+use tokio::sync::oneshot;
 
 use super::{private::StoredIdentity, *};
 use crate::ui::search_select::{Confirm, SearchSelect};
@@ -324,20 +325,17 @@ impl Keychain {
         link: IdentityLink,
         cloud: Option<Uuid>,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Option<oneshot::Receiver<bool>> {
         if self.pending || self.has_identity_link(&link.association) {
-            return;
+            return None;
         }
-        let Some(record) = self
+        let record = self
             .identities_in_scope(cloud)
-            .find(|record| record.document.key().id == id)
-        else {
-            return;
-        };
+            .find(|record| record.document.key().id == id)?;
         let (location, previous) = (record.location, record.document.clone());
         let mut identity = record.identity.clone();
         identity.links.push(link);
-        self.write_identity(id, location, identity, Some((location, previous)), None, cx);
+        self.write_identity(id, location, identity, Some((location, previous)), None, cx)
     }
 
     pub(crate) fn unlink_identity(&mut self, id: Uuid, association: &str, cx: &mut Context<Self>) {
@@ -355,7 +353,7 @@ impl Keychain {
         identity
             .links
             .retain(|link| link.association != association);
-        self.write_identity(
+        let _ = self.write_identity(
             previous.key().id,
             location,
             identity,
@@ -420,6 +418,7 @@ impl Keychain {
             Some(window.window_handle()),
             cx,
         )
+        .is_some()
     }
 
     fn identity_can_use_key(&self, location: PrivateLocation, key: Uuid) -> bool {
@@ -512,21 +511,21 @@ impl Keychain {
         previous: Option<(PrivateLocation, alumnus_sync_protocol::Document)>,
         editor_window: Option<gpui::AnyWindowHandle>,
         cx: &mut Context<Self>,
-    ) -> bool {
+    ) -> Option<oneshot::Receiver<bool>> {
         if self.pending {
-            return false;
+            return None;
         }
         let Some(destination) = self.private.destination(location) else {
             self.error = Some(self.text(tr!("private_vault_locked")));
             cx.notify();
-            return false;
+            return None;
         };
         let (source, previous) = match previous {
             Some((origin, document)) if origin != location => {
                 let Some(source) = self.private.destination(origin) else {
                     self.error = Some(self.text(tr!("private_vault_locked")));
                     cx.notify();
-                    return false;
+                    return None;
                 };
                 (Some((source, document)), None)
             }
@@ -560,6 +559,7 @@ impl Keychain {
             }
             Ok::<_, alumnus_client_core::private_vault::Error>(document)
         });
+        let (finished, completion) = oneshot::channel();
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
@@ -569,6 +569,7 @@ impl Keychain {
                 {
                     editor.saving = false;
                 }
+                let saved = result.as_ref().is_ok_and(Result::is_ok);
                 if let Ok(Ok(document)) = result {
                     if let Some(editor) = this
                         .identity_editor
@@ -617,11 +618,12 @@ impl Keychain {
                     this.private.status = Some(error);
                 }
                 cx.notify();
+                let _ = finished.send(saved);
             });
         })
         .detach();
         cx.notify();
-        true
+        Some(completion)
     }
 
     pub(super) fn conflict_free_links(&self, links: &mut Vec<IdentityLink>, identity: Uuid) {

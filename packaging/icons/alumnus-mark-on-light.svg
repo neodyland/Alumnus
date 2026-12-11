@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <mask id="cutout" maskUnits="userSpaceOnUse" x="0" y="0" width="512" height="512">
+      <rect width="512" height="512" fill="#FFFFFF"/>
+      <circle cx="328" cy="321.5" r="22" fill="#000000"/>
+    </mask>
+  </defs>
+  <g fill="#000000" mask="url(#cutout)">
+    <path d="M 218 72 L 287 72 L 143 440 L 74 440 Z"/>
+    <path d="M 305 100.11 L 438 440 L 369 440 L 270.5 188.28 Z"/>
+    <rect x="207" y="301" width="121" height="41" rx="20.5"/>
+    <circle cx="328" cy="321.5" r="40"/>
+  </g>
+</svg>

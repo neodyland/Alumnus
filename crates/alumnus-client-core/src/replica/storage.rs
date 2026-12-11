@@ -509,14 +509,13 @@ impl StorageMove {
             .map(Document::key)
             .chain(self.items().map(|item| item.destination.key()))
             .collect();
-        if self.items().any(|item| match &item.destination {
-            Document::Profile { terminal, .. } => terminal.startup_snippet.is_some_and(|id| {
+        if self.items().any(|item| {
+            item.destination.startup_snippet().is_some_and(|id| {
                 !live_keys.contains(&EntityKey {
                     kind: EntityKind::Snippet,
                     id,
                 })
-            }),
-            _ => false,
+            })
         }) {
             return Err(Error::Conflict);
         }
@@ -608,19 +607,14 @@ impl StorageMove {
             })
             .collect();
         updates.extend(source.iter().filter_map(|document| {
-            let Document::Profile { terminal, .. } = document else {
-                return None;
-            };
-            if !terminal
-                .startup_snippet
+            if !document
+                .startup_snippet()
                 .is_some_and(|id| moved_snippets.contains(&id))
             {
                 return None;
             }
             let mut updated = document.clone();
-            if let Document::Profile { terminal, .. } = &mut updated {
-                terminal.startup_snippet = None;
-            }
+            *updated.startup_snippet_mut()? = None;
             Some(updated)
         }));
         for (old, updated) in &self.source_host_links {

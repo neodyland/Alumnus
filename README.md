@@ -173,7 +173,7 @@ In the desktop app, open **Cloud sync**, enter `https://sync.example.com`, sign 
 
 The desktop app and sync server ship in lockstep under the same `vX.Y.Z` tag. Stable releases publish `:X.Y.Z`, `:X.Y`, and `:latest` to `ghcr.io/neodyland/alumnus-server` (replacing SemVer `+` metadata with `_`), while prereleases publish only `:X.Y.Z-prerelease` without moving `:X.Y` or `:latest`. Air-gapped deployments can also load the `alumnus-server-linux.tar.gz` archive attached to each GitHub Release.
 
-Always update `alumnus-server` before updating desktop clients (`docker compose pull && docker compose up -d`). Releases within the same minor series (`0.1.x`) stay protocol-compatible, and SQLx migrations are append-only LF files.
+Always update `alumnus-server` before updating desktop clients (`docker compose pull && docker compose up -d`). The record API checks the numeric `Alumnus-Sync-Format` header on each request. Update both the server and desktop clients when a release changes the record format. Incompatible versions stop syncing, and current clients indicate which side needs an update. SQLx migrations are append-only LF files.
 
 <details>
 <summary>OpenID Connect (Keycloak, Pocket ID) and Team Vault API</summary>

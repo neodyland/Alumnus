@@ -81,6 +81,80 @@ fn group_settings_inherit_each_field_from_the_nearest_ancestor() {
     assert_eq!(settings.jump_hosts, Some(Vec::new()));
 }
 
+#[test]
+fn group_connection_options_resolve_parent_defaults_and_explicit_host_values() {
+    let [parent, child, snippet, override_snippet] = std::array::from_fn(|_| Uuid::new_v4());
+    let proxy = ProxySettings {
+        kind: ProxyKind::Socks5,
+        host: "proxy.example.test".into(),
+        port: 1080,
+        requires_authentication: true,
+    };
+    let environment = vec![EnvironmentVariable {
+        name: "LANG".into(),
+        value: "C.UTF-8".into(),
+    }];
+    let documents = [
+        Document::Group {
+            id: parent,
+            name: "Parent".into(),
+            parent_id: None,
+            settings: GroupSettings {
+                proxy: Some(proxy.clone()),
+                startup_snippet: Some(snippet),
+                environment: environment.clone(),
+                mosh: Some(true),
+                ..Default::default()
+            },
+        },
+        Document::Group {
+            id: child,
+            name: "Child".into(),
+            parent_id: Some(parent),
+            settings: GroupSettings {
+                mosh: Some(false),
+                ..Default::default()
+            },
+        },
+    ];
+    assert!(documents.iter().all(|document| document.validate().is_ok()));
+    let defaults = inherited_group_settings(&documents, Some(child));
+    let mut terminal = TerminalSettings::default();
+    terminal.inherit_group_defaults(&defaults);
+    assert_eq!(terminal.startup_snippet, Some(snippet));
+    assert_eq!(terminal.environment, environment);
+    assert_eq!(terminal.mosh, Some(false));
+
+    let explicit = TerminalSettings {
+        startup_snippet: Some(override_snippet),
+        mosh: Some(true),
+        environment: vec![EnvironmentVariable {
+            name: "TERM".into(),
+            value: "vt100".into(),
+        }],
+        ..Default::default()
+    };
+    let mut resolved = explicit.clone();
+    resolved.inherit_group_defaults(&defaults);
+    assert_eq!(resolved, explicit);
+
+    let mut host = profile("host.example.test", 22);
+    host.set_parent_group(Some(child));
+    assert_eq!(host.proxy_in(&documents), Some((parent, &proxy)));
+    if let Document::Profile {
+        use_host_defaults, ..
+    } = &mut host
+    {
+        *use_host_defaults = true;
+    }
+    assert!(host.proxy_in(&documents).is_none());
+    let host_id = host.key().id;
+    if let Document::Profile { proxy: saved, .. } = &mut host {
+        *saved = Some(proxy.clone());
+    }
+    assert_eq!(host.proxy_in(&documents), Some((host_id, &proxy)));
+}
+
 fn profile(host: &str, port: u16) -> Document {
     Document::Profile {
         id: Uuid::new_v4(),
@@ -121,7 +195,7 @@ fn host_documents_distinguish_inherited_and_explicit_terminal_settings() {
                 theme: None,
                 startup_snippet: None,
                 ref environment,
-                mosh: false,
+                mosh: None,
             },
             ref tags,
             ..
@@ -148,7 +222,7 @@ fn host_documents_distinguish_inherited_and_explicit_terminal_settings() {
                 theme: Some(TerminalTheme::Dark),
                 startup_snippet: Some(id),
                 ref environment,
-                mosh: true,
+                mosh: Some(true),
             },
             ..
         } if id == snippet && environment == &[EnvironmentVariable {

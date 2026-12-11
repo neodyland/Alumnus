@@ -116,6 +116,10 @@ pub struct PtyOptions {
 
 pub enum Command {
     Input(Vec<u8>),
+    InputWithReceipt {
+        bytes: Vec<u8>,
+        written: oneshot::Sender<()>,
+    },
     Resize(TerminalSize),
 }
 

@@ -20,7 +20,21 @@ use crate::{
     },
 };
 
-type ApplyValues = Box<dyn FnOnce(String, &mut Window, &mut App)>;
+type ApplyValues = Box<dyn FnOnce(SnippetSubmission, &mut Window, &mut App)>;
+type ClearValues = Box<dyn FnOnce(&mut App)>;
+
+pub(crate) struct SnippetPromptOptions {
+    pub title: String,
+    pub action_label: String,
+    pub template: Rc<SnippetTemplate>,
+    pub initial_values: Vec<String>,
+    pub on_clear: Option<ClearValues>,
+}
+
+pub(crate) struct SnippetSubmission {
+    pub script: String,
+    pub values: Vec<String>,
+}
 
 pub(crate) struct SnippetPrompt {
     prompt: WeakEntity<InputPrompt>,
@@ -47,17 +61,26 @@ pub(crate) fn prompt_for_values(
     window: &mut Window,
     cx: &mut App,
     messages: Rc<NativeI18n>,
-    title: String,
-    action_label: String,
-    template: SnippetTemplate,
-    apply: impl FnOnce(String, &mut Window, &mut App) + 'static,
+    options: SnippetPromptOptions,
+    apply: impl FnOnce(SnippetSubmission, &mut Window, &mut App) + 'static,
 ) -> Option<SnippetPrompt> {
+    let SnippetPromptOptions {
+        title,
+        action_label,
+        template,
+        initial_values,
+        on_clear,
+    } = options;
+    let mut initial_values = initial_values.into_iter();
     let prompt = cx.new(|cx| {
         let inputs: Vec<_> = template
             .inputs()
             .iter()
             .map(|field| {
-                cx.new(|cx| InputState::new(window, cx).default_value(field.default_value.clone()))
+                let value = initial_values
+                    .next()
+                    .unwrap_or_else(|| field.default_value.clone());
+                cx.new(|cx| InputState::new(window, cx).default_value(value))
             })
             .collect();
         let subscriptions = inputs
@@ -77,9 +100,11 @@ pub(crate) fn prompt_for_values(
             title,
             action_label,
             close_focus: cx.focus_handle(),
+            clear_focus: cx.focus_handle(),
             cancel_focus: cx.focus_handle(),
             apply_focus: cx.focus_handle(),
             apply: Some(Box::new(apply)),
+            on_clear,
             cancelled: false,
             _restore_focus: None,
             scroll: ScrollHandle::new(),
@@ -97,6 +122,9 @@ pub(crate) fn prompt_for_values(
                 keyboard.update(cx, |prompt, cx| {
                     if prompt.apply_focus.is_focused(window) {
                         prompt.submit(window, cx)
+                    } else if prompt.clear_focus.is_focused(window) {
+                        prompt.clear(window, cx);
+                        false
                     } else {
                         prompt.close_focus.is_focused(window)
                             || prompt.cancel_focus.is_focused(window)
@@ -138,15 +166,17 @@ pub(crate) fn prompt_for_values(
 }
 
 struct InputPrompt {
-    template: SnippetTemplate,
+    template: Rc<SnippetTemplate>,
     inputs: Vec<Entity<InputState>>,
     messages: Rc<NativeI18n>,
     title: String,
     action_label: String,
     close_focus: FocusHandle,
+    clear_focus: FocusHandle,
     cancel_focus: FocusHandle,
     apply_focus: FocusHandle,
     apply: Option<ApplyValues>,
+    on_clear: Option<ClearValues>,
     cancelled: bool,
     _restore_focus: Option<Subscription>,
     scroll: ScrollHandle,
@@ -158,14 +188,14 @@ impl InputPrompt {
         self.messages.format(&message)
     }
 
-    fn result(&self, cx: &App) -> Result<String, String> {
+    fn result(&self, cx: &App) -> Result<SnippetSubmission, String> {
         let values: Vec<_> = self
             .inputs
             .iter()
             .map(|input| input.read(cx).value().to_string())
             .collect();
         let name = |index: usize| self.template.inputs()[index].name.as_str();
-        self.template.expand(&values).map_err(|error| match error {
+        let script = self.template.expand(&values).map_err(|error| match error {
             SnippetExpansionError::MissingInput(index) => {
                 self.text(tr!("snippet_input_missing", name = name(index)))
             }
@@ -173,18 +203,32 @@ impl InputPrompt {
                 self.text(tr!("snippet_input_invalid_value", name = name(index)))
             }
             SnippetExpansionError::InvalidScript => self.text(tr!("snippet_input_invalid_result")),
-        })
+        })?;
+        Ok(SnippetSubmission { script, values })
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if let Ok(script) = self.result(cx)
+        if let Ok(submission) = self.result(cx)
             && let Some(apply) = self.apply.take()
         {
-            window.defer(cx, move |window, cx| apply(script, window, cx));
+            window.defer(cx, move |window, cx| apply(submission, window, cx));
             true
         } else {
             false
         }
+    }
+
+    fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for input in &self.inputs {
+            input.update(cx, |input, cx| input.set_value("", window, cx));
+        }
+        if let Some(clear) = self.on_clear.take() {
+            clear(cx);
+        }
+        if let Some(first) = self.inputs.first() {
+            first.update(cx, |input, cx| input.focus(window, cx));
+        }
+        cx.notify();
     }
 }
 
@@ -192,6 +236,11 @@ impl Render for InputPrompt {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let feedback = self.result(cx).err();
         let disabled = feedback.is_some();
+        let can_clear = self.on_clear.is_some()
+            || self
+                .inputs
+                .iter()
+                .any(|input| !input.read(cx).value().is_empty());
         div()
             .flex()
             .flex_col()
@@ -243,8 +292,20 @@ impl Render for InputPrompt {
                     .child(
                         div()
                             .flex()
-                            .justify_end()
+                            .items_center()
                             .gap_2()
+                            .child(
+                                Button::new("clear-snippet-inputs")
+                                    .ghost()
+                                    .h(px(ui::FIELD_HEIGHT))
+                                    .label(self.text(tr!("snippet_input_clear")))
+                                    .disabled(!can_clear)
+                                    .track_focus(&self.clear_focus)
+                                    .on_click(cx.listener(|prompt, _, window, cx| {
+                                        prompt.clear(window, cx);
+                                    })),
+                            )
+                            .child(div().flex_1())
                             .child(
                                 Button::new("cancel-snippet-inputs")
                                     .ghost()

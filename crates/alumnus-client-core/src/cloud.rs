@@ -32,6 +32,14 @@ pub enum Status {
     CreationLimit,
     CredentialStorage,
     Locked,
+    UpgradeServer,
+    UpgradeClient,
+}
+
+impl Status {
+    pub fn requires_upgrade(self) -> bool {
+        matches!(self, Self::UpgradeServer | Self::UpgradeClient)
+    }
 }
 
 pub struct Authorization {
@@ -386,6 +394,12 @@ impl Authorization {
             },
             Ok(true) => Status::Synced,
             Err(RequestFailure::Request(Error::Locked)) => Status::Locked,
+            Err(RequestFailure::Request(Error::Server(sync_api::Error::UpgradeServer))) => {
+                Status::UpgradeServer
+            }
+            Err(RequestFailure::Request(Error::Server(sync_api::Error::UpgradeClient))) => {
+                Status::UpgradeClient
+            }
             Err(RequestFailure::Request(Error::Server(error)))
                 if error.code() == Some(alumnus_sync_protocol::ErrorCode::CreationLimit) =>
             {

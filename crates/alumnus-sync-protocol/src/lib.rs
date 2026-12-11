@@ -3,6 +3,10 @@ use std::collections::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub const SYNC_FORMAT_HEADER: &str = "alumnus-sync-format";
+pub const SYNC_FORMAT: u16 = 1;
+pub const SYNC_WRITE_CONTENT_TYPE: &str = "application/vnd.alumnus.sync";
+
 mod environment;
 mod forwarding;
 mod interface_theme;
@@ -201,13 +205,23 @@ pub struct TerminalSettings {
     pub startup_snippet: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub environment: Vec<EnvironmentVariable>,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub mosh: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mosh: Option<bool>,
 }
 
 impl TerminalSettings {
     fn is_default(&self) -> bool {
         self == &Self::default()
+    }
+
+    pub fn inherit_group_defaults(&mut self, defaults: &GroupSettings) {
+        self.encoding = self.encoding.or(defaults.encoding);
+        self.theme = self.theme.or(defaults.theme);
+        self.startup_snippet = self.startup_snippet.or(defaults.startup_snippet);
+        self.mosh = self.mosh.or(defaults.mosh);
+        if self.environment.is_empty() {
+            self.environment.clone_from(&defaults.environment);
+        }
     }
 }
 
@@ -226,6 +240,14 @@ pub struct GroupSettings {
     pub encoding: Option<TerminalEncoding>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub theme: Option<TerminalTheme>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup_snippet: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub environment: Vec<EnvironmentVariable>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mosh: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<ProxySettings>,
 }
 
 impl GroupSettings {
@@ -239,6 +261,14 @@ impl GroupSettings {
         self.backspace = self.backspace.or(parent.backspace);
         self.encoding = self.encoding.or(parent.encoding);
         self.theme = self.theme.or(parent.theme);
+        self.startup_snippet = self.startup_snippet.or(parent.startup_snippet);
+        self.mosh = self.mosh.or(parent.mosh);
+        if self.environment.is_empty() {
+            self.environment.clone_from(&parent.environment);
+        }
+        if self.proxy.is_none() {
+            self.proxy.clone_from(&parent.proxy);
+        }
         if self.jump_hosts.is_none() {
             self.jump_hosts.clone_from(&parent.jump_hosts);
         }
@@ -339,6 +369,44 @@ impl Document {
     pub fn proxy(&self) -> Option<&ProxySettings> {
         match self {
             Self::Profile { proxy, .. } => proxy.as_ref(),
+            Self::Group { settings, .. } => settings.proxy.as_ref(),
+            _ => None,
+        }
+    }
+
+    pub fn proxy_in<'a>(&'a self, documents: &'a [Document]) -> Option<(Uuid, &'a ProxySettings)> {
+        let Self::Profile {
+            id,
+            proxy,
+            group_id,
+            use_host_defaults,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        if let Some(proxy) = proxy {
+            return Some((*id, proxy));
+        }
+        if *use_host_defaults {
+            return None;
+        }
+        group_ancestors(documents, *group_id)
+            .find_map(|group| group.proxy().map(|proxy| (group.key().id, proxy)))
+    }
+
+    pub fn startup_snippet(&self) -> Option<Uuid> {
+        match self {
+            Self::Profile { terminal, .. } => terminal.startup_snippet,
+            Self::Group { settings, .. } => settings.startup_snippet,
+            _ => None,
+        }
+    }
+
+    pub fn startup_snippet_mut(&mut self) -> Option<&mut Option<Uuid>> {
+        match self {
+            Self::Profile { terminal, .. } => Some(&mut terminal.startup_snippet),
+            Self::Group { settings, .. } => Some(&mut settings.startup_snippet),
             _ => None,
         }
     }
@@ -469,7 +537,14 @@ impl Document {
                 if let Some(hops) = &settings.jump_hosts {
                     validate_jumps(hops, None)?;
                 }
-                Ok(())
+                if settings
+                    .proxy
+                    .as_ref()
+                    .is_some_and(|proxy| !proxy.is_valid())
+                {
+                    return Err(InvalidField::Proxy);
+                }
+                validate_environment(&settings.environment)
             }
             Self::Credential { sealed, .. } => validate_sealed(sealed, MAX_SEALED_CREDENTIAL),
             Self::Snippet {

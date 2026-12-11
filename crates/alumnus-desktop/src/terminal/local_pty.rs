@@ -550,7 +550,14 @@ fn handle_input(
                 command = input.recv() => command,
             };
             match command {
-                Some(Command::Input(bytes)) => write_input(&mut writer, &bytes, stop)?,
+                Some(Command::Input(bytes)) => {
+                    write_input(&mut writer, &bytes, stop)?;
+                }
+                Some(Command::InputWithReceipt { bytes, written }) => {
+                    if write_input(&mut writer, &bytes, stop)? {
+                        let _ = written.send(());
+                    }
+                }
                 Some(Command::Resize(size)) => {
                     let pty = master.lock().unwrap_or_else(|error| error.into_inner());
                     if let Some(pty) = pty.as_ref() {
@@ -563,7 +570,11 @@ fn handle_input(
     })
 }
 
-fn write_input(writer: &mut Writer, mut bytes: &[u8], stop: &CancellationToken) -> io::Result<()> {
+fn write_input(
+    writer: &mut Writer,
+    mut bytes: &[u8],
+    stop: &CancellationToken,
+) -> io::Result<bool> {
     while !bytes.is_empty() && !stop.is_cancelled() {
         #[cfg(unix)]
         if !wait_for_io(writer, libc::POLLOUT, stop)? {
@@ -580,7 +591,7 @@ fn write_input(writer: &mut Writer, mut bytes: &[u8], stop: &CancellationToken) 
             Err(error) => return Err(error),
         }
     }
-    Ok(())
+    Ok(bytes.is_empty())
 }
 
 fn pty_size(size: TerminalSize) -> PtySize {
@@ -627,8 +638,12 @@ mod tests {
             let command = "echo ALUMNUS^_LOCAL_PTY_0 & exit 7\r";
             #[cfg(not(windows))]
             let command = "printf '%s%s\\n' ALUMNUS _LOCAL_PTY_0\nexit 7\n";
+            let (written, receipt) = tokio::sync::oneshot::channel();
             commands
-                .send(Command::Input(command.as_bytes().to_vec()))
+                .send(Command::InputWithReceipt {
+                    bytes: command.as_bytes().to_vec(),
+                    written,
+                })
                 .await
                 .unwrap();
             let mut output = Vec::new();
@@ -637,6 +652,7 @@ mod tests {
                     Event::Started => panic!("shell started twice"),
                     Event::Output(bytes) => output.extend(bytes),
                     Event::Exited(status) => {
+                        receipt.await.unwrap();
                         assert_eq!(status.unwrap().exit_code(), 7);
                         return output;
                     }

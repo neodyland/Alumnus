@@ -531,6 +531,7 @@ impl Hosts {
         form.previous_login_credentials = None;
         form.changed = true;
         form.error = false;
+        form.clear_identity_suggestion();
         self.credential_writes
             .waiting
             .retain(|job| job.association != association);

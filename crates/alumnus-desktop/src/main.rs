@@ -128,7 +128,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             cx.set_global(reset_on_exit);
             gpui_component::init(cx);
             ui::init(cx);
-            shortcuts::install(&Default::default(), cx);
+            shortcuts::init(cx);
             gpui_component::set_locale(messages.locale());
             let bounds = Bounds::centered(None, size(px(1180.), px(760.)), cx);
             let options = WindowOptions {

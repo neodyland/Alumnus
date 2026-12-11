@@ -18,8 +18,9 @@ use gpui::{
     App, Bounds, ClipboardItem, FocusHandle, Global, Keystroke, Pixels, PromptButton, PromptLevel,
     SharedString, Task, Window, prelude::*, px,
 };
+use gpui_base::AutoScroll;
 use mf2::native::NativeI18n;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use super::{
     appearance::TerminalAppearance,
@@ -137,6 +138,8 @@ pub struct Terminal {
     pub(super) viewport: Bounds<Pixels>,
     pub(super) column_width: Pixels,
     pub(super) scroll_pixels: f32,
+    pub(super) selection_scroll: AutoScroll,
+    pub(super) selection_scroll_pixels: f32,
     pub(super) marked: String,
     pub(super) marked_selection: Range<usize>,
     pub(super) connected: bool,
@@ -187,6 +190,8 @@ impl Terminal {
             viewport: Bounds::default(),
             column_width: px(8.),
             scroll_pixels: 0.,
+            selection_scroll: AutoScroll::default(),
+            selection_scroll_pixels: 0.,
             marked: String::new(),
             marked_selection: 0..0,
             connected: false,
@@ -284,6 +289,7 @@ impl Terminal {
             self.scrollback_limit = limit;
             if limit < self.term.history_size() {
                 self.term.selection = None;
+                self.selection_scroll.stop();
             }
             self.term.set_options(terminal_config(limit));
         }
@@ -354,6 +360,16 @@ impl Terminal {
     }
 
     fn send_text(&mut self, text: &str, editing: Option<bool>, cx: &mut Context<Self>) -> bool {
+        self.send_input(text, editing, None, cx)
+    }
+
+    fn send_input(
+        &mut self,
+        text: &str,
+        editing: Option<bool>,
+        written: Option<oneshot::Sender<()>>,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if self.connected && !text.is_empty() {
             let Some(bytes) = self.codec.encode(text) else {
                 self.input_issue = Some(InputIssue::Unmappable);
@@ -367,7 +383,12 @@ impl Terminal {
             };
             self.term.scroll_display(Scroll::Bottom);
             self.term.selection = None;
-            let sent = self.sender.try_send(Command::Input(bytes));
+            self.selection_scroll.stop();
+            let command = match written {
+                Some(written) => Command::InputWithReceipt { bytes, written },
+                None => Command::Input(bytes),
+            };
+            let sent = self.sender.try_send(command);
             self.input_sent |= sent.is_ok();
             if sent.is_ok()
                 && let Some(editing) = editing
@@ -400,7 +421,7 @@ impl Terminal {
     }
 
     pub(crate) fn run_startup_snippet(&mut self, script: &str, cx: &mut Context<Self>) -> bool {
-        !self.input_sent && self.run_snippet(script, cx)
+        !self.input_sent && self.run_snippet(script, None, cx)
     }
 
     pub(crate) fn can_paste_snippet(&self) -> bool {
@@ -420,7 +441,12 @@ impl Terminal {
         }
     }
 
-    pub(crate) fn run_snippet(&mut self, script: &str, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn run_snippet(
+        &mut self,
+        script: &str,
+        written: Option<oneshot::Sender<()>>,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let script = sanitize_paste(script);
         if !self.can_run_snippet() || script.trim().is_empty() {
             return false;
@@ -431,7 +457,7 @@ impl Terminal {
         } else {
             format!("{}\r", script.replace("\r\n", "\r").replace('\n', "\r"))
         };
-        if self.send_text(&text, Some(false), cx) {
+        if self.send_input(&text, Some(false), written, cx) {
             super::history::record(script, cx);
             true
         } else {

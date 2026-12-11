@@ -4,6 +4,7 @@ use alumnus_sync_protocol::{MAX_SNIPPET_BYTES, SnippetInput, SnippetInputEscape}
 
 use crate::ssh::posix_shell_quote;
 
+#[derive(Eq, PartialEq)]
 pub struct SnippetTemplate {
     script: String,
     inputs: Vec<SnippetInput>,

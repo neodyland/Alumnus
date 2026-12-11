@@ -60,10 +60,7 @@ impl Hosts {
                 available
             });
         }
-        let mut startup = editor
-            .profile
-            .as_ref()
-            .and_then(|fields| fields.startup_snippet);
+        let mut startup = editor.connection.startup_snippet;
         if startup.is_some_and(|snippet| {
             !target
                 .iter()
@@ -108,9 +105,9 @@ impl Hosts {
                 return;
             };
             editor.library = destination;
+            editor.connection.startup_snippet = startup;
             if let Some(profile) = &mut editor.profile {
                 profile.chain.saved = hops;
-                profile.startup_snippet = startup;
                 if profile.group_id != parent {
                     profile.group_id = parent;
                     profile.group_picker.set_display(String::new(), window, cx);
@@ -232,7 +229,26 @@ impl Hosts {
             match &mut item.destination {
                 Document::Group { settings, .. } => {
                     if let Some(parent) = detached_parent {
-                        settings.inherit(&self.group_defaults(source, Some(parent)));
+                        let mut defaults = self.group_defaults(source, Some(parent));
+                        if settings.proxy.is_none()
+                            && defaults
+                                .proxy
+                                .as_ref()
+                                .is_some_and(|proxy| proxy.requires_authentication)
+                        {
+                            defaults.proxy = None;
+                            detached
+                                .push(self.move_reference_label(&label, self.text(tr!("proxy"))));
+                        }
+                        settings.inherit(&defaults);
+                    }
+                    if settings
+                        .proxy
+                        .as_ref()
+                        .is_some_and(|proxy| proxy.requires_authentication)
+                    {
+                        settings.proxy = None;
+                        detached.push(self.move_reference_label(&label, self.text(tr!("proxy"))));
                     }
                     if let Some(id) = settings.identity
                         && (matches!(destination, Library::Team(..))
@@ -266,8 +282,18 @@ impl Hosts {
                     if detached_parent.is_some() {
                         *port = port.or(defaults.port);
                         *backspace = backspace.or(defaults.backspace);
-                        terminal.encoding = terminal.encoding.or(defaults.encoding);
-                        terminal.theme = terminal.theme.or(defaults.theme);
+                        terminal.inherit_group_defaults(&defaults);
+                        if proxy.is_none()
+                            && let Some(inherited) = defaults.proxy
+                        {
+                            if inherited.requires_authentication {
+                                detached.push(
+                                    self.move_reference_label(&label, self.text(tr!("proxy"))),
+                                );
+                            } else {
+                                *proxy = Some(inherited);
+                            }
+                        }
                         if jump_hosts.is_none() {
                             *jump_hosts = defaults.jump_hosts.as_deref().map(|hops| {
                                 super::host_chain::effective_jump_hosts(
@@ -296,16 +322,18 @@ impl Hosts {
                         }
                         *prefer_group_credentials = false;
                     }
-                    if let Some(id) = terminal.startup_snippet
-                        && !target_documents.iter().any(|doc| {
-                            matches!(doc, Document::Snippet { id: snippet, .. } if *snippet == id)
-                        })
-                    {
-                        terminal.startup_snippet = None;
-                        detached.push(self.move_reference_label(&label, self.text(tr!("startup_snippet"))));
-                    }
                 }
                 _ => {}
+            }
+            if let Some(startup) = item.destination.startup_snippet_mut()
+                && startup.is_some_and(|id| {
+                    !target_documents.iter().any(|doc| {
+                    matches!(doc, Document::Snippet { id: snippet, .. } if *snippet == id)
+                })
+                })
+            {
+                *startup = None;
+                detached.push(self.move_reference_label(&label, self.text(tr!("startup_snippet"))));
             }
 
             if let Some(identity) = inherited_identity {

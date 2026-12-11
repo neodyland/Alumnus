@@ -217,11 +217,19 @@ pub(super) async fn a_platform_probe_does_not_block_or_write_to_the_terminal() {
     };
     assert!(answer.send(password("test-password")).is_ok());
     assert!(matches!(next(&mut events).await, Event::Connected { .. }));
+    let (written, receipt) = oneshot::channel();
     commands
-        .send(Command::Input(b"terminal input".to_vec()))
+        .send(Command::InputWithReceipt {
+            bytes: b"terminal input".to_vec(),
+            written,
+        })
         .await
         .unwrap();
     assert!(matches!(next(&mut events).await, Event::Output(data) if data == b"terminal input"));
+    time::timeout(Duration::from_secs(2), receipt)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(store.remote_platform(&target.host, target.port), None);
 
     time::timeout(Duration::from_secs(2), observed)

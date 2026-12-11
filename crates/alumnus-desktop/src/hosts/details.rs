@@ -34,11 +34,11 @@ impl Hosts {
             editor.move_group_to = None;
             editor.backspace.menu = None;
             editor.terminal.show_theme_picker = false;
+            editor.connection.proxy.close();
+            editor.connection.environment.close();
+            editor.connection.mosh.menu = None;
             if let Some(profile) = &mut editor.profile {
                 profile.chain.close();
-                profile.proxy.close();
-                profile.environment.close();
-                profile.mosh.menu = None;
             }
             if let Some(group) = &mut editor.group {
                 group.chain.close();
@@ -55,15 +55,11 @@ impl Hosts {
     ) -> Div {
         let writable = self.cloud.can_write(editor.library);
         let panel = ui::inspector_panel(narrow);
-        if let Some(profile) = &editor.profile
-            && profile.proxy.is_open()
-        {
-            return self.proxy_panel(panel, editor, &profile.proxy, cx);
+        if editor.connection.proxy.is_open() {
+            return self.proxy_panel(panel, editor, &editor.connection.proxy, cx);
         }
-        if let Some(profile) = &editor.profile
-            && profile.environment.is_open()
-        {
-            return self.environment_panel(panel, editor, profile, writable, cx);
+        if editor.connection.environment.is_open() {
+            return self.environment_panel(panel, editor, writable, cx);
         }
         if let Some(chain) = editor.chain()
             && chain.is_open()
@@ -100,10 +96,9 @@ impl Hosts {
         let can_connect = valid && self.editor_connection_allowed(editor, cx);
         let saving = agent_saving
             || self.autosave.saving(editor, valid)
-            || editor
-                .profile
-                .as_ref()
-                .is_some_and(|profile| self.credentials_saving(profile));
+            || editor.profile.as_ref().is_some_and(|profile| {
+                self.credentials_saving(profile) || profile.credentials.username_picker.linking()
+            });
 
         panel
             .child(
@@ -407,7 +402,7 @@ impl Hosts {
             )
     }
 
-    fn connect_from_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn connect_from_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(editor) = self
             .editor
             .as_ref()
@@ -415,18 +410,27 @@ impl Hosts {
         else {
             return;
         };
+        let library = editor.library;
         match editor.document(cx) {
             Ok(document) => {
+                if self
+                    .editor
+                    .as_mut()
+                    .and_then(|editor| editor.profile.as_mut())
+                    .is_some_and(|profile| profile.credentials.username_picker.connect_after_link())
+                {
+                    return;
+                }
                 self.error = None;
-                self.open_session(editor.library, &document, window, cx);
+                self.flush_editor(cx);
+                self.open_profile_session(library, &document, window, cx);
             }
             Err(error) => self.show_validation_error(error, cx),
         }
     }
 
     fn editor_connection_allowed(&self, editor: &Editor, cx: &App) -> bool {
-        !self.pending
-            && self.delete.is_none()
+        self.can_edit_draft()
             && editor.profile.as_ref().is_some_and(|profile| {
                 !profile.agent_forwarding.saving
                     && (!profile.credentials.username_invalid()

@@ -112,13 +112,17 @@ impl Session {
             window,
             cx,
             self.messages.clone(),
-            self.text(tr!(
-                "startup_snippet_input_prompt",
-                host = self.target.host.as_str()
-            )),
-            self.text(tr!("startup_snippet_input_continue")),
-            snippet.template,
-            move |script, window, cx| {
+            ui::snippet_prompt::SnippetPromptOptions {
+                title: self.text(tr!(
+                    "startup_snippet_input_prompt",
+                    host = self.target.host.as_str()
+                )),
+                action_label: self.text(tr!("startup_snippet_input_continue")),
+                template: snippet.template.into(),
+                initial_values: Vec::new(),
+                on_clear: None,
+            },
+            move |submission, window, cx| {
                 let _ = session.update(cx, |session, cx| {
                     if matches!(session.phase, Phase::Connected)
                         && let Some(shell) = session.shell_mut()
@@ -132,7 +136,7 @@ impl Session {
                         session.prepare_startup_script(
                             snippet.id,
                             snippet.label,
-                            script,
+                            submission.script,
                             &fingerprint,
                             window,
                             cx,

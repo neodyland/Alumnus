@@ -174,11 +174,11 @@ impl Hosts {
     }
 
     pub(super) fn proxy_form(&self) -> Option<&ProxyForm> {
-        self.editor.as_ref()?.profile.as_ref()?.proxy.form.as_ref()
+        self.editor.as_ref()?.connection.proxy.form.as_ref()
     }
 
     pub(super) fn proxy_form_mut(&mut self) -> Option<&mut ProxyForm> {
-        self.editor.as_mut()?.profile.as_mut()?.proxy.form.as_mut()
+        self.editor.as_mut()?.connection.proxy.form.as_mut()
     }
 
     pub(in crate::hosts) fn proxy_saving(&self) -> bool {
@@ -195,13 +195,10 @@ impl Hosts {
             return;
         }
         let Some(editor) = &self.editor else { return };
-        let Some(profile) = &editor.profile else {
-            return;
-        };
-        if !self.cloud.can_write(editor.library) && profile.proxy.saved.is_none() {
+        let saved = editor.connection.proxy.saved.as_ref();
+        if !self.cloud.can_write(editor.library) && saved.is_none() {
             return;
         }
-        let saved = profile.proxy.saved.as_ref();
         let lookup = saved
             .filter(|settings| settings.requires_authentication)
             .and_then(|settings| {
@@ -242,12 +239,8 @@ impl Hosts {
         } else {
             self.focus.focus(window, cx);
         }
-        if let Some(profile) = self
-            .editor
-            .as_mut()
-            .and_then(|editor| editor.profile.as_mut())
-        {
-            profile.proxy.form = Some(form);
+        if let Some(editor) = self.editor.as_mut() {
+            editor.connection.proxy.form = Some(form);
         }
         cx.notify();
     }
@@ -256,17 +249,13 @@ impl Hosts {
         if self.proxy_saving() {
             return;
         }
-        if let Some(profile) = self
-            .editor
-            .as_mut()
-            .and_then(|editor| editor.profile.as_mut())
-        {
-            if let Some(form) = &mut profile.proxy.form
+        if let Some(editor) = self.editor.as_mut() {
+            if let Some(form) = &mut editor.connection.proxy.form
                 && form.show_identities
             {
                 form.show_identities = false;
             } else {
-                profile.proxy.close();
+                editor.connection.proxy.close();
             }
             self.focus.focus(window, cx);
             cx.notify();
@@ -311,15 +300,13 @@ impl Hosts {
             return;
         }
         let Some(editor) = &self.editor else { return };
-        let Some(profile) = &editor.profile else {
-            return;
-        };
-        let Some(form) = &profile.proxy.form else {
+        let proxy = &editor.connection.proxy;
+        let Some(form) = &proxy.form else {
             return;
         };
         let token = form.token;
         let library = editor.library;
-        let previous = profile.proxy.saved.as_ref();
+        let previous = proxy.saved.as_ref();
         if !self.cloud.can_write(library) && previous != settings.as_ref() {
             return;
         }
@@ -371,14 +358,11 @@ impl Hosts {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(profile) = self
-            .editor
-            .as_mut()
-            .and_then(|editor| editor.profile.as_mut())
-        {
-            let changed = profile.proxy.saved != settings;
-            profile.proxy.saved = settings;
-            profile.proxy.close();
+        if let Some(editor) = self.editor.as_mut() {
+            let proxy = &mut editor.connection.proxy;
+            let changed = proxy.saved != settings;
+            proxy.saved = settings;
+            proxy.close();
             if changed {
                 self.flush_editor(cx);
             }

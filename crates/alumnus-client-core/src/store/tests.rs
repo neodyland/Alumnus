@@ -287,6 +287,7 @@ async fn appearance_and_terminal_settings_survive_reopening() {
         copy_on_selection: true,
         bell_sound: true,
         bright_bold: false,
+        clear_snippet_inputs_on_success: false,
         emulation: crate::ssh::TerminalType::Vt100,
         font_size: 17,
         theme: TerminalTheme::Midnight,
@@ -370,6 +371,13 @@ fn saved_font_and_motion_preferences_gain_the_terminal_defaults() {
     assert!(saved.interface_palette.is_none());
     assert!(saved.theme_sync.is_none());
     assert!(saved.reduce_motion);
+}
+
+#[test]
+fn older_terminal_preferences_clear_snippet_inputs_after_success_by_default() {
+    let saved: TerminalPreferences =
+        serde_json::from_value(serde_json::json!({"autoreconnect": false})).unwrap();
+    assert!(saved.clear_snippet_inputs_on_success);
 }
 
 #[tokio::test]

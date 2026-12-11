@@ -417,7 +417,7 @@ impl Hosts {
                             this.cloud.default_connection = None;
                         }
                         this.update_personal_credentials(cx);
-                        this.discard_cloud_snippet_editor(id, cx);
+                        this.discard_cloud_snippet_state(id, cx);
                         this.discard_cloud_key_export(id, cx);
                         this.shell
                             .recent_hosts
@@ -609,7 +609,7 @@ impl Hosts {
                             this.reconcile_forwarding_connections(cx);
                         }
                         Ok((Err(replica::Error::Locked), update)) => {
-                            connection.status = Status::Locked;
+                            connection.status = update.status;
                             connection.teams = update.teams;
                             connection.settings.teams = update.known_teams;
                             connection.view = ReplicaView::default();

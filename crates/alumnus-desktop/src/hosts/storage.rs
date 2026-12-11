@@ -452,6 +452,7 @@ impl Hosts {
         };
         let proxies: Vec<_> = transfer
             .items()
+            .filter(|item| matches!(item.source, Document::Profile { .. }))
             .filter_map(|item| {
                 let settings = item
                     .destination
@@ -588,9 +589,18 @@ impl Hosts {
         let authorization = self.cloud.move_authorization(destination);
         let mut credentials = Vec::new();
         let mut moved_hosts = Vec::new();
+        let mut group_proxy_logins = Vec::new();
         let destination_groups =
             Self::move_destination_groups(self.library_documents(destination), &transfer);
         for item in transfer.items() {
+            if let Document::Group { id, .. } = &item.source
+                && let Some(proxy) = item
+                    .source
+                    .proxy()
+                    .filter(|proxy| proxy.requires_authentication)
+            {
+                group_proxy_logins.push(ProxyLogin::lookup_id(&source_scope, *id, proxy));
+            }
             if let (Some((source_id, source_target)), Some((destination_id, target))) = (
                 self.effective_profile_target(source, &item.source),
                 alumnus_client_core::credentials::profile_target_in(
@@ -683,7 +693,7 @@ impl Hosts {
                 );
             }
             transfer.set_identity_link_edits(identity_links);
-            let result = if let Some(replica) = &destination_replica
+            let mut result = if let Some(replica) = &destination_replica
                 && (matches!(destination, Library::Team(_, _)) || source_replica.is_some())
             {
                 let Some(authorization) = authorization else {
@@ -712,6 +722,19 @@ impl Hosts {
                     .move_with_credentials(direction, transfer, credentials)
                     .await
             };
+            if let Ok((_, cleaned)) = &mut result
+                && !group_proxy_logins.is_empty()
+            {
+                *cleaned &= tokio::task::spawn_blocking(move || {
+                    let mut cleaned = true;
+                    for id in group_proxy_logins {
+                        cleaned &= ProxyLogin::save(&id, None).is_ok();
+                    }
+                    cleaned
+                })
+                .await
+                .unwrap_or(false);
+            }
             let mut views = Vec::new();
             for (library, replica) in [(source, source_replica), (destination, destination_replica)]
             {

@@ -2,7 +2,7 @@ use std::ops::RangeInclusive;
 
 use alacritty_terminal::{
     Term,
-    grid::Scroll,
+    grid::{Dimensions as _, Scroll},
     index::{Column, Line, Point, Side},
     selection::{Selection, SelectionType},
     term::{cell::Flags, point_to_viewport, viewport_to_point},
@@ -11,9 +11,11 @@ use alacritty_terminal::{
 use alumnus_client_core::store::{KeywordHighlighting, TerminalPreferences};
 use alumnus_sync_protocol::TerminalTheme;
 use gpui::{
-    App, Bounds, ElementInputHandler, FontWeight, MouseButton, Pixels, ScrollDelta, TextAlign,
-    TextRun, Window, canvas, div, fill, font, point, prelude::*, px, rgb, size,
+    App, Bounds, ElementInputHandler, FontWeight, MouseButton, MouseMoveEvent, MouseUpEvent,
+    Pixels, ScrollDelta, TextAlign, TextRun, Window, canvas, div, fill, font, point, prelude::*,
+    px, rgb, size,
 };
+use gpui_base::AutoScroll;
 
 use super::{
     appearance::{TerminalAppearance, TerminalColors},
@@ -78,6 +80,77 @@ impl Terminal {
             },
         )
     }
+
+    fn extend_selection(&mut self, position: gpui::Point<Pixels>, cx: &mut Context<Self>) {
+        let (cell, side) = self.mouse_cell(position);
+        if let Some(selection) = &mut self.term.selection {
+            selection.update(cell, side);
+            cx.notify();
+        }
+    }
+
+    fn drag_selection(&mut self, event: &MouseMoveEvent, window: &Window, cx: &mut Context<Self>) {
+        if event.pressed_button != Some(MouseButton::Left) || !self.focus.is_focused(window) {
+            self.selection_scroll.stop();
+            return;
+        }
+        self.selection_scroll.last_drag_position = Some(event.position);
+        self.extend_selection(event.position, cx);
+
+        let delta = AutoScroll::compute_delta(event.position.y, self.viewport);
+        if delta.map(|delta| delta > px(0.))
+            != self.selection_scroll.delta().map(|delta| delta > px(0.))
+        {
+            self.selection_scroll_pixels = 0.;
+        }
+        let window = window.window_handle();
+        self.selection_scroll
+            .set(delta, cx, move |delta, this, cx| {
+                let focused = window
+                    .update(cx, |_, window, _| {
+                        this.focus.is_focused(window) && window.is_window_active()
+                    })
+                    .unwrap_or(false);
+                if !focused || this.term.selection.is_none() {
+                    this.selection_scroll.stop();
+                    return;
+                }
+                this.scroll_selection(delta, cx);
+            });
+    }
+
+    fn scroll_selection(&mut self, delta: Pixels, cx: &mut Context<Self>) {
+        let Some(position) = self.selection_scroll.last_drag_position else {
+            return;
+        };
+        let offset = self.term.grid().display_offset();
+        if (delta > px(0.) && offset == 0) || (delta < px(0.) && offset == self.term.history_size())
+        {
+            // Keep the drag active at the end of the buffer so it can reverse direction.
+            self.selection_scroll.set(None, cx, |_, _, _| {});
+            return;
+        }
+        let row_height = self.appearance.row_height();
+        // Alacritty's display offset increases toward older lines.
+        self.selection_scroll_pixels -= f32::from(delta);
+        let lines = (self.selection_scroll_pixels / row_height) as i32;
+        if lines != 0 {
+            self.selection_scroll_pixels -= lines as f32 * row_height;
+            self.term.scroll_display(Scroll::Delta(lines));
+            self.extend_selection(position, cx);
+        }
+    }
+
+    fn finish_selection(&mut self, event: &MouseUpEvent, cx: &mut Context<Self>) {
+        let previous = self.selection_scroll.last_drag_position;
+        self.selection_scroll.stop();
+        if previous != Some(event.position) {
+            self.extend_selection(event.position, cx);
+        }
+        if crate::appearance::terminal_preferences(cx).copy_on_selection {
+            self.copy(cx);
+        }
+    }
 }
 
 impl Render for Terminal {
@@ -119,15 +192,9 @@ impl Render for Terminal {
                         _ => SelectionType::Simple,
                     };
                     this.term.selection = Some(Selection::new(selection, cell, side));
+                    this.selection_scroll.stop();
+                    this.selection_scroll.last_drag_position = Some(event.position);
                     cx.notify();
-                }),
-            )
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    if crate::appearance::terminal_preferences(cx).copy_on_selection {
-                        this.copy(cx);
-                    }
                 }),
             )
             .on_mouse_down(
@@ -142,15 +209,6 @@ impl Render for Terminal {
                     }
                 }),
             )
-            .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _, cx| {
-                if event.pressed_button == Some(MouseButton::Left) {
-                    let (cell, side) = this.mouse_cell(event.position);
-                    if let Some(selection) = &mut this.term.selection {
-                        selection.update(cell, side);
-                        cx.notify();
-                    }
-                }
-            }))
             .on_scroll(cx.listener(|this, event: &gpui::ScrollEvent, _, cx| {
                 let row_height = this.appearance.row_height();
                 let pixels = match event.delta {
@@ -162,6 +220,9 @@ impl Render for Terminal {
                 this.scroll_pixels -= lines as f32 * row_height;
                 if lines != 0 {
                     this.term.scroll_display(Scroll::Delta(lines));
+                    if let Some(position) = this.selection_scroll.last_drag_position {
+                        this.extend_selection(position, cx);
+                    }
                     cx.notify();
                 }
                 cx.stop_propagation();
@@ -216,6 +277,26 @@ impl Render for Terminal {
                         )
                     },
                     move |bounds, frame, window, cx| {
+                        // A selection started here keeps tracking the pointer outside the terminal.
+                        let drag = input.downgrade();
+                        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                            if phase.capture()
+                                && let Some(view) = drag.upgrade()
+                                && view.read(cx).selection_scroll.last_drag_position.is_some()
+                            {
+                                view.update(cx, |view, cx| view.drag_selection(event, window, cx));
+                            }
+                        });
+                        let release = input.downgrade();
+                        window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                            if phase.capture()
+                                && event.button == MouseButton::Left
+                                && let Some(view) = release.upgrade()
+                                && view.read(cx).selection_scroll.last_drag_position.is_some()
+                            {
+                                view.update(cx, |view, cx| view.finish_selection(event, cx));
+                            }
+                        });
                         let focus = input.read(cx).focus.clone();
                         if input.read(cx).connected {
                             window.handle_input(

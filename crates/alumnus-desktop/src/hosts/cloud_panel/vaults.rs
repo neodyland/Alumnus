@@ -203,9 +203,11 @@ impl Cloud {
             Library::Local => true,
             Library::Cloud(id) => self.connection(id).is_some_and(|connection| {
                 !matches!(connection.status, Status::Locked | Status::SignIn)
+                    && !connection.status.requires_upgrade()
             }),
             Library::Team(id, team) => self
                 .connection(id)
+                .filter(|connection| !connection.status.requires_upgrade())
                 .and_then(|connection| connection.active_team(team))
                 .is_some_and(|team| team.vault.role.can_edit()),
         }
@@ -327,12 +329,13 @@ pub(super) async fn sync_teams(
         }
         match read_replica(&team.replica).await {
             Ok(view) => team.view = view,
-            Err(_) => status = Status::Offline,
+            Err(_) if !status.requires_upgrade() => status = Status::Offline,
+            Err(_) => {}
         }
     }
     TeamUpdate {
         teams,
-        status: if personal_locked {
+        status: if personal_locked && !status.requires_upgrade() {
             Status::Locked
         } else {
             status

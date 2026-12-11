@@ -307,10 +307,10 @@ impl Session {
             backspace,
             environment: terminal.environment,
             mode: SessionMode::Shell(Box::new(ShellSession {
-                mosh: terminal.mosh,
+                mosh: terminal.mosh.unwrap_or_default(),
                 ..ShellSession::default()
             })),
-            encoding: if terminal.mosh {
+            encoding: if terminal.mosh.unwrap_or_default() {
                 TerminalEncoding::Utf8
             } else {
                 terminal.encoding.unwrap_or_default()

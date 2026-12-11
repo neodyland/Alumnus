@@ -498,6 +498,13 @@ impl Appearance {
                         settings.bright_bold,
                         |preferences| &mut preferences.bright_bold,
                     ),
+                    (
+                        "clear-snippet-inputs-on-success",
+                        self.messages
+                            .format(&tr!("terminal_clear_snippet_inputs_on_success")),
+                        settings.clear_snippet_inputs_on_success,
+                        |preferences| &mut preferences.clear_snippet_inputs_on_success,
+                    ),
                 ]
                 .into_iter()
                 .map(|(id, label, checked, field)| {

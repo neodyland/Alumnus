@@ -10,23 +10,37 @@ use crate::{sessions::StartupSnippet, tr};
 
 impl Hosts {
     pub(super) fn refresh_startup_snippet(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((editor, profile)) = self
-            .editor
-            .as_ref()
-            .and_then(|editor| editor.profile.as_ref().map(|profile| (editor, profile)))
-        else {
+        let Some(editor) = self.editor.as_ref() else {
             return;
         };
-        let label = profile.startup_snippet.map(|id| {
+        let label = |id| {
             self.snippet_document(editor.library, id, EntityKind::Snippet)
                 .map_or_else(
                     || self.text(tr!("startup_snippet_missing")),
                     |record| self.startup_snippet_label(editor.library, record),
                 )
-        });
-        profile
-            .startup_snippet_picker
-            .set_display(label.unwrap_or_default(), window, cx);
+        };
+        let picker = &editor.connection.startup_snippet_picker;
+        let inherited = self
+            .group_defaults(editor.library, editor.inheritance_parent())
+            .startup_snippet;
+        picker.set_display(
+            editor
+                .connection
+                .startup_snippet
+                .map(label)
+                .unwrap_or_default(),
+            window,
+            cx,
+        );
+        picker.set_placeholder(
+            inherited.map_or_else(
+                || self.text(tr!("startup_snippet")),
+                |id| self.text(tr!("inherited_setting_value", value = label(id))),
+            ),
+            window,
+            cx,
+        );
     }
 
     pub(super) fn startup_snippet_choices(

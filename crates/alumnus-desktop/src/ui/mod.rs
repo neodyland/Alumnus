@@ -12,7 +12,7 @@ use gpui_component::{
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
     input::{Input, InputState},
     menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
-    scroll::ScrollableElement as _,
+    scroll::Scrollbar,
     spinner::Spinner,
     tooltip::Tooltip,
 };

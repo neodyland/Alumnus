@@ -152,7 +152,7 @@ impl Keychain {
         };
         link.fingerprint = Some(fingerprint);
         let (location, document) = (record.location, record.document.clone());
-        self.write_identity(
+        let _ = self.write_identity(
             document.key().id,
             location,
             identity,

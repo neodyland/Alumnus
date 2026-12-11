@@ -124,6 +124,15 @@ impl RecordRemoval {
                 credentials_cleaned &=
                     forget_profile_and_preferences(store, association, target, preferences, login)
                         .await;
+            } else if let Some(scope) = scope
+                && let Some(proxy) = record.proxy().filter(|proxy| proxy.requires_authentication)
+            {
+                let id = crate::ssh::proxy::ProxyLogin::lookup_id(scope, key.id, proxy);
+                credentials_cleaned &= tokio::task::spawn_blocking(move || {
+                    crate::ssh::proxy::ProxyLogin::save(&id, None).is_ok()
+                })
+                .await
+                .unwrap_or(false);
             }
         }
         Ok(RemovalOutcome {

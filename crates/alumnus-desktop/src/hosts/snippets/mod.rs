@@ -16,6 +16,7 @@ use gpui_component::{
 use std::collections::HashMap;
 mod editor;
 mod inputs;
+mod run_inputs;
 mod storage;
 mod tools;
 mod view;

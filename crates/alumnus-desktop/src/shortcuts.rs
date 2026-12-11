@@ -1,7 +1,7 @@
 use alumnus_client_core::store::ShortcutPreferences;
 use gpui::{
     Action, App, Global, KeyBinding, KeyBindingContextPredicate, KeyBindingMetaIndex, Keystroke,
-    OperatingSystem, actions,
+    NoAction, OperatingSystem, actions,
 };
 use mf2::native::NativeI18n;
 
@@ -362,6 +362,16 @@ pub(crate) fn key_labels(shortcut: Shortcut, key: &Keystroke, os: OperatingSyste
         }
     });
     labels
+}
+
+pub(crate) fn init(cx: &mut App) {
+    let terminal = Some(Scope::Terminal.predicate());
+    // Let the terminal's key handler receive Tab before the default focus traversal runs.
+    cx.bind_keys([
+        KeyBinding::new("tab", NoAction, terminal),
+        KeyBinding::new("shift-tab", NoAction, terminal),
+    ]);
+    install(&ShortcutPreferences::default(), cx);
 }
 
 pub(crate) fn install(preferences: &ShortcutPreferences, cx: &mut App) {

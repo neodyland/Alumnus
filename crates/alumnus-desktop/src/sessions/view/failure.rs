@@ -58,6 +58,14 @@ impl Session {
                 this.copy_feedback = Some(ui::copy_feedback(cx, |this| this.copy_feedback = None));
             }));
         let title = self.text(tr!("connection_failure_title"));
+        let active_profile = match self.jumps.get(self.active_hop) {
+            Some(hop) => hop.profile.as_ref(),
+            None => self.profile.as_ref(),
+        };
+        let compatibility = error
+            .offers_legacy_rsa_host_key()
+            .then(|| self.legacy_rsa_host_key(active_profile, self.active_target()))
+            .flatten();
         let content = div()
             .flex()
             .flex_col()
@@ -74,6 +82,22 @@ impl Session {
                     .child(title),
             )
             .child(self.failure_log_card(logs))
+            .children(compatibility.map(|preference| {
+                Button::new("open-failed-host-ssh-compatibility")
+                    .label(self.text(tr!("open_ssh_compatibility")))
+                    .h(px(ui::FIELD_HEIGHT))
+                    .on_click(cx.listener(move |session, _, window, cx| {
+                        ui::ssh_compatibility::open(
+                            session.store.clone(),
+                            session.runtime.clone(),
+                            session.messages.clone(),
+                            preference.clone(),
+                            session.active_target(),
+                            window,
+                            cx,
+                        );
+                    }))
+            }))
             .child(
                 div()
                     .flex()
@@ -148,8 +172,8 @@ impl Session {
     }
 
     fn failure_logs(&self, error: &ssh::Error) -> Vec<(IconName, String)> {
-        let status = self.status();
-        let history = if self.history.last() == Some(&status) {
+        let reason = self.failure_reason(error);
+        let history = if self.history.last() == Some(&reason) {
             &self.history[..self.history.len() - 1]
         } else {
             &self.history
@@ -166,16 +190,6 @@ impl Session {
                 (icon, entry.clone())
             })
             .collect();
-        let reason = match error {
-            ssh::Error::AddressResolution(cause) => {
-                self.text(tr!("connection_address_error", reason = cause.to_string()))
-            }
-            ssh::Error::Io(cause) => self.text(tr!(
-                "connection_transport_error",
-                reason = cause.to_string()
-            )),
-            _ => status,
-        };
         logs.push((IconName::CircleX, reason));
         if let ssh::Error::HostKeyChanged { saved, presented } = error {
             logs.push((

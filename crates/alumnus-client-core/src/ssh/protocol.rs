@@ -245,6 +245,17 @@ pub enum Error {
 }
 
 impl Error {
+    pub fn offers_legacy_rsa_host_key(&self) -> bool {
+        matches!(
+            self,
+            Self::Ssh(russh::Error::NoCommonAlgo {
+                kind: russh::AlgorithmKind::Key,
+                theirs,
+                ..
+            }) if theirs.iter().any(|algorithm| algorithm == "ssh-rsa")
+        )
+    }
+
     pub fn is_transport_failure(&self) -> bool {
         matches!(
             self,

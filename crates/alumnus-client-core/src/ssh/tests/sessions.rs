@@ -110,14 +110,17 @@ pub(super) async fn authenticates_each_jump_and_opens_a_shell_only_on_the_destin
             RouteHop {
                 target: outer,
                 proxy: Some(first_proxy),
+                legacy_rsa_host_key: None,
             },
             RouteHop {
                 target: inner,
                 proxy: None,
+                legacy_rsa_host_key: None,
             },
             RouteHop {
                 target,
                 proxy: Some(last_proxy),
+                legacy_rsa_host_key: None,
             },
         ],
         PtyOptions {
@@ -405,13 +408,111 @@ pub(super) async fn saved_key_exchange_preference_controls_negotiation() {
     }
 }
 
+#[tokio::test]
+pub(super) async fn legacy_rsa_host_keys_require_permission_for_the_host_and_still_verify() {
+    let store = Store::connect(SqliteConnectOptions::new().in_memory(true))
+        .await
+        .unwrap();
+    let socket = Arc::new(TcpListener::bind(("127.0.0.1", 0)).await.unwrap());
+    let target = Target {
+        host: "127.0.0.1".into(),
+        port: socket.local_addr().unwrap().port(),
+        username: "test-user".into(),
+    };
+    let algorithm = Algorithm::Rsa { hash: None };
+    let config = Arc::new(server::Config {
+        methods: [MethodKind::Password].as_slice().into(),
+        keys: vec![PrivateKey::random(&mut rand::rng(), algorithm.clone()).unwrap()],
+        preferred: Preferred {
+            key: Cow::Owned(vec![algorithm]),
+            ..Preferred::DEFAULT
+        },
+        ..Default::default()
+    });
+    let id = uuid::Uuid::new_v4();
+    let preference = compatibility::LegacyRsaHostKey::new("local", id, &target, None);
+    assert!(!preference.is_allowed(&store).await.unwrap());
+    let other_endpoint = Target {
+        port: target.port.saturating_sub(1),
+        ..target.clone()
+    };
+    let other_preference = compatibility::LegacyRsaHostKey::new("local", id, &other_endpoint, None);
+
+    for (enabled, setting, expected_to_connect) in [
+        (false, preference.clone(), false),
+        (true, other_preference, false),
+        (true, preference.clone(), true),
+        (false, preference.clone(), false),
+    ] {
+        setting.set_allowed(&store, enabled).await.unwrap();
+        let socket = socket.clone();
+        let config = config.clone();
+        let server = tokio::spawn(async move {
+            let (stream, _) = socket.accept().await?;
+            server::run_stream(
+                config,
+                stream,
+                EchoServer {
+                    accepted_client_key: None,
+                    interactive_round: 0,
+                    platform_probe: None,
+                    terminal_type: TerminalType::default(),
+                },
+            )
+            .await?
+            .await
+        });
+        let (_, mut events, cancel) = Sessions::default().spawn_hops(
+            store.clone(),
+            vec![RouteHop {
+                target: target.clone(),
+                proxy: None,
+                legacy_rsa_host_key: Some(setting),
+            }],
+            PtyOptions {
+                size: SIZE,
+                backspace: BackspaceMode::Default,
+                terminal_type: TerminalType::default(),
+                agent_forwarding_id: None,
+                environment: Vec::new(),
+                mosh: None,
+                sftp: false,
+                forwarding: None,
+                key_export: None,
+            },
+        );
+        if expected_to_connect {
+            let Event::ConfirmHost { key, answer } = next(&mut events).await else {
+                panic!("legacy host key must be verified before authentication");
+            };
+            assert_eq!(key.algorithm, "ssh-rsa");
+            answer.send(true).unwrap();
+            let Event::Authenticate { answer, .. } = next(&mut events).await else {
+                panic!("verified legacy host key must allow authentication");
+            };
+            answer.send(password("test-password")).ok().unwrap();
+            assert!(matches!(next(&mut events).await, Event::Connected { .. }));
+        } else {
+            assert!(matches!(
+                next(&mut events).await,
+                Event::Closed(Err(error)) if error.offers_legacy_rsa_host_key()
+            ));
+        }
+        drop(cancel);
+        let _ = remote_end(server).await;
+    }
+}
+
 #[test]
 pub(super) fn zero_disables_keepalives_and_positive_values_are_seconds() {
     let mut preferences = TerminalPreferences::default();
-    assert_eq!(transport_config(preferences).keepalive_interval, None);
+    assert_eq!(
+        transport_config(&preferences, false).keepalive_interval,
+        None
+    );
     preferences.keepalive_interval_secs = 42;
     assert_eq!(
-        transport_config(preferences).keepalive_interval,
+        transport_config(&preferences, false).keepalive_interval,
         Some(Duration::from_secs(42))
     );
 }

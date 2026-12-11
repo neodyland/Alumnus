@@ -9,6 +9,7 @@ pub struct Sessions {
 pub struct RouteHop {
     pub target: Target,
     pub proxy: Option<proxy::Proxy>,
+    pub legacy_rsa_host_key: Option<compatibility::LegacyRsaHostKey>,
 }
 
 impl Sessions {
@@ -72,6 +73,7 @@ impl Sessions {
             .map(|target| RouteHop {
                 target,
                 proxy: proxy.take(),
+                legacy_rsa_host_key: None,
             })
             .collect();
         self.spawn_hops(store, route, pty)
@@ -258,13 +260,25 @@ pub(super) async fn run(
             .await
             .map_err(Error::LoadPreferences)?
             .terminal;
-        let config = Arc::new(transport_config(preferences));
         let mut destination = None;
         let mut direct_address = None;
-        for (index, RouteHop { target, proxy }) in route.into_iter().enumerate() {
+        for (index, hop) in route.into_iter().enumerate() {
             if last != 0 {
                 deliver(events, Event::HopStarted(index)).await?;
             }
+            let RouteHop {
+                target,
+                proxy,
+                legacy_rsa_host_key,
+            } = hop;
+            let allow_legacy_rsa = match legacy_rsa_host_key {
+                Some(preference) if preference.matches_target(&target) => preference
+                    .is_allowed(&store)
+                    .await
+                    .map_err(Error::LoadPreferences)?,
+                _ => false,
+            };
+            let config = Arc::new(transport_config(&preferences, allow_legacy_rsa));
             let target = Arc::new(target);
             if let Some(proxy) = &proxy {
                 proxy.validate(&target)?;
@@ -305,7 +319,7 @@ pub(super) async fn run(
                     proxy.as_ref(),
                     &target,
                     stream,
-                    config.clone(),
+                    config,
                     verifier,
                     hint.clone(),
                 )
@@ -331,7 +345,7 @@ pub(super) async fn run(
                     proxy.as_ref(),
                     &target,
                     TcpStream::from_std(stream)?,
-                    config.clone(),
+                    config,
                     verifier,
                     hint.clone(),
                 )
@@ -579,7 +593,10 @@ pub(super) async fn open_socket(
     Ok(TcpStream::connect(addresses.as_slice()).await?)
 }
 
-pub(super) fn transport_config(preferences: TerminalPreferences) -> client::Config {
+pub(super) fn transport_config(
+    preferences: &TerminalPreferences,
+    allow_legacy_rsa: bool,
+) -> client::Config {
     let mut preferred = Preferred::DEFAULT;
     if !preferences.post_quantum_key_exchange {
         preferred
@@ -587,10 +604,12 @@ pub(super) fn transport_config(preferences: TerminalPreferences) -> client::Conf
             .to_mut()
             .retain(|algorithm| *algorithm != kex::MLKEM768X25519_SHA256);
     }
-    preferred
-        .key
-        .to_mut()
-        .retain(|key| !matches!(key, Algorithm::Rsa { hash: None }));
+    let legacy_rsa = Algorithm::Rsa { hash: None };
+    let keys = preferred.key.to_mut();
+    keys.retain(|key| key != &legacy_rsa);
+    if allow_legacy_rsa {
+        keys.push(legacy_rsa);
+    }
     client::Config {
         keepalive_interval: (preferences.keepalive_interval_secs != 0)
             .then(|| Duration::from_secs(u64::from(preferences.keepalive_interval_secs))),

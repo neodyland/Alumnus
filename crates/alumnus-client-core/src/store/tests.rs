@@ -206,6 +206,26 @@ async fn cloud_accounts_keep_their_own_settings_across_sign_in_and_sign_out() {
     let secrets = Arc::new(TestSecrets::default());
     let alice_scope =
         crate::credentials::identifier(&["https://work.example/", "password", "alice"]);
+    let host = crate::ssh::Target {
+        host: "router.example".into(),
+        port: 22,
+        username: "root".into(),
+    };
+    let profile = Uuid::new_v4();
+    let work_ssh = crate::ssh::compatibility::LegacyRsaHostKey::new(
+        &alice_scope,
+        profile,
+        &host,
+        Some(original.id),
+    );
+    let personal_ssh = crate::ssh::compatibility::LegacyRsaHostKey::new(
+        "personal",
+        profile,
+        &host,
+        Some(personal.id),
+    );
+    work_ssh.set_allowed(&store, true).await.unwrap();
+    personal_ssh.set_allowed(&store, true).await.unwrap();
     secrets
         .write("Alumnus private vault", &alice_scope, b"master-key")
         .unwrap();
@@ -213,6 +233,12 @@ async fn cloud_accounts_keep_their_own_settings_across_sign_in_and_sign_out() {
         .remove_cloud_connection_with_secrets(original.id, secrets.clone())
         .await
         .unwrap();
+    assert!(!work_ssh.is_allowed(&store).await.unwrap());
+    assert!(personal_ssh.is_allowed(&store).await.unwrap());
+    assert!(matches!(
+        work_ssh.set_allowed(&store, true).await,
+        Err(StoreError::MissingCloud)
+    ));
     assert!(matches!(
         secrets.read("Alumnus private vault", &alice_scope),
         Err(keyring::Error::NoEntry)

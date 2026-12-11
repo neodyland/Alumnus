@@ -234,7 +234,7 @@ impl Store {
         Ok(())
     }
 
-    pub(super) async fn read_cloud_preferences<'e>(
+    pub(crate) async fn read_cloud_preferences<'e>(
         executor: impl sqlx::SqliteExecutor<'e>,
     ) -> Result<CloudPreferences, StoreError> {
         let settings: Option<Json<CloudPreferences>> =
@@ -456,6 +456,10 @@ impl Store {
             }
         }
         sqlx::query("DELETE FROM cloud_ssh_secrets WHERE connection = ?")
+            .bind(id.to_string())
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM ssh_legacy_rsa_host_keys WHERE connection = ?")
             .bind(id.to_string())
             .execute(&mut *tx)
             .await?;

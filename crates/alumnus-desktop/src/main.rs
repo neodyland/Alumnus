@@ -1,6 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod appearance;
+mod device_data;
 mod hosts;
 mod keychain;
 mod logs;
@@ -95,41 +96,39 @@ fn attach_version_console() {
 }
 
 fn run() -> Result<(), Box<dyn Error>> {
-    let data_dir = match std::env::var_os("ALUMNUS_DATA_DIR") {
+    let root = match std::env::var_os("ALUMNUS_DATA_DIR") {
         Some(path) => PathBuf::from(path),
         None => ProjectDirs::from("", "Alumnus", "Alumnus")
             .ok_or("The local user data directory is unavailable")?
             .data_local_dir()
             .to_owned(),
     };
+    let device = device_data::DeviceData::open(root)?;
+    let data_dir = device.directory.clone();
+    if let Some(profile) = device.profile {
+        credentials::set_device_profile(profile);
+    }
     let _ = LOG_DIRECTORY.set(data_dir.clone());
-    let mut directory = std::fs::DirBuilder::new();
-    directory.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt as _;
-        directory.mode(0o700);
-    }
-    directory.create(&data_dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o700))?;
-    }
     logs::initialize(&data_dir);
     tracing::info!(version = env!("CARGO_PKG_VERSION"), "Alumnus started");
     let messages = NativeI18n::embedded(&CORPUS)?;
     let ssh = Sessions::default();
-    let (handle, shutdown, worker) = start_background_runtime(ssh.clone())?;
+    let (handle, shutdown) = start_background_runtime(ssh.clone())?;
+    let backend = Rc::new(RefCell::new(Some(shutdown)));
+    let closing_backend = backend.clone();
 
     let window_error = Rc::new(RefCell::new(None));
     let launch_error = window_error.clone();
+    let reset_error = window_error.clone();
+    let reset = device_data::ResetOnExit::default();
+    let reset_on_exit = reset.clone();
     gpui_platform::application()
         .with_assets(gpui_kit_assets::AllAssets)
         .run(move |cx| {
+            cx.set_global(reset_on_exit);
             gpui_component::init(cx);
             ui::init(cx);
-            shortcuts::install(&Default::default(), cx);
+            shortcuts::init(cx);
             gpui_component::set_locale(messages.locale());
             let bounds = Bounds::centered(None, size(px(1180.), px(760.)), cx);
             let options = WindowOptions {
@@ -153,8 +152,19 @@ fn run() -> Result<(), Box<dyn Error>> {
                 cx.quit();
                 return;
             }
-            cx.on_window_closed(|cx, _| {
+            cx.on_window_closed(move |cx, _| {
                 if cx.windows().is_empty() {
+                    // AppKit may terminate the process without returning from Application::run.
+                    if let Some(action) = reset.0.take() {
+                        stop_background_runtime(&closing_backend);
+                        if let Err(error) = reset_and_restart(&device, action) {
+                            let message = format!("Data reset failed: {error}");
+                            if cfg!(target_os = "macos") {
+                                logs::report_fatal(Some(&device.directory), &message);
+                            }
+                            reset_error.replace(Some(message));
+                        }
+                    }
                     cx.quit();
                 }
             })
@@ -162,15 +172,48 @@ fn run() -> Result<(), Box<dyn Error>> {
             cx.activate(true);
         });
 
-    let _ = shutdown.send(());
-    let _ = worker.join();
+    stop_background_runtime(&backend);
     if let Some(error) = window_error.take() {
         return Err(error.into());
     }
     Ok(())
 }
 
-type BackgroundRuntime = (runtime::Handle, oneshot::Sender<()>, thread::JoinHandle<()>);
+fn reset_and_restart(
+    device: &device_data::DeviceData,
+    action: device_data::DataReset,
+) -> Result<(), Box<dyn Error>> {
+    let executable = std::env::current_exe()?;
+    match action {
+        device_data::DataReset::SyncCache(connection) => {
+            let runtime = runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            runtime.block_on(async {
+                let store = alumnus_client_core::store::Store::open(
+                    &device.directory.join("alumnus.sqlite3"),
+                )
+                .await?;
+                store.reset_cloud_cache(connection).await
+            })?;
+        }
+        device_data::DataReset::Device => device.reset()?,
+    }
+    std::process::Command::new(executable)
+        .args(std::env::args_os().skip(1))
+        .spawn()?;
+    Ok(())
+}
+
+type BackendShutdown = (oneshot::Sender<()>, thread::JoinHandle<()>);
+type BackgroundRuntime = (runtime::Handle, BackendShutdown);
+
+fn stop_background_runtime(backend: &RefCell<Option<BackendShutdown>>) {
+    if let Some((shutdown, worker)) = backend.take() {
+        let _ = shutdown.send(());
+        let _ = worker.join();
+    }
+}
 
 fn start_background_runtime(ssh: Sessions) -> Result<BackgroundRuntime, Box<dyn Error>> {
     let (ready, get_handle) = mpsc::sync_channel(1);
@@ -194,7 +237,7 @@ fn start_background_runtime(ssh: Sessions) -> Result<BackgroundRuntime, Box<dyn 
                 runtime.shutdown_timeout(std::time::Duration::from_secs(2));
             }
         })?;
-    Ok((get_handle.recv()??, shutdown, worker))
+    Ok((get_handle.recv()??, (shutdown, worker)))
 }
 
 #[cfg(target_os = "linux")]

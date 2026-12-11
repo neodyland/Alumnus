@@ -22,7 +22,10 @@ if [[ -n $identity && -z $notary_profile || -z $identity && -n $notary_profile ]
     exit 2
 fi
 
-lipo -verify_arch arm64 "$binary"
+if [[ " $(lipo -archs "$binary") " != *" arm64 "* ]]; then
+    printf 'The binary must contain an arm64 slice.\n' >&2
+    exit 1
+fi
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 work_dir=$(mktemp -d "${TMPDIR:-/tmp}/alumnus-macos.XXXXXXXX")
 trap 'python3 -c "import shutil, sys; shutil.rmtree(sys.argv[1])" "$work_dir"' EXIT

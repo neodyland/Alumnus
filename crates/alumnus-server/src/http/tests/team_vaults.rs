@@ -2,6 +2,191 @@ use super::*;
 
 #[sqlx::test]
 #[ignore = "requires a PostgreSQL DATABASE_URL"]
+async fn archived_teams_are_visible_only_to_the_owner_and_restore_existing_access(pool: PgPool) {
+    let fixture = setup(pool, std::convert::identity).await;
+    let owner = token(&fixture.key, "owner", AUDIENCE);
+    let editor = token(&fixture.key, "editor", AUDIENCE);
+    let departing = token(&fixture.key, "departing", AUDIENCE);
+    let invitee = token(&fixture.key, "invitee", AUDIENCE);
+    let team = fixture
+        .api
+        .create_team(&owner, "Operations".into())
+        .await
+        .unwrap();
+    let invite = fixture
+        .api
+        .invite(&owner, team.id, VaultRole::Editor)
+        .await
+        .unwrap();
+    fixture
+        .api
+        .join_team(&editor, invite.as_str())
+        .await
+        .unwrap();
+    let departure_invite = fixture
+        .api
+        .invite(&owner, team.id, VaultRole::Viewer)
+        .await
+        .unwrap();
+    fixture
+        .api
+        .join_team(&departing, departure_invite.as_str())
+        .await
+        .unwrap();
+    let pending_invite = fixture
+        .api
+        .invite(&owner, team.id, VaultRole::Viewer)
+        .await
+        .unwrap();
+
+    let team_api = fixture.api.in_team(team.id);
+    let snapshot = team_api.snapshot(&owner).await.unwrap();
+    let record = Document::SnippetPackage {
+        id: Uuid::new_v4(),
+        name: "Operations snippets".into(),
+    };
+    let mutation = Mutation::put(record);
+    let operation = Operation {
+        id: Uuid::new_v4(),
+        cursor: snapshot.cursor,
+        base_revision: None,
+        mutation: mutation.clone(),
+    };
+    team_api.apply(&editor, &operation).await.unwrap();
+    assert_eq!(
+        fixture
+            .api
+            .set_vault_archived(&editor, team.id, true)
+            .await
+            .unwrap_err()
+            .code(),
+        Some(ErrorCode::Forbidden)
+    );
+
+    let archived = fixture
+        .api
+        .set_vault_archived(&owner, team.id, true)
+        .await
+        .unwrap();
+    assert!(archived.archived);
+    assert!(fixture.api.teams(&owner).await.unwrap().is_empty());
+    assert!(fixture.api.teams(&editor).await.unwrap().is_empty());
+    assert_eq!(
+        fixture.api.teams_with_archives(&owner).await.unwrap(),
+        vec![archived]
+    );
+    assert!(
+        fixture
+            .api
+            .teams_with_archives(&editor)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        team_api.snapshot(&editor).await.unwrap_err().code(),
+        Some(ErrorCode::Forbidden)
+    );
+    assert_eq!(
+        fixture
+            .api
+            .set_vault_archived(&editor, team.id, false)
+            .await
+            .unwrap_err()
+            .code(),
+        Some(ErrorCode::Forbidden)
+    );
+    assert_eq!(
+        fixture
+            .api
+            .invite(&owner, team.id, VaultRole::Editor)
+            .await
+            .unwrap_err()
+            .code(),
+        Some(ErrorCode::Forbidden)
+    );
+    assert_eq!(
+        fixture
+            .api
+            .join_team(&invitee, pending_invite.as_str())
+            .await
+            .unwrap_err()
+            .code(),
+        Some(ErrorCode::InvalidInvitation)
+    );
+    let departing_id = fixture
+        .api
+        .vault_members(&owner, team.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|member| member.subject == "departing")
+        .unwrap()
+        .id;
+    assert_eq!(
+        fixture
+            .api
+            .set_vault_member_role(&owner, team.id, departing_id, VaultRole::Editor)
+            .await
+            .unwrap_err()
+            .code(),
+        Some(ErrorCode::Forbidden),
+    );
+    assert_eq!(
+        fixture
+            .api
+            .remove_vault_member(&editor, team.id, departing_id)
+            .await
+            .unwrap_err()
+            .code(),
+        Some(ErrorCode::Forbidden),
+    );
+    fixture
+        .api
+        .remove_vault_member(&owner, team.id, departing_id)
+        .await
+        .unwrap();
+
+    let archive = team_api.snapshot(&owner).await.unwrap();
+    assert_eq!(archive.records[0].mutation, mutation);
+    let edit = Operation {
+        id: Uuid::new_v4(),
+        cursor: archive.cursor,
+        base_revision: Some(archive.records[0].revision),
+        mutation: Mutation::Delete {
+            key: mutation.key(),
+        },
+    };
+    assert_eq!(
+        team_api.apply(&owner, &edit).await.unwrap_err().code(),
+        Some(ErrorCode::Forbidden)
+    );
+
+    assert_eq!(
+        fixture
+            .api
+            .set_vault_archived(&owner, team.id, false)
+            .await
+            .unwrap(),
+        team
+    );
+    assert_eq!(
+        fixture.api.teams(&editor).await.unwrap()[0].role,
+        VaultRole::Editor
+    );
+    assert_eq!(
+        team_api.snapshot(&editor).await.unwrap().records[0].mutation,
+        mutation
+    );
+    assert_eq!(
+        team_api.snapshot(&departing).await.unwrap_err().code(),
+        Some(ErrorCode::Forbidden)
+    );
+    team_api.apply(&editor, &edit).await.unwrap();
+}
+
+#[sqlx::test]
+#[ignore = "requires a PostgreSQL DATABASE_URL"]
 pub(super) async fn forwarding_rules_sync_between_devices_in_personal_and_team_vaults(
     pool: PgPool,
 ) {
@@ -114,6 +299,7 @@ pub(super) async fn moving_saved_snippet_packages_between_vaults_preserves_their
         id: Uuid::new_v4(),
         name: "Check status".into(),
         script: "echo status".into(),
+        inputs: Vec::new(),
         package_id,
         targets: Vec::new(),
     };
@@ -340,6 +526,7 @@ pub(super) async fn team_vaults_isolate_records_and_enforce_invitation_roles(poo
         id: Uuid::new_v4(),
         name: "Check status".into(),
         script: "echo team snippet payload".into(),
+        inputs: Vec::new(),
         package_id: Some(package.key().id),
         targets: Vec::new(),
     };

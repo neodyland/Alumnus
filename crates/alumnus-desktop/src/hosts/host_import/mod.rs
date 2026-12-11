@@ -1,8 +1,8 @@
 use std::rc::Rc;
 
 use alumnus_client_core::{
-    credentials::{self, ProfileCredentials},
-    host_import::{self, Format, Mode, Plan, Preview, Reconciled},
+    credentials::ProfileCredentials,
+    host_import::{self, CredentialWrite, Format, Mode, Plan, Preview, Reconciled},
     keychain::{KeyEntry, KeyUpdate},
     replica,
     termius::{self, LocalKey, Skipped},
@@ -22,7 +22,6 @@ use gpui_kit_assets::IconName;
 use mf2::{Message, native::NativeI18n};
 use tokio::runtime::Handle;
 use uuid::Uuid;
-use zeroize::Zeroizing;
 
 use super::{Hosts, Library, Scope, Workspace, cloud_panel::ReplicaView, host_export::ExportPanel};
 use crate::{
@@ -126,13 +125,6 @@ impl Matched {
     fn replaced(&self) -> usize {
         self.reconciled.remap.len() + self.duplicate_keys()
     }
-}
-
-/// A credential ready to save: the profile's credential association and its secrets.
-struct CredentialWrite {
-    association: String,
-    password: Option<Zeroizing<String>>,
-    key: Option<usize>,
 }
 
 pub(super) struct ImportPage {
@@ -421,13 +413,19 @@ impl ImportPage {
                 } else {
                     Some(hosts.cloud.replica(library)?.clone())
                 };
-                let scope = hosts.credential_scope(library);
+                let scope = hosts.credential_scope(library)?;
                 let vault = hosts.keychain.read(cx).vault();
                 let label = library.label(hosts);
-                let matched = Matched::new(source, mode, library, hosts, cx);
+                let mut matched = Matched::new(source, mode, library, hosts, cx);
+                let (writes, unassociated) = source.plan.prepare_credentials(
+                    &mut matched.reconciled,
+                    hosts.library_documents(library),
+                    &scope,
+                    matches!(library, Library::Team(..)),
+                );
                 hosts.pending = true;
                 cx.notify();
-                Some((store, replica, scope, vault, label, matched))
+                Some((store, replica, vault, label, matched, writes, unassociated))
             })
             .ok()
             .flatten()
@@ -436,15 +434,13 @@ impl ImportPage {
             cx.notify();
             return;
         };
-        let (store, replica, scope, vault, destination, matched) = target;
+        let (store, replica, vault, destination, matched, writes, unassociated) = target;
         let Matched { reconciled, keys } = matched;
         let reused = match mode {
             Mode::Add => vec![None; keys.len()],
             Mode::Replace => keys,
         };
         let keys = key_updates(&source.plan, &reused, &fallback_label);
-        let writes = credential_writes(&source.plan, &reconciled, scope.as_deref());
-        let unassociated = source.plan.credentials.len() - writes.len();
         let reused_keys = reused.iter().flatten().count();
         let counts = self.text(tr!(
             "import_result",
@@ -493,18 +489,13 @@ impl ImportPage {
             };
             let mut failed_credentials = unassociated;
             for write in writes {
-                let value = ProfileCredentials {
-                    password: write.password,
-                    key: write.key.and_then(|index| {
-                        reused[index].or_else(|| Some(imported.get(index)?.as_ref()?.id))
-                    }),
-                    host_fingerprint: None,
-                };
-                if value.password.is_none() && value.key.is_none()
-                    || value
-                        .save_for_connection(&store, connection, write.association)
-                        .await
-                        .is_err()
+                let key = write.key.and_then(|index| {
+                    reused
+                        .get(index)?
+                        .or_else(|| Some(imported.get(index)?.as_ref()?.id))
+                });
+                if !write.matches_destination(&view.documents)
+                    || !save_credentials(&store, connection, write, key).await
                 {
                     failed_credentials += 1;
                 }
@@ -1027,42 +1018,44 @@ fn key_updates(
         .collect()
 }
 
-/// Credentials for the planned profiles, keyed the way the host editor keys them, under the id of
-/// the existing profile when the import updates one. Credentials whose profile has no association
-/// in the destination are left out.
-fn credential_writes(
-    plan: &Plan,
-    reconciled: &Reconciled,
-    scope: Option<&str>,
-) -> Vec<CredentialWrite> {
-    let Some(scope) = scope else {
-        return Vec::new();
+async fn save_credentials(
+    store: &alumnus_client_core::store::Store,
+    connection: Option<Uuid>,
+    write: CredentialWrite,
+    key: Option<Uuid>,
+) -> bool {
+    if write.username.is_none() && write.password.is_none() && key.is_none() {
+        return false;
+    }
+    let association = write.association.clone();
+    let Ok(Ok(saved)) =
+        tokio::task::spawn_blocking(move || ProfileCredentials::load(&association)).await
+    else {
+        return false;
     };
-    let changes = &reconciled.changes;
-    let documents: Vec<_> = changes
-        .added
-        .iter()
-        .chain(changes.updated.iter().map(|update| &update.document))
-        .cloned()
-        .collect();
-    plan.credentials
-        .iter()
-        .filter_map(|credential| {
-            let profile = reconciled
-                .remap
-                .get(&credential.profile)
-                .unwrap_or(&credential.profile);
-            let document = documents
-                .iter()
-                .find(|document| document.key().id == *profile)?;
-            let (id, target) = credentials::profile_target_in(document, &documents)?;
-            Some(CredentialWrite {
-                association: credentials::profile_id(scope, id, &target),
-                password: credential.password.clone(),
-                key: credential.key,
-            })
-        })
-        .collect()
+    let mut value = saved.unwrap_or_default();
+    if write.username.as_deref().is_some_and(|username| {
+        username != value.username.as_deref().unwrap_or(&write.target.username)
+    }) {
+        value.password = None;
+        value.key = None;
+    }
+    value.username = write.username.or(value.username);
+    value.password = write.password.or(value.password);
+    value.key = key.or(value.key);
+    if value.host_fingerprint.is_none() {
+        let Ok(saved) = store
+            .saved_host_key(&write.target.host, write.target.port)
+            .await
+        else {
+            return false;
+        };
+        value.host_fingerprint = saved.map(|host_key| host_key.fingerprint);
+    }
+    value
+        .save_for_connection(store, connection, write.association)
+        .await
+        .is_ok()
 }
 
 impl Render for ImportPage {

@@ -2,7 +2,7 @@ use std::time::{Duration, Instant};
 
 use alumnus_client_core::ssh::{self, AuthNotice, Event, MethodKind};
 use gpui::{AppContext as _, Context, Window};
-use gpui_component::input::InputState;
+use gpui_component::{WindowExt as _, input::InputState};
 
 use crate::tr;
 
@@ -77,6 +77,11 @@ impl Session {
             } => {
                 self.progress.authenticate();
                 let more_required = matches!(notice, Some(AuthNotice::MoreRequired));
+                if matches!(notice, Some(AuthNotice::CredentialsHostChanged))
+                    && let Some(team) = self.team_credentials.get_mut(&self.active_hop)
+                {
+                    team.authentication = None;
+                }
                 if !more_required {
                     self.pin_after_connect = None;
                     if self.last_method == Some(MethodKind::Password) {
@@ -147,6 +152,7 @@ impl Session {
                     instructions,
                     fields,
                     answer: Answer::Interactive(answer),
+                    _submit: None,
                 })
             }
             Event::Connected { host_fingerprint } => {
@@ -267,6 +273,7 @@ impl Session {
                 if result.is_err() {
                     self.progress.fail();
                 }
+                self.cancel_startup_prompt(window, cx);
                 self.reset_connection_state(cx);
                 self.retry_after_close(&result, window, cx);
                 Phase::Closed(result)
@@ -287,7 +294,8 @@ impl Session {
         if self.history.last() != Some(&status) {
             self.history.push(status);
         }
-        if self.active {
+        if self.active && (!matches!(self.phase, Phase::Closed(_)) || !window.has_active_dialog(cx))
+        {
             self.focus_current(window, cx);
         }
     }

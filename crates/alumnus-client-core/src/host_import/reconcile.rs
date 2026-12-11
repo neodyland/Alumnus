@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use alumnus_sync_protocol::Document;
 use uuid::Uuid;
 
-use crate::{ssh::DEFAULT_PORT, store::canonical_host};
+use crate::{credentials::profile_target_in, store::canonical_host};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Mode {
@@ -54,7 +54,10 @@ enum Identity {
         username: String,
     },
     Group(Vec<String>),
-    Snippet(String),
+    Snippet {
+        package: Option<String>,
+        name: String,
+    },
     Package(String),
 }
 
@@ -71,27 +74,38 @@ fn identities(documents: &[Document]) -> impl Iterator<Item = (Identity, &Docume
             _ => None,
         })
         .collect();
+    let packages: HashMap<Uuid, &str> = documents
+        .iter()
+        .filter_map(|document| match document {
+            Document::SnippetPackage { id, name } => Some((*id, name.trim())),
+            _ => None,
+        })
+        .collect();
     documents.iter().filter_map(move |document| {
         let identity = match document {
-            Document::Profile {
-                host,
-                port,
-                username,
-                ..
-            } => {
-                let address = host.trim();
+            Document::Profile { .. } => {
+                let (_, target) = profile_target_in(document, documents)?;
+                let address = target.host.trim();
                 let address = address
                     .strip_prefix('[')
                     .and_then(|address| address.strip_suffix(']'))
                     .unwrap_or(address);
                 Identity::Host {
                     address: canonical_host(address),
-                    port: port.unwrap_or(DEFAULT_PORT),
-                    username: username.trim().to_owned(),
+                    port: target.port,
+                    username: target.username.trim().to_owned(),
                 }
             }
             Document::Group { id, .. } => Identity::Group(group_path(&names, *id)?),
-            Document::Snippet { name, .. } => Identity::Snippet(name.trim().to_owned()),
+            Document::Snippet {
+                name, package_id, ..
+            } => Identity::Snippet {
+                package: match package_id {
+                    Some(id) => Some(packages.get(id)?.to_string()),
+                    None => None,
+                },
+                name: name.trim().to_owned(),
+            },
             Document::SnippetPackage { name, .. } => Identity::Package(name.trim().to_owned()),
             _ => return None,
         };
@@ -155,11 +169,20 @@ pub fn reconcile(imported: &[Document], existing: &[Document], mode: Mode) -> Re
         }
     }
     let remap = |id: Uuid| Some(*reconciled.remap.get(&id).unwrap_or(&id));
+    let mut destination_groups: Vec<_> = existing
+        .iter()
+        .filter(|document| matches!(document, Document::Group { .. }))
+        .cloned()
+        .collect();
     for document in imported {
         let Some(&existing) = replaced.get(&document.key().id) else {
-            let mut document = document.clone();
-            super::map_references(&mut document, remap);
-            reconciled.changes.added.push(document);
+            let mut added = document.clone();
+            super::map_references(&mut added, remap);
+            if matches!(added, Document::Group { .. }) {
+                destination_groups.push(added.clone());
+            }
+            preserve_port(document, imported, &mut added, &destination_groups);
+            reconciled.changes.added.push(added);
             continue;
         };
         let mut updated = existing.clone();
@@ -193,18 +216,39 @@ pub fn reconcile(imported: &[Document], existing: &[Document], mode: Mode) -> Re
                 }
             }
             (
-                Document::Snippet { script, .. },
+                Document::Snippet { script, inputs, .. },
                 Document::Snippet {
                     script: existing_script,
+                    inputs: existing_inputs,
                     ..
                 },
-            ) => existing_script.clone_from(script),
+            ) => {
+                existing_script.clone_from(script);
+                existing_inputs.clone_from(inputs);
+            }
             _ => continue,
         }
+        preserve_port(document, imported, &mut updated, &destination_groups);
         reconciled.changes.updated.push(Update {
             expected: existing.clone(),
             document: updated,
         });
     }
     reconciled
+}
+
+fn preserve_port(
+    source: &Document,
+    imported: &[Document],
+    destination: &mut Document,
+    groups: &[Document],
+) {
+    // Reusing a group must not redirect an imported host to another endpoint.
+    if let Some((_, source)) = profile_target_in(source, imported)
+        && let Some((_, target)) = profile_target_in(destination, groups)
+        && source.port != target.port
+        && let Document::Profile { port, .. } = destination
+    {
+        *port = Some(source.port);
+    }
 }

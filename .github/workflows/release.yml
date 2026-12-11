@@ -4,6 +4,7 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -28,6 +29,10 @@ jobs:
           set -euo pipefail
           version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
           mode="$(bash packaging/release-mode.sh "$version" "$GITHUB_REF" "${UNSIGNED_TAG:-}")"
+          if [[ "$mode" != "signed" && "$mode" != "preview" ]]; then
+            printf 'Release workflow must be run on a v* tag (got %s).\n' "$GITHUB_REF" >&2
+            exit 1
+          fi
           printf 'version=%s\nmode=%s\n' "$version" "$mode" >> "$GITHUB_OUTPUT"
 
   desktop:

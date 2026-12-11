@@ -60,6 +60,7 @@ fn secrets() -> Secrets {
         }],
         credentials: vec![Credential {
             profile: Uuid::from_u128(2),
+            username: None,
             password: Some(Zeroizing::new("hunter2".into())),
             key: Some(Uuid::from_u128(7)),
         }],
@@ -102,6 +103,33 @@ fn a_backup_without_secrets_reads_back_its_documents() {
     assert_eq!(backup.documents, export.documents);
     assert!(!backup.has_secrets());
     assert!(matches!(backup.open("anything"), Ok(None)));
+}
+
+#[test]
+fn exports_reject_files_the_importer_cannot_restore() {
+    let too_many = super::Export {
+        documents: (1..=alumnus_sync_protocol::MAX_VAULT_RECORDS + 1)
+            .map(|index| Document::SnippetPackage {
+                id: Uuid::from_u128(index as u128),
+                name: format!("Package {index}"),
+            })
+            .collect(),
+        not_exported: 0,
+    };
+    assert!(matches!(
+        encode("Local", SystemTime::UNIX_EPOCH, &too_many, None),
+        Err(Error::TooManyRecords)
+    ));
+    let too_large = "x".repeat(super::MAX_FILE_BYTES);
+    assert!(matches!(
+        encode(
+            &too_large,
+            SystemTime::UNIX_EPOCH,
+            &export(&library()),
+            None
+        ),
+        Err(Error::FileTooLarge)
+    ));
 }
 
 #[test]
@@ -261,6 +289,7 @@ mod importing {
                 parent_id: Some(id(1)),
                 settings: GroupSettings {
                     jump_hosts: Some(vec![id(4)]),
+                    startup_snippet: Some(id(6)),
                     ..Default::default()
                 },
             },
@@ -274,6 +303,7 @@ mod importing {
                 id: id(6),
                 name: "uptime".into(),
                 script: "uptime".into(),
+                inputs: Vec::new(),
                 package_id: Some(id(5)),
                 targets: vec![id(3), id(4)],
             },
@@ -427,16 +457,19 @@ mod importing {
             credentials: vec![
                 Credential {
                     profile: id(3),
+                    username: Some("personal-operator".into()),
                     password: Some(Zeroizing::new("hunter2".into())),
                     key: Some(id(70)),
                 },
                 Credential {
                     profile: id(99),
+                    username: None,
                     password: Some(Zeroizing::new("orphan".into())),
                     key: None,
                 },
                 Credential {
                     profile: id(4),
+                    username: None,
                     password: None,
                     key: Some(id(71)),
                 },
@@ -447,14 +480,16 @@ mod importing {
 
         let plan = plan(backup, opened).unwrap();
 
-        let a = plan
+        let profile = plan
             .preview
             .documents()
             .iter()
             .find(|document| name(document) == "a.example")
-            .unwrap()
-            .key()
-            .id;
+            .unwrap();
+        assert!(
+            matches!(profile, Document::Profile { username, .. } if username == "personal-operator")
+        );
+        let a = profile.key().id;
         assert_eq!(
             plan.credentials
                 .iter()

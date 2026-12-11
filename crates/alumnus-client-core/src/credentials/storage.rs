@@ -6,13 +6,23 @@ pub(super) static PROFILE_WRITES: Mutex<()> = Mutex::new(());
 
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct ProfileCredentials {
+    pub username: Option<String>,
     pub password: Option<Zeroizing<String>>,
     pub key: Option<Uuid>,
     pub host_fingerprint: Option<String>,
 }
 
+pub(super) fn team_login_username<'a>(
+    profile: Option<&'a ProfileCredentials>,
+    linked_username: Option<&'a str>,
+) -> Option<&'a str> {
+    linked_username.or_else(|| profile?.username.as_deref())
+}
+
 #[derive(Serialize, Deserialize)]
 pub(super) struct ProfileRecord<P> {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) username: Option<String>,
     pub(super) password: Option<P>,
     pub(super) key: Option<Uuid>,
     pub(super) host_fingerprint: Option<String>,
@@ -42,6 +52,7 @@ impl ProfileCredentials {
         };
         let record: ProfileRecord<Zeroizing<String>> = serde_json::from_str(&raw)?;
         Ok(Some(Self {
+            username: record.username,
             password: record.password,
             key: record.key,
             host_fingerprint: record.host_fingerprint,
@@ -69,10 +80,11 @@ impl ProfileCredentials {
     }
 
     pub(super) fn write(&self, id: &str) -> bool {
-        if self.password.is_none() && self.key.is_none() {
+        if self.username.is_none() && self.password.is_none() && self.key.is_none() {
             return forget(PROFILE_CREDENTIALS, id).is_ok();
         }
         let record = ProfileRecord {
+            username: self.username.clone(),
             password: self.password.as_deref().map(String::as_str),
             key: self.key,
             host_fingerprint: self.host_fingerprint.as_deref().map(str::to_owned),
@@ -164,17 +176,30 @@ pub fn get_optional(category: &str, id: &str) -> keyring::Result<Option<Zeroizin
 }
 
 pub fn get(category: &str, id: &str) -> keyring::Result<Zeroizing<String>> {
-    Entry::new(category, id)?.get_password().map(Zeroizing::new)
+    entry(category, id)?.get_password().map(Zeroizing::new)
 }
 
 pub fn set(category: &str, id: &str, value: &str) -> keyring::Result<()> {
-    Entry::new(category, id)?.set_password(value)
+    entry(category, id)?.set_password(value)
 }
 
 pub fn forget(category: &str, id: &str) -> keyring::Result<()> {
-    match Entry::new(category, id)?.delete_credential() {
+    match entry(category, id)?.delete_credential() {
         Err(keyring::Error::NoEntry) => Ok(()),
         result => result,
+    }
+}
+
+static DEVICE_PROFILE: std::sync::OnceLock<Uuid> = std::sync::OnceLock::new();
+
+pub fn set_device_profile(profile: Uuid) {
+    let _ = DEVICE_PROFILE.set(profile);
+}
+
+fn entry(category: &str, id: &str) -> keyring::Result<Entry> {
+    match DEVICE_PROFILE.get() {
+        Some(profile) => Entry::new(category, &format!("{profile}/{id}")),
+        None => Entry::new(category, id),
     }
 }
 
@@ -188,11 +213,11 @@ pub struct SystemSecretStore;
 
 impl SecretStore for SystemSecretStore {
     fn read(&self, category: &str, id: &str) -> keyring::Result<Zeroizing<Vec<u8>>> {
-        Entry::new(category, id)?.get_secret().map(Zeroizing::new)
+        entry(category, id)?.get_secret().map(Zeroizing::new)
     }
 
     fn write(&self, category: &str, id: &str, value: &[u8]) -> keyring::Result<()> {
-        Entry::new(category, id)?.set_secret(value)
+        entry(category, id)?.set_secret(value)
     }
 
     fn remove(&self, category: &str, id: &str) -> keyring::Result<()> {

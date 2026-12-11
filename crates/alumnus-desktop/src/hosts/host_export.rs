@@ -3,7 +3,6 @@ use std::{collections::HashSet, path::PathBuf, rc::Rc, time::SystemTime};
 use alumnus_client_core::{
     backup::{self, Secrets},
     credentials::{self, ProfileCredentials},
-    keychain::Vault,
 };
 use alumnus_sync_protocol::Document;
 use gpui::{ClipboardItem, Div, Entity, WeakEntity, Window, div, prelude::*, px};
@@ -21,6 +20,7 @@ use zeroize::Zeroizing;
 
 use super::{Hosts, Library};
 use crate::{
+    keychain::KeySources,
     tr,
     ui::{
         self, ERROR, MUTED, SUCCESS, TEXT_SM,
@@ -57,7 +57,7 @@ struct Job {
 struct SecretSource {
     passphrase: Zeroizing<String>,
     scope: Option<String>,
-    vault: Option<Vault>,
+    keys: KeySources,
 }
 
 pub(super) struct ExportPanel {
@@ -226,7 +226,7 @@ impl ExportPanel {
             }
         }
         let library = self.library;
-        let Some((label, documents, scope, vault)) = self
+        let Some((label, documents, scope, keys)) = self
             .hosts
             .update(cx, |hosts, cx| {
                 hosts.cloud.can_read(library).then(|| {
@@ -234,7 +234,7 @@ impl ExportPanel {
                         library.label(hosts),
                         hosts.library_documents(library).to_vec(),
                         hosts.credential_scope(library),
-                        hosts.keychain.read(cx).vault(),
+                        hosts.keychain.read(cx).key_sources(),
                     )
                 })
             })
@@ -267,7 +267,7 @@ impl ExportPanel {
                 let secrets = panel.include_secrets.then(|| SecretSource {
                     passphrase: Zeroizing::new(panel.passphrase.read(cx).value().to_string()),
                     scope,
-                    vault,
+                    keys,
                 });
                 panel.clear_passphrases(window, cx);
                 Some(Job {
@@ -295,7 +295,13 @@ impl ExportPanel {
                             path: shown,
                         })
                     }
-                    Err(_) => panel.error = Some(panel.text(tr!("export_failed"))),
+                    Err(error) => {
+                        panel.error = Some(panel.text(match error {
+                            backup::Error::FileTooLarge => tr!("export_file_large"),
+                            backup::Error::TooManyRecords => tr!("export_too_many_records"),
+                            _ => tr!("export_failed"),
+                        }));
+                    }
                 }
                 cx.notify();
             });
@@ -376,7 +382,7 @@ async fn write(job: Job) -> Result<Summary, backup::Error> {
     let secrets = match job.secrets {
         Some(source) => {
             let (secrets, unreadable) =
-                read_secrets(&export.documents, source.scope, source.vault).await;
+                read_secrets(&export.documents, source.scope, source.keys).await;
             summary.keys = secrets.keys.len();
             summary.credentials = secrets.credentials.len();
             summary.unreadable_secrets = unreadable;
@@ -403,7 +409,7 @@ async fn write(job: Job) -> Result<Summary, backup::Error> {
 async fn read_secrets(
     documents: &[Document],
     scope: Option<String>,
-    vault: Option<Vault>,
+    sources: KeySources,
 ) -> (Secrets, usize) {
     let Some(scope) = scope else {
         return (Secrets::default(), 0);
@@ -431,7 +437,9 @@ async fn read_secrets(
     let mut key_ids = Vec::new();
     for (profile, result) in loaded {
         match result {
-            Ok(Some(value)) if value.password.is_some() || value.key.is_some() => {
+            Ok(Some(value))
+                if value.username.is_some() || value.password.is_some() || value.key.is_some() =>
+            {
                 if let Some(key) = value.key
                     && !key_ids.contains(&key)
                 {
@@ -439,6 +447,7 @@ async fn read_secrets(
                 }
                 credentials.push(backup::Credential {
                     profile,
+                    username: value.username,
                     password: value.password,
                     key: value.key,
                 });
@@ -449,12 +458,8 @@ async fn read_secrets(
     }
     let mut keys = Vec::new();
     for id in key_ids {
-        let material = match &vault {
-            Some(vault) => vault.named_material(id).await.ok(),
-            None => None,
-        };
-        match material {
-            Some((entry, material)) if !entry.is_windows_hello() => keys.push(backup::Key {
+        match sources.material(id).await {
+            Ok((entry, material)) if !entry.is_windows_hello() => keys.push(backup::Key {
                 id,
                 label: entry.label,
                 secret: material.secret,
@@ -469,7 +474,9 @@ async fn read_secrets(
             credential.key = None;
         }
     }
-    credentials.retain(|credential| credential.password.is_some() || credential.key.is_some());
+    credentials.retain(|credential| {
+        credential.username.is_some() || credential.password.is_some() || credential.key.is_some()
+    });
     (Secrets { keys, credentials }, unreadable)
 }
 

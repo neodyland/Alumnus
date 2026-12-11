@@ -723,6 +723,10 @@ pub(super) async fn terminal_io(
         while let Some(command) = commands.recv().await {
             match command {
                 Command::Input(bytes) => writer.data_bytes(bytes).await?,
+                Command::InputWithReceipt { bytes, written } => {
+                    writer.data_bytes(bytes).await?;
+                    let _ = written.send(());
+                }
                 Command::Resize(size) => {
                     writer
                         .window_change(

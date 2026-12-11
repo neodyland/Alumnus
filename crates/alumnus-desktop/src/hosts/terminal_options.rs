@@ -95,8 +95,9 @@ impl Hosts {
             .borrow_mut()
             .offset(expanded, window, cx);
         let enabled = writable && !self.pending && self.delete.is_none() && !self.moving_storage;
-        let row_enabled = |pinned| enabled && (pinned || expanded);
-        let row_offset = |pinned| if pinned { Some(0.) } else { offset };
+        let show_all = editor.group.is_some();
+        let row_enabled = |pinned| enabled && (show_all || pinned || expanded);
+        let row_offset = |pinned| if show_all || pinned { Some(0.) } else { offset };
         let disclosure = if expanded {
             self.text(tr!("hide_terminal_options"))
         } else {
@@ -113,23 +114,26 @@ impl Hosts {
         let chain_pinned = self.has_non_default_chain(editor, inherited_chain);
         let encoding_pinned = encoding != default_encoding || encoding != inherited_encoding;
         let theme_pinned = theme != default_theme || theme != inherited_theme;
+        let connection = &editor.connection;
         let profile = editor.profile.as_ref();
         let forwarding = profile.map(|profile| &profile.agent_forwarding);
         let forwarding_pinned = forwarding.is_some_and(|field| field.show_collapsed());
-        let startup_pinned = profile.is_some_and(|profile| profile.startup_snippet.is_some());
-        let proxy_pinned = profile.is_some_and(|profile| profile.proxy.saved.is_some());
+        let startup_pinned = connection
+            .startup_snippet
+            .or(defaults.startup_snippet)
+            .is_some();
+        let proxy_pinned = connection.proxy.saved.is_some() || defaults.proxy.is_some();
         let environment_pinned =
-            profile.is_some_and(|profile| !profile.environment.saved.is_empty());
-        let mosh_pinned = profile.is_some_and(|profile| profile.mosh.enabled);
+            !connection.environment.saved.is_empty() || !defaults.environment.is_empty();
+        let mosh_pinned = connection.mosh.enabled.is_some() || defaults.mosh == Some(true);
         let has_more = !(chain_pinned
             && encoding_pinned
             && theme_pinned
-            && (profile.is_none()
-                || forwarding_pinned
-                    && startup_pinned
-                    && proxy_pinned
-                    && environment_pinned
-                    && mosh_pinned));
+            && (profile.is_none() || forwarding_pinned)
+            && startup_pinned
+            && proxy_pinned
+            && environment_pinned
+            && mosh_pinned);
         div()
             .flex()
             .flex_col()
@@ -150,25 +154,21 @@ impl Hosts {
                         )
                     }),
             )
-            .children(
-                profile
-                    .zip(row_offset(startup_pinned))
-                    .map(|(profile, offset)| {
-                        let enabled = row_enabled(startup_pinned);
-                        terminal_option_row(
-                            FIELD_HEIGHT,
-                            offset,
-                            self.search_picker(
-                                &profile.startup_snippet_picker,
-                                enabled,
-                                (enabled && startup_pinned)
-                                    .then(|| self.text(tr!("clear_startup_snippet"))),
-                                window,
-                                cx,
-                            ),
-                        )
-                    }),
-            )
+            .children(row_offset(startup_pinned).map(|offset| {
+                let enabled = row_enabled(startup_pinned);
+                terminal_option_row(
+                    FIELD_HEIGHT,
+                    offset,
+                    self.search_picker(
+                        &connection.startup_snippet_picker,
+                        enabled,
+                        (enabled && connection.startup_snippet.is_some())
+                            .then(|| self.text(tr!("clear_startup_snippet"))),
+                        window,
+                        cx,
+                    ),
+                )
+            }))
             .children(row_offset(chain_pinned).map(|offset| {
                 terminal_option_row(
                     FIELD_HEIGHT,
@@ -181,44 +181,38 @@ impl Hosts {
                     ),
                 )
             }))
-            .children(
-                profile
-                    .zip(row_offset(proxy_pinned))
-                    .map(|(profile, offset)| {
-                        terminal_option_row(
-                            FIELD_HEIGHT,
-                            offset,
-                            self.proxy_field(
-                                &profile.proxy,
-                                (writable || proxy_pinned)
-                                    && !self.pending
-                                    && !self.moving_storage
-                                    && self.delete.is_none()
-                                    && (proxy_pinned || expanded),
-                                cx,
-                            ),
-                        )
-                    }),
-            )
-            .children(
-                profile
-                    .zip(row_offset(environment_pinned))
-                    .map(|(profile, offset)| {
-                        terminal_option_row(
-                            FIELD_HEIGHT,
-                            offset,
-                            self.environment_field(
-                                &profile.environment,
-                                (writable || environment_pinned)
-                                    && !self.pending
-                                    && !self.moving_storage
-                                    && self.delete.is_none()
-                                    && (environment_pinned || expanded),
-                                cx,
-                            ),
-                        )
-                    }),
-            )
+            .children(row_offset(proxy_pinned).map(|offset| {
+                terminal_option_row(
+                    FIELD_HEIGHT,
+                    offset,
+                    self.proxy_field(
+                        &connection.proxy,
+                        defaults.proxy.as_ref(),
+                        (writable || connection.proxy.saved.is_some())
+                            && !self.pending
+                            && !self.moving_storage
+                            && self.delete.is_none()
+                            && (show_all || proxy_pinned || expanded),
+                        cx,
+                    ),
+                )
+            }))
+            .children(row_offset(environment_pinned).map(|offset| {
+                terminal_option_row(
+                    FIELD_HEIGHT,
+                    offset,
+                    self.environment_field(
+                        &connection.environment,
+                        &defaults.environment,
+                        (writable || !connection.environment.saved.is_empty())
+                            && !self.pending
+                            && !self.moving_storage
+                            && self.delete.is_none()
+                            && (show_all || environment_pinned || expanded),
+                        cx,
+                    ),
+                )
+            }))
             .children(row_offset(encoding_pinned).map(|offset| {
                 terminal_option_row(
                     FIELD_HEIGHT,
@@ -232,17 +226,19 @@ impl Hosts {
                     ),
                 )
             }))
-            .children(
-                profile
-                    .zip(row_offset(mosh_pinned))
-                    .map(|(profile, offset)| {
-                        terminal_option_row(
-                            FIELD_HEIGHT,
-                            offset,
-                            self.mosh_field(draft, &profile.mosh, row_enabled(mosh_pinned), cx),
-                        )
-                    }),
-            )
+            .children(row_offset(mosh_pinned).map(|offset| {
+                terminal_option_row(
+                    FIELD_HEIGHT,
+                    offset,
+                    self.mosh_field(
+                        draft,
+                        &connection.mosh,
+                        defaults.mosh,
+                        row_enabled(mosh_pinned),
+                        cx,
+                    ),
+                )
+            }))
             .children(row_offset(theme_pinned).map(|offset| {
                 terminal_option_row(
                     THEME_ROW_HEIGHT,
@@ -250,7 +246,7 @@ impl Hosts {
                     self.terminal_theme_field(editor, theme, !row_enabled(theme_pinned), cx),
                 )
             }))
-            .when(has_more, |options| {
+            .when(!show_all && has_more, |options| {
                 options.child(
                     div().pt(px(OPTION_GAP)).child(
                         Button::new("host-terminal-options")

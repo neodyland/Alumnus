@@ -146,8 +146,14 @@ async fn run(
     };
     let write = async {
         while let Some(command) = input.recv().await {
-            if let Command::Input(bytes) = command {
-                writer.write_all(&bytes).await?;
+            let (bytes, written) = match command {
+                Command::Input(bytes) => (bytes, None),
+                Command::InputWithReceipt { bytes, written } => (bytes, Some(written)),
+                Command::Resize(_) => continue,
+            };
+            writer.write_all(&bytes).await?;
+            if let Some(written) = written {
+                let _ = written.send(());
             }
         }
         Ok(())
@@ -201,13 +207,18 @@ mod tests {
                 .send(Command::Resize(super::super::START_SIZE))
                 .await
                 .unwrap();
+            let (written, receipt) = tokio::sync::oneshot::channel();
             input
-                .send(Command::Input(b"hello\r".to_vec()))
+                .send(Command::InputWithReceipt {
+                    bytes: b"hello\r".to_vec(),
+                    written,
+                })
                 .await
                 .unwrap();
             let mut received = [0; 6];
             device.read_exact(&mut received).await.unwrap();
             assert_eq!(&received, b"hello\r");
+            receipt.await.unwrap();
 
             drop(device);
             assert!(matches!(output.recv().await, Some(Event::Exited(Err(_)))));
@@ -215,6 +226,34 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_serial_write_does_not_confirm_snippet_delivery() {
+        let (reader, _peer) = tokio::io::duplex(4);
+        let (writer, disconnected) = tokio::io::duplex(4);
+        drop(disconnected);
+        let (input, commands) = mpsc::channel(1);
+        let (events, mut output) = mpsc::channel(2);
+        let (written, receipt) = tokio::sync::oneshot::channel();
+        input
+            .send(Command::InputWithReceipt {
+                bytes: b"hello\r".to_vec(),
+                written,
+            })
+            .await
+            .unwrap();
+
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            run(reader, writer, commands, events, CancellationToken::new()),
+        )
+        .await
+        .unwrap();
+
+        assert!(receipt.await.is_err());
+        assert!(matches!(output.recv().await, Some(Event::Started)));
+        assert!(matches!(output.recv().await, Some(Event::Exited(Err(_)))));
     }
 
     #[tokio::test]

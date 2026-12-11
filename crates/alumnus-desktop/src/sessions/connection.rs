@@ -6,6 +6,7 @@ use std::{
 };
 
 use alumnus_client_core::{
+    cloud::TeamCredentialAccess,
     ssh::{self, Authentication, Command, Event, MethodKind, Target},
     store::{HostKey, Store},
 };
@@ -36,6 +37,7 @@ use super::{
     progress::{ConnectionProgress, Stage},
     proxy::ProxyProfile,
     startup_snippet::StartupState,
+    team_credentials::TeamSessionCredentials,
 };
 
 pub(crate) struct ConnectionPlan {
@@ -64,6 +66,7 @@ pub struct Session {
     pub(super) cloud_connection: Option<Uuid>,
     pub(super) configured: Option<ConfiguredCredentials>,
     pub(super) destination_credentials: Option<ConfiguredCredentials>,
+    pub(super) team_credentials: HashMap<usize, TeamSessionCredentials>,
     pub(super) pin_after_connect: Option<(String, ProfileCredentials)>,
     pub(super) name: String,
     pub(super) target: Target,
@@ -115,6 +118,7 @@ pub(crate) struct SessionHop {
 #[derive(Clone)]
 pub(crate) struct ConfiguredCredentials {
     pub association: String,
+    pub team: Option<TeamCredentialAccess>,
     pub host: Option<ProfileCredentials>,
     pub inherited: Option<ProfileCredentials>,
     pub prefer_group: bool,
@@ -206,6 +210,7 @@ pub(super) struct Credential {
     pub(super) instructions: String,
     pub(super) fields: Vec<(String, Entity<InputState>)>,
     pub(super) answer: Answer,
+    pub(super) _submit: Option<Subscription>,
 }
 
 pub(super) enum Answer {
@@ -245,11 +250,20 @@ impl Session {
         } = services;
         let missing_jump = jumps.is_err();
         let jumps = jumps.unwrap_or_default();
+        let checks_shared_credentials = configured
+            .as_ref()
+            .is_some_and(|value| value.team.is_some())
+            || jumps.iter().any(|hop| {
+                hop.configured
+                    .as_ref()
+                    .is_some_and(|value| value.team.is_some())
+            });
         let active_hop = jumps
             .iter()
             .position(|hop| hop.target.username.is_empty())
             .unwrap_or(jumps.len());
         let (phase, username_enter) = if !missing_jump
+            && !checks_shared_credentials
             && (active_hop < jumps.len() || target.username.is_empty())
         {
             let input = cx.new(|cx| {
@@ -282,6 +296,7 @@ impl Session {
             cloud_connection,
             configured: None,
             destination_credentials: configured,
+            team_credentials: HashMap::new(),
             pin_after_connect: None,
             name,
             target,
@@ -292,10 +307,10 @@ impl Session {
             backspace,
             environment: terminal.environment,
             mode: SessionMode::Shell(Box::new(ShellSession {
-                mosh: terminal.mosh,
+                mosh: terminal.mosh.unwrap_or_default(),
                 ..ShellSession::default()
             })),
-            encoding: if terminal.mosh {
+            encoding: if terminal.mosh.unwrap_or_default() {
                 TerminalEncoding::Utf8
             } else {
                 terminal.encoding.unwrap_or_default()
@@ -348,6 +363,7 @@ impl Session {
         if active {
             self.start_if_ready(window, cx);
             self.focus_current(window, cx);
+            self.schedule_startup_prompt(window, cx);
         }
     }
 
@@ -419,7 +435,7 @@ impl Session {
             } else {
                 self._username_enter = None;
                 window.blur(cx);
-                self.connect(window, cx);
+                self.connect_ready(window, cx);
             }
         }
         cx.notify();
@@ -466,6 +482,12 @@ impl Session {
     }
 
     pub(super) fn connect(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if !self.prepare_team_credentials(window, cx) {
+            self.connect_ready(window, cx);
+        }
+    }
+
+    pub(super) fn connect_ready(&mut self, window: &Window, cx: &mut Context<Self>) {
         self.progress = ConnectionProgress::default();
         if let SessionMode::KeyExport { phase, .. } = &mut self.mode {
             self.progress.set_destination(Stage::KeyExport);
@@ -549,9 +571,17 @@ impl Session {
                     size: START_SIZE,
                     backspace: self.backspace,
                     terminal_type: crate::appearance::terminal_preferences(cx).emulation,
-                    agent_forwarding_id: self.profile.as_ref().map(|(scope, id)| {
-                        ssh::agent_forwarding::preference_id(scope, *id, &self.target)
-                    }),
+                    agent_forwarding_id: self
+                        .profile
+                        .as_ref()
+                        .filter(|_| {
+                            self.team_credentials
+                                .get(&self.jumps.len())
+                                .is_none_or(TeamSessionCredentials::permits_agent_forwarding)
+                        })
+                        .map(|(scope, id)| {
+                            ssh::agent_forwarding::preference_id(scope, *id, &self.target)
+                        }),
                     environment: self.environment.clone(),
                     mosh,
                     sftp: matches!(self.mode, SessionMode::Sftp(_)),
@@ -670,6 +700,9 @@ impl Session {
         self.pending_password = None;
         self.pin_after_connect = None;
         self.identities.clear();
+        for credentials in self.team_credentials.values_mut() {
+            credentials.authentication.take();
+        }
         if let Some(terminal) = self.snippet_terminal() {
             terminal.update(cx, |terminal, cx| terminal.set_connected(false, cx));
         }

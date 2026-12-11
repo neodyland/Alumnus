@@ -12,6 +12,7 @@ pub(super) struct Editor {
     pub(super) scroll: gpui::ScrollHandle,
     pub(super) profile: Option<ProfileFields>,
     pub(super) group: Option<group_settings::GroupFields>,
+    pub(super) connection: ConnectionFields,
     pub(super) backspace: backspace::BackspacePicker,
     pub(super) terminal: terminal_options::TerminalFields,
     pub(super) save_error: Option<String>,
@@ -25,13 +26,35 @@ pub(super) enum IncompleteInspector {
     Forwarding(Uuid),
 }
 
-pub(super) struct ProfileFields {
-    pub(super) agent_forwarding: agent_forwarding::AgentForwardingField,
+pub(super) struct ConnectionFields {
     pub(super) mosh: mosh::MoshField,
     pub(super) startup_snippet: Option<Uuid>,
     pub(super) startup_snippet_picker: Picker,
     pub(super) proxy: proxy::ProxyField,
     pub(super) environment: environment::EnvironmentEditor,
+}
+
+impl ConnectionFields {
+    fn new(
+        draft: Uuid,
+        proxy: Option<alumnus_sync_protocol::ProxySettings>,
+        terminal: alumnus_sync_protocol::TerminalSettings,
+        messages: &Rc<NativeI18n>,
+        window: &mut Window,
+        cx: &mut Context<Hosts>,
+    ) -> Self {
+        Self {
+            mosh: mosh::MoshField::new(terminal.mosh, cx),
+            proxy: proxy::ProxyField::new(proxy),
+            environment: environment::EnvironmentEditor::new(terminal.environment),
+            startup_snippet: terminal.startup_snippet,
+            startup_snippet_picker: Picker::new(Pick::StartupSnippet, draft, messages, window, cx),
+        }
+    }
+}
+
+pub(super) struct ProfileFields {
+    pub(super) agent_forwarding: agent_forwarding::AgentForwardingField,
     pub(super) chain: host_chain::ChainEditor,
     pub(super) host: Entity<InputState>,
     pub(super) port: Entity<InputState>,
@@ -55,6 +78,12 @@ impl ProfileFields {
 }
 
 impl Editor {
+    pub(super) fn has_invalid_personal_username(&self) -> bool {
+        self.profile
+            .as_ref()
+            .is_some_and(|profile| profile.credentials.username_invalid())
+    }
+
     pub(super) fn new(
         document: Document,
         library: Library,
@@ -69,7 +98,7 @@ impl Editor {
         let original = existing.then(|| document.clone());
         let initial = (!existing).then(|| document.clone());
         let prefers_group_credentials = has_group_identity && document.prefers_group_credentials();
-        let (name, profile, group, backspace, encoding, theme) = match document {
+        let (name, profile, group, backspace, encoding, theme, connection) = match document {
             Document::Group {
                 name,
                 parent_id,
@@ -79,6 +108,19 @@ impl Editor {
                 let backspace = settings.backspace.take();
                 let encoding = settings.encoding.take();
                 let theme = settings.theme.take();
+                let connection = ConnectionFields::new(
+                    draft,
+                    settings.proxy.take(),
+                    alumnus_sync_protocol::TerminalSettings {
+                        startup_snippet: settings.startup_snippet.take(),
+                        environment: std::mem::take(&mut settings.environment),
+                        mosh: settings.mosh.take(),
+                        ..Default::default()
+                    },
+                    messages,
+                    window,
+                    cx,
+                );
                 (
                     name,
                     None,
@@ -88,6 +130,7 @@ impl Editor {
                     backspace,
                     encoding,
                     theme,
+                    connection,
                 )
             }
             Document::Credential { .. }
@@ -115,17 +158,6 @@ impl Editor {
                 name,
                 Some(ProfileFields {
                     agent_forwarding: agent_forwarding::AgentForwardingField::new(cx),
-                    mosh: mosh::MoshField::new(terminal.mosh, cx),
-                    proxy: proxy::ProxyField::new(proxy),
-                    environment: environment::EnvironmentEditor::new(terminal.environment),
-                    startup_snippet: terminal.startup_snippet,
-                    startup_snippet_picker: Picker::new(
-                        Pick::StartupSnippet,
-                        draft,
-                        messages,
-                        window,
-                        cx,
-                    ),
                     chain: host_chain::ChainEditor::new(jump_hosts, messages.clone(), window, cx),
                     host: cx.new(|cx| {
                         InputState::new(window, cx)
@@ -158,9 +190,17 @@ impl Editor {
                 backspace,
                 terminal.encoding,
                 terminal.theme,
+                ConnectionFields::new(draft, proxy, terminal, messages, window, cx),
             ),
         };
-        let name = cx.new(|cx| InputState::new(window, cx).default_value(name));
+        let name = cx.new(|cx| {
+            let input = InputState::new(window, cx).default_value(name);
+            if profile.is_some() {
+                input.placeholder(messages.format(&tr!("display_name")))
+            } else {
+                input
+            }
+        });
         let updates = std::iter::once(&name)
             .chain(group.iter().map(|group| &group.port))
             .chain(profile.iter().flat_map(|profile| {
@@ -199,6 +239,9 @@ impl Editor {
                         {
                             profile.credentials.mark_password_edited();
                         }
+                        if is_username && matches!(editor.library, Library::Team(..)) {
+                            this.update_team_username(window, cx);
+                        }
                         this.refresh_profile_credentials(window, cx);
                         this.schedule_editor_save(cx);
                     }
@@ -217,6 +260,7 @@ impl Editor {
             scroll: gpui::ScrollHandle::new(),
             profile,
             group,
+            connection,
             backspace: backspace::BackspacePicker::new(backspace, cx),
             terminal: terminal_options::TerminalFields::new(
                 encoding, theme, draft, messages, window, cx,
@@ -257,21 +301,29 @@ impl Editor {
                     .to_owned(),
                     host: host.to_owned(),
                     port,
-                    username: profile
-                        .dormant_username
-                        .clone()
-                        .unwrap_or_else(|| profile.username.read(cx).value().trim().to_owned()),
+                    username: if matches!(self.library, Library::Team(..)) {
+                        // Team credentials are saved separately from the shared host document.
+                        match self.original.as_ref().or(self.initial.as_ref()) {
+                            Some(Document::Profile { username, .. }) => username.clone(),
+                            _ => String::new(),
+                        }
+                    } else {
+                        profile
+                            .dormant_username
+                            .clone()
+                            .unwrap_or_else(|| profile.username.read(cx).value().trim().to_owned())
+                    },
                     group_id: profile.group_id,
                     backspace: self.backspace.value,
                     jump_hosts: profile.chain.saved.clone(),
                     terminal: alumnus_sync_protocol::TerminalSettings {
                         encoding: self.terminal.encoding,
                         theme: self.terminal.theme,
-                        startup_snippet: profile.startup_snippet,
-                        environment: profile.environment.saved.clone(),
-                        mosh: profile.mosh.enabled,
+                        startup_snippet: self.connection.startup_snippet,
+                        environment: self.connection.environment.saved.clone(),
+                        mosh: self.connection.mosh.enabled,
                     },
-                    proxy: profile.proxy.saved.clone(),
+                    proxy: self.connection.proxy.saved.clone(),
                     tags: profile.tags.values.clone(),
                     use_host_defaults: profile.use_host_defaults,
                     use_host_credentials: profile.use_host_credentials,
@@ -284,6 +336,12 @@ impl Editor {
                 settings.backspace = self.backspace.value;
                 settings.encoding = self.terminal.encoding;
                 settings.theme = self.terminal.theme;
+                settings.startup_snippet = self.connection.startup_snippet;
+                settings
+                    .environment
+                    .clone_from(&self.connection.environment.saved);
+                settings.mosh = self.connection.mosh.enabled;
+                settings.proxy.clone_from(&self.connection.proxy.saved);
                 Document::Group {
                     id,
                     name: name.to_owned(),
@@ -311,12 +369,14 @@ impl Hosts {
         if editor.library == Library::Local
             || editor.document(cx).as_ref().ok() != Some(original)
             || self.credentials_dirty(cx)
+            || editor.has_invalid_personal_username()
             || editor.chain().is_some_and(|chain| chain.is_open())
-            || editor.profile.as_ref().is_some_and(|profile| {
-                profile.proxy.is_open()
-                    || profile.environment.is_open()
-                    || profile.agent_forwarding.saving
-            })
+            || editor.connection.proxy.is_open()
+            || editor.connection.environment.is_open()
+            || editor
+                .profile
+                .as_ref()
+                .is_some_and(|profile| profile.agent_forwarding.saving)
         {
             return;
         }
@@ -372,6 +432,7 @@ impl Hosts {
                 cx,
             ));
             self.refresh_profile_credentials(window, cx);
+            self.refresh_team_credential_storage(cx);
             self.show_details = true;
             self.delete = None;
             self.error = None;
@@ -500,9 +561,14 @@ impl Hosts {
 
     pub(super) fn incomplete_inspector(&self, cx: &App) -> Option<IncompleteInspector> {
         match self.shell.workspace {
-            Workspace::Hosts if self.show_details => {
+            Workspace::Hosts => {
                 let editor = self.editor.as_ref()?;
-                if editor.document(cx).is_ok() && editor.save_error.is_none() {
+                if editor.has_invalid_personal_username() {
+                    return Some(IncompleteInspector::Host(editor.draft));
+                }
+                if !self.show_details
+                    || (editor.document(cx).is_ok() && editor.save_error.is_none())
+                {
                     return None;
                 }
                 let initial = editor.original.as_ref().or(editor.initial.as_ref());
@@ -583,6 +649,7 @@ impl Hosts {
             InvalidField::Credential => self.text(tr!("private_vault_error")),
             InvalidField::Script => self.text(tr!("snippet_script_invalid")),
             InvalidField::SnippetTargets => self.text(tr!("snippet_targets_invalid")),
+            InvalidField::SnippetInputs => self.text(tr!("snippet_inputs_invalid")),
         }
     }
 }

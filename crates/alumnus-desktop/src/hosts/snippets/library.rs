@@ -1,15 +1,34 @@
+use std::rc::Rc;
+
+use super::run_inputs::{RecentRunInputs, RunAttempt};
 use super::*;
 use crate::ui::{
     self,
     confirmation_dialog::{Confirmation, confirm_action_with_detail},
 };
+use alumnus_client_core::snippet::SnippetTemplate;
+use alumnus_sync_protocol::InvalidField;
 use gpui::{div, px};
-use gpui_component::ActiveTheme as _;
+use gpui_component::{ActiveTheme as _, WindowExt as _};
+use tokio::sync::oneshot;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::hosts) enum TerminalTools {
     Snippets,
     History,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum SnippetAction {
+    Copy,
+    Paste(Uuid),
+    Run(Option<Uuid>),
+}
+
+#[derive(Clone)]
+struct ResolvedSnippet {
+    script: String,
+    attempt: Option<RunAttempt>,
 }
 
 pub(in crate::hosts) struct Snippets {
@@ -21,6 +40,7 @@ pub(in crate::hosts) struct Snippets {
     pub(super) history_scroll: ScrollHandle,
     pub(super) history_open: bool,
     pub(super) history_copy: Option<(Uuid, Task<()>)>,
+    pub(super) snippet_copy: Option<(Library, Uuid, Task<()>)>,
     pub(super) inspector_motion: PanelMotion,
     pub(super) history_motion: PanelMotion,
     pub(super) package: Option<(Library, Uuid)>,
@@ -28,7 +48,8 @@ pub(in crate::hosts) struct Snippets {
     pub(super) editor: Option<SnippetEditor>,
     pub(super) show_editor: bool,
     pub(super) timer: Option<Task<()>>,
-    pub(super) pending: HashMap<Uuid, String>,
+    pending: HashMap<Uuid, ResolvedSnippet>,
+    run_inputs: RecentRunInputs,
     pub(super) _updates: [Subscription; 2],
 }
 
@@ -40,6 +61,7 @@ pub(super) struct SnippetEditor {
     pub(super) initial: Option<Document>,
     pub(super) name: Entity<InputState>,
     pub(super) script: Option<Entity<TextareaState>>,
+    pub(super) inputs: Vec<InputEditor>,
     pub(super) package: Option<Uuid>,
     pub(super) package_focus: FocusHandle,
     pub(super) scroll: ScrollHandle,
@@ -69,6 +91,7 @@ impl Snippets {
             history_scroll: ScrollHandle::new(),
             history_open: false,
             history_copy: None,
+            snippet_copy: None,
             inspector_motion: PanelMotion::default(),
             history_motion: PanelMotion::default(),
             package: None,
@@ -77,6 +100,7 @@ impl Snippets {
             show_editor: false,
             timer: None,
             pending: HashMap::new(),
+            run_inputs: RecentRunInputs::default(),
             _updates,
         }
     }
@@ -130,6 +154,11 @@ impl SnippetEditor {
                 id: self.id,
                 name,
                 script: script.read(cx).value().to_string(),
+                inputs: self
+                    .inputs
+                    .iter()
+                    .map(|input| input.definition(cx))
+                    .collect(),
                 package_id: self.package,
                 targets: self.targets.clone(),
             }
@@ -224,7 +253,10 @@ impl Hosts {
                     .snippet_document(*scope, *id, EntityKind::SnippetPackage)
                     .is_some()
         });
-        let library = scope.map_or(Library::Local, |(library, _)| library);
+        let library = scope.map_or_else(
+            || self.cloud.writable_default_library(),
+            |(library, _)| library,
+        );
         let id = Uuid::new_v4();
         let document = if package {
             Document::SnippetPackage {
@@ -236,6 +268,7 @@ impl Hosts {
                 id,
                 name: String::new(),
                 script: script.unwrap_or_default(),
+                inputs: Vec::new(),
                 package_id: scope.map(|(_, id)| id),
                 targets: Vec::new(),
             }
@@ -261,15 +294,16 @@ impl Hosts {
         let original = existing.then(|| document.clone());
         let initial = (!existing).then(|| document.clone());
         let id = document.key().id;
-        let (name, script, package, targets) = match document {
+        let (name, script, inputs, package, targets) = match document {
             Document::Snippet {
                 name,
                 script,
+                inputs,
                 package_id,
                 targets,
                 ..
-            } => (name, Some(script), package_id, targets),
-            Document::SnippetPackage { name, .. } => (name, None, None, Vec::new()),
+            } => (name, Some(script), inputs, package_id, targets),
+            Document::SnippetPackage { name, .. } => (name, None, Vec::new(), None, Vec::new()),
             _ => return,
         };
         let draft = Uuid::new_v4();
@@ -277,6 +311,10 @@ impl Hosts {
         let script = script.map(|script| {
             cx.new(|cx| TextareaState::new(window, cx).rows(6).default_value(script))
         });
+        let inputs = inputs
+            .into_iter()
+            .map(|input| InputEditor::new(input, draft, window, cx))
+            .collect();
         let mut subscriptions = vec![cx.subscribe(&name, move |this, _, event, cx| {
             if matches!(event, InputEvent::Change)
                 && this
@@ -312,6 +350,7 @@ impl Hosts {
             initial,
             name,
             script,
+            inputs,
             package,
             package_focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
@@ -346,7 +385,9 @@ impl Hosts {
             .filter(|_| self.snippets.show_editor)?;
         let document = editor.document(cx);
         let incomplete = match &document {
-            Document::Snippet { script, .. } => script.trim().is_empty(),
+            Document::Snippet { script, .. } => {
+                script.trim().is_empty() || document.validate() == Err(InvalidField::SnippetInputs)
+            }
             Document::SnippetPackage { name, .. } => name.is_empty(),
             _ => return None,
         };
@@ -359,11 +400,12 @@ impl Hosts {
         self.close_snippet_editor(cx);
     }
 
-    pub(in crate::hosts) fn discard_cloud_snippet_editor(
+    pub(in crate::hosts) fn discard_cloud_snippet_state(
         &mut self,
         connection: Uuid,
         cx: &mut Context<Self>,
     ) {
+        self.snippets.run_inputs.forget_connection(connection);
         if self
             .snippets
             .editor
@@ -488,11 +530,11 @@ impl Hosts {
         self.active_tab()?.snippet_terminal(cx)
     }
 
-    pub(super) fn run_snippet(
+    pub(super) fn use_snippet(
         &mut self,
         library: Library,
         document: &Document,
-        tab: Option<Uuid>,
+        action: SnippetAction,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -500,31 +542,150 @@ impl Hosts {
             return;
         }
         let Document::Snippet {
-            script, targets, ..
+            id,
+            script,
+            inputs,
+            targets,
+            ..
         } = document
         else {
             return;
         };
+        let id = *id;
+        let targets = targets.clone();
+        let target_count = match action {
+            SnippetAction::Run(Some(_)) => 1,
+            SnippetAction::Run(None) => targets.len(),
+            _ => 0,
+        };
+        let apply = move |hosts: &mut Self,
+                          resolved: ResolvedSnippet,
+                          window: &mut Window,
+                          cx: &mut Context<Self>| match action {
+            SnippetAction::Copy => {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(resolved.script));
+                hosts.snippets.snippet_copy = Some((
+                    library,
+                    id,
+                    ui::copy_feedback(cx, |hosts| hosts.snippets.snippet_copy = None),
+                ));
+            }
+            SnippetAction::Paste(tab) => {
+                hosts.paste_in_snippet_tab(tab, &resolved.script, window, cx)
+            }
+            SnippetAction::Run(tab) => {
+                hosts.run_resolved_snippet(library, resolved, targets, tab, window, cx)
+            }
+        };
+        let template = SnippetTemplate::new(script.clone(), inputs);
+        if template.inputs().is_empty() {
+            apply(
+                self,
+                ResolvedSnippet {
+                    script: template.into_script(),
+                    attempt: None,
+                },
+                window,
+                cx,
+            );
+            return;
+        }
+        let action_label = self.text(match action {
+            SnippetAction::Copy => tr!("copy"),
+            SnippetAction::Paste(_) => tr!("paste"),
+            SnippetAction::Run(_) => tr!("snippet_run"),
+        });
+        let template = Rc::new(template);
+        let initial_values = if matches!(action, SnippetAction::Run(_)) {
+            self.snippets
+                .run_inputs
+                .values_for(library, id, &template)
+                .to_vec()
+        } else {
+            Vec::new()
+        };
+        let hosts = cx.weak_entity();
+        let title = self.text(tr!("snippet_input_prompt"));
+        let messages = self.messages.clone();
+        // Menus restore their original focus when dismissed.
+        window.defer(cx, move |window, cx| {
+            if !window.has_active_dialog(cx) {
+                let clear_owner = hosts.clone();
+                ui::snippet_prompt::prompt_for_values(
+                    window,
+                    cx,
+                    messages,
+                    ui::snippet_prompt::SnippetPromptOptions {
+                        title,
+                        action_label,
+                        template: template.clone(),
+                        on_clear: if initial_values.is_empty() {
+                            None
+                        } else {
+                            Some(Box::new(move |cx| {
+                                let _ = clear_owner.update(cx, |hosts, _| {
+                                    hosts.snippets.run_inputs.forget(library, id);
+                                });
+                            }))
+                        },
+                        initial_values,
+                    },
+                    move |submission, window, cx| {
+                        let _ = hosts.update(cx, |hosts, cx| {
+                            let attempt = matches!(action, SnippetAction::Run(_)).then(|| {
+                                hosts.snippets.run_inputs.remember(
+                                    library,
+                                    id,
+                                    template,
+                                    submission.values,
+                                    target_count,
+                                )
+                            });
+                            apply(
+                                hosts,
+                                ResolvedSnippet {
+                                    script: submission.script,
+                                    attempt,
+                                },
+                                window,
+                                cx,
+                            );
+                        });
+                    },
+                );
+            }
+        });
+    }
+
+    fn run_resolved_snippet(
+        &mut self,
+        library: Library,
+        resolved: ResolvedSnippet,
+        targets: Vec<Uuid>,
+        tab: Option<Uuid>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if matches!(library, Library::Team(..))
-            || needs_command_preview(script)
+            || needs_command_preview(&resolved.script)
             || tab.is_none() && targets.len() > 1
         {
             let description = match tab {
                 Some(tab) => self.snippet_tab_description(tab),
                 None => self.text(tr!("snippet_confirm_targets", count = targets.len() as u64)),
             };
-            let document = document.clone();
+            let script = resolved.script.clone();
             self.confirm_snippet_command(
-                script,
+                &script,
                 description,
                 window,
                 cx,
                 move |hosts, window, cx| {
-                    hosts.execute_snippet(library, &document, tab, window, cx);
+                    hosts.execute_snippet(library, &resolved, &targets, tab, window, cx);
                 },
             );
         } else {
-            self.execute_snippet(library, document, tab, window, cx);
+            self.execute_snippet(library, &resolved, &targets, tab, window, cx);
         }
     }
 
@@ -543,11 +704,11 @@ impl Hosts {
                 window,
                 cx,
                 move |hosts, window, cx| {
-                    hosts.run_in_snippet_tab(tab, &command, window, cx);
+                    hosts.run_in_snippet_tab(tab, &command, None, window, cx);
                 },
             );
         } else {
-            self.run_in_snippet_tab(tab, script, window, cx);
+            self.run_in_snippet_tab(tab, script, None, window, cx);
         }
     }
 
@@ -602,20 +763,20 @@ impl Hosts {
     fn execute_snippet(
         &mut self,
         library: Library,
-        document: &Document,
+        resolved: &ResolvedSnippet,
+        targets: &[Uuid],
         tab: Option<Uuid>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Document::Snippet {
-            script, targets, ..
-        } = document
-        else {
-            return;
-        };
         self.error = None;
         if let Some(tab) = tab {
-            self.run_in_snippet_tab(tab, script, window, cx);
+            if self.shell.active_tab != Some(tab)
+                && self.shell.tabs.iter().any(|entry| entry.id == tab)
+            {
+                self.switch_tab(Some(tab), window, cx);
+            }
+            self.run_in_snippet_tab(tab, &resolved.script, resolved.attempt, window, cx);
             return;
         }
         if targets.is_empty() {
@@ -641,12 +802,12 @@ impl Hosts {
                 })
                 .map(|tab| tab.id)
             {
-                self.run_in_snippet_tab(tab, script, window, cx);
+                self.run_in_snippet_tab(tab, &resolved.script, resolved.attempt, window, cx);
                 first.get_or_insert(tab);
             } else if let Some(record) = self.saved_host(host).cloned()
                 && let Some(tab) = self.add_profile_tab(library, &record, window, cx)
             {
-                self.snippets.pending.insert(tab, script.clone());
+                self.snippets.pending.insert(tab, resolved.clone());
                 if let Some(session) = self
                     .shell
                     .tabs
@@ -667,7 +828,7 @@ impl Hosts {
         cx.notify();
     }
 
-    pub(super) fn run_in_snippet_tab(
+    pub(super) fn paste_in_snippet_tab(
         &mut self,
         tab: Uuid,
         script: &str,
@@ -680,10 +841,40 @@ impl Hosts {
             .iter()
             .find(|entry| entry.id == tab)
             .and_then(|entry| entry.snippet_terminal(cx));
+        let pasted = terminal.is_some_and(|terminal| {
+            terminal.update(cx, |terminal, cx| {
+                terminal.focus.focus(window, cx);
+                terminal.paste_snippet(script, cx)
+            })
+        });
+        self.error = (!pasted).then(|| self.text(tr!("snippet_paste_unavailable")));
+        cx.notify();
+    }
+
+    fn run_in_snippet_tab(
+        &mut self,
+        tab: Uuid,
+        script: &str,
+        attempt: Option<RunAttempt>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let terminal = self
+            .shell
+            .tabs
+            .iter()
+            .find(|entry| entry.id == tab)
+            .and_then(|entry| entry.snippet_terminal(cx));
         if let Some(terminal) = terminal {
             let active = self.shell.active_tab == Some(tab);
+            let (written, receipt) = attempt
+                .map(|attempt| {
+                    let (written, receipt) = oneshot::channel();
+                    (written, (attempt, receipt))
+                })
+                .unzip();
             let sent = terminal.update(cx, |terminal, cx| {
-                let sent = terminal.run_snippet(script, cx);
+                let sent = terminal.run_snippet(script, written, cx);
                 if active && sent {
                     terminal.focus.focus(window, cx);
                 }
@@ -691,6 +882,20 @@ impl Hosts {
             });
             if !sent {
                 self.error = Some(self.text(tr!("snippet_terminal_busy")));
+            } else if let Some((attempt, receipt)) = receipt {
+                cx.spawn(async move |hosts, cx| {
+                    if receipt.await.is_ok() {
+                        let _ = hosts.update(cx, |hosts, cx| {
+                            let clear = crate::appearance::terminal_preferences(cx)
+                                .clear_snippet_inputs_on_success;
+                            hosts
+                                .snippets
+                                .run_inputs
+                                .mark_target_succeeded(attempt, clear);
+                        });
+                    }
+                })
+                .detach();
             }
         } else {
             self.error = Some(self.text(tr!("snippet_select_target")));
@@ -704,10 +909,10 @@ impl Hosts {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(script) = self.snippets.pending.remove(&tab) else {
+        let Some(resolved) = self.snippets.pending.remove(&tab) else {
             return false;
         };
-        self.run_in_snippet_tab(tab, &script, window, cx);
+        self.run_in_snippet_tab(tab, &resolved.script, resolved.attempt, window, cx);
         true
     }
 }

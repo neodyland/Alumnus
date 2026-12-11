@@ -26,6 +26,10 @@ pub enum Error {
     Invalid(&'static str),
     #[error("You don't have access to this vault")]
     Forbidden,
+    #[error("Team credential storage is unavailable")]
+    TeamCredentialsUnavailable,
+    #[error("Team credential encryption failed")]
+    TeamCredentialEncryption,
     #[error("The invitation is invalid or expired")]
     InvalidInvitation,
     #[error("{0}")]
@@ -54,6 +58,8 @@ impl Error {
             Self::CreationLimit => "creation_limit",
             Self::Conflict(_) => "conflict",
             Self::Forbidden => "forbidden",
+            Self::TeamCredentialsUnavailable => "team_credentials_unavailable",
+            Self::TeamCredentialEncryption => "team_credential_encryption",
             Self::Invalid(_) | Self::InvalidField(_) | Self::InvalidInvitation => "invalid_request",
             Self::VaultLimit(_) => "vault_limit",
         }
@@ -73,6 +79,7 @@ pub struct SyncService {
     pub(super) snapshot_slots: tokio::sync::Semaphore,
     snapshot_accounts: Mutex<HashSet<i64>>,
     snapshot_limit: RateLimit<i64>,
+    pub(super) team_credential_key: Option<aws_lc_rs::aead::LessSafeKey>,
 }
 
 pub(crate) struct SnapshotSlot<'a> {
@@ -102,6 +109,7 @@ impl SyncService {
             snapshot_slots: tokio::sync::Semaphore::new(2),
             snapshot_accounts: Mutex::default(),
             snapshot_limit: RateLimit::default(),
+            team_credential_key: None,
         }
     }
 
@@ -162,6 +170,38 @@ impl SyncService {
             .execute(&self.pool)
             .await?;
         Ok(())
+    }
+
+    pub(crate) async fn exchange_interface_theme(
+        &self,
+        account: i64,
+        exchange: alumnus_sync_protocol::InterfaceThemeExchange,
+    ) -> Result<alumnus_sync_protocol::InterfaceThemeSettings, Error> {
+        use sqlx::types::Json;
+
+        if !exchange.settings.is_valid() {
+            return Err(Error::Invalid("Interface colors must be 24-bit RGB values"));
+        }
+        if let Some(Json(settings)) = sqlx::query_scalar(
+            "UPDATE sync_accounts SET interface_theme = $2
+             WHERE id = $1 AND ($3 OR interface_theme IS NULL)
+             RETURNING interface_theme",
+        )
+        .bind(account)
+        .bind(Json(exchange.settings))
+        .bind(exchange.publish)
+        .fetch_optional(&self.pool)
+        .await?
+        {
+            return Ok(settings);
+        }
+
+        let Json(settings) =
+            sqlx::query_scalar("SELECT interface_theme FROM sync_accounts WHERE id = $1")
+                .bind(account)
+                .fetch_one(&self.pool)
+                .await?;
+        Ok(settings)
     }
 
     pub async fn snapshot(&self, account: i64) -> Result<Snapshot, Error> {
@@ -284,6 +324,17 @@ impl SyncService {
         .fetch_one(&mut *tx)
         .await?;
         if let Some((member, vault)) = membership {
+            // Team management locks the vault before changing any membership rows.
+            let archived: Option<bool> = sqlx::query_scalar(
+                "SELECT archived FROM team_vaults WHERE id = $1 AND stream_id = $2 FOR SHARE",
+            )
+            .bind(vault)
+            .bind(account)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if archived != Some(false) {
+                return Err(Error::Forbidden);
+            }
             let allowed: Option<bool> = sqlx::query_scalar("SELECT role IN ($3, $4) FROM team_vault_members WHERE account_id = $1 AND vault_id = $2 FOR SHARE")
                 .bind(member).bind(vault).bind(super::vaults::OWNER).bind(super::vaults::EDITOR)
                 .fetch_optional(&mut *tx).await?;
@@ -390,6 +441,17 @@ impl SyncService {
         .bind(document)
         .execute(&mut *tx)
         .await?;
+
+        if let Some((_, vault)) = membership
+            && key.kind == EntityKind::Profile
+            && matches!(mutation, Mutation::Delete { .. })
+        {
+            sqlx::query("DELETE FROM team_host_credentials WHERE vault_id = $1 AND host_id = $2")
+                .bind(vault)
+                .bind(key.id)
+                .execute(&mut *tx)
+                .await?;
+        }
 
         let result = Change { revision, mutation };
         sqlx::query(

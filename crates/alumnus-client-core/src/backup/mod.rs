@@ -3,7 +3,7 @@
 
 use std::{collections::HashMap, io::Write as _, path::Path, time::SystemTime};
 
-use alumnus_sync_protocol::Document;
+use alumnus_sync_protocol::{Document, MAX_VAULT_RECORDS, valid_text};
 use argon2::{Algorithm, Argon2, Params, Version};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
@@ -104,6 +104,8 @@ pub struct Key {
 pub struct Credential {
     pub profile: Uuid,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub password: Option<Zeroizing<String>>,
     /// The [`Key::id`] this host signs in with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -184,10 +186,23 @@ impl Backup {
 /// reference follows it, so a backup never collides with the records it was made from.
 /// References to records outside the backup are dropped, and so are invalid records.
 pub fn plan(backup: Backup, secrets: Option<Secrets>) -> Result<Plan, Error> {
+    let Secrets { keys, credentials } = secrets.unwrap_or_default();
+    let usernames: HashMap<_, _> = credentials
+        .iter()
+        .filter_map(|credential| Some((credential.profile, credential.username.as_ref()?)))
+        .collect();
     let mut skipped = 0;
     let mut ids = HashMap::new();
     let mut documents = Vec::new();
-    for document in backup.documents {
+    for mut document in backup.documents {
+        if let Document::Profile { id, username, .. } = &mut document
+            && let Some(imported) = usernames.get(id)
+        {
+            if !imported.is_empty() && !valid_text(imported, 255) {
+                return Err(Error::Format);
+            }
+            username.clone_from(imported);
+        }
         if matches!(
             document,
             Document::Credential { .. } | Document::Encrypted { .. }
@@ -216,7 +231,6 @@ pub fn plan(backup: Backup, secrets: Option<Secrets>) -> Result<Plan, Error> {
     }
     let mut preview = Preview::from_records(documents).map_err(|_| Error::TooManyRecords)?;
     preview.skipped = skipped;
-    let Secrets { keys, credentials } = secrets.unwrap_or_default();
     let indexes: HashMap<Uuid, usize> = keys
         .iter()
         .enumerate()
@@ -252,6 +266,9 @@ pub fn encode(
     export: &Export,
     secrets: Option<(&Secrets, &str)>,
 ) -> Result<Vec<u8>, Error> {
+    if export.documents.len() > MAX_VAULT_RECORDS {
+        return Err(Error::TooManyRecords);
+    }
     let secrets = match secrets {
         None => None,
         Some((secrets, passphrase)) => {
@@ -283,10 +300,17 @@ pub fn encode(
         documents: export.documents.clone(),
         secrets,
     };
-    serde_json::to_vec_pretty(&file).map_err(|_| Error::Crypto)
+    let bytes = serde_json::to_vec_pretty(&file).map_err(|_| Error::Crypto)?;
+    if bytes.len() > MAX_FILE_BYTES {
+        return Err(Error::FileTooLarge);
+    }
+    Ok(bytes)
 }
 
 pub fn parse(bytes: &[u8]) -> Result<Backup, Error> {
+    if bytes.len() > MAX_FILE_BYTES {
+        return Err(Error::FileTooLarge);
+    }
     let header: Header = serde_json::from_slice(bytes).map_err(|_| Error::Format)?;
     if header.format != FORMAT {
         return Err(Error::Format);

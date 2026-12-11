@@ -189,7 +189,14 @@ impl Hosts {
                     .or_else(|| self.group_defaults(editor.library, group.parent).identity)
                     .map(Choice::Record)
             }),
-            Pick::StartupSnippet => editor.profile.as_ref()?.startup_snippet.map(Choice::Record),
+            Pick::StartupSnippet => editor
+                .connection
+                .startup_snippet
+                .or_else(|| {
+                    self.group_defaults(editor.library, editor.inheritance_parent())
+                        .startup_snippet
+                })
+                .map(Choice::Record),
             _ => None,
         });
         choices
@@ -228,7 +235,7 @@ impl Hosts {
             (Pick::Key, Some(profile), _) if profile.credentials.ready => {
                 profile.credentials.key = id
             }
-            (Pick::StartupSnippet, Some(profile), _) => profile.startup_snippet = id,
+            (Pick::StartupSnippet, _, _) => editor.connection.startup_snippet = id,
             _ => return,
         }
         self.focus.focus(window, cx);
@@ -236,6 +243,9 @@ impl Hosts {
             self.refresh_profile_credentials(window, cx);
         }
         self.update_key_display(window, cx);
+        if kind == Pick::Key {
+            self.flush_profile_credentials(cx);
+        }
         self.schedule_editor_save(cx);
     }
 

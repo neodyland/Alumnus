@@ -1,5 +1,7 @@
 use alumnus_client_core::{
-    credentials::{CredentialMove, MoveFailure, ProfilePreferences},
+    credentials::{
+        CredentialMove, MoveFailure, MovedIdentityLogin, ProfilePreferences, profile_id,
+    },
     replica::{MoveDestination, RecordMove, StorageMove},
     ssh::proxy::ProxyLogin,
 };
@@ -450,6 +452,7 @@ impl Hosts {
         };
         let proxies: Vec<_> = transfer
             .items()
+            .filter(|item| matches!(item.source, Document::Profile { .. }))
             .filter_map(|item| {
                 let settings = item
                     .destination
@@ -521,9 +524,27 @@ impl Hosts {
             &detached_proxies,
             cx,
         );
-        self.confirm_storage_unlinks(references.detached, window, cx, move |hosts, window, cx| {
-            hosts.begin_storage_move(route, transfer, references.identities, origin, window, cx);
-        });
+        // Shared credentials can change remotely before the source deletions sync.
+        let warn_shared_credentials = matches!(route.source, Library::Team(..))
+            && transfer
+                .items()
+                .any(|item| matches!(item.source, Document::Profile { .. }));
+        self.confirm_storage_changes(
+            references.detached,
+            warn_shared_credentials,
+            window,
+            cx,
+            move |hosts, window, cx| {
+                hosts.begin_storage_move(
+                    route,
+                    transfer,
+                    references.identities,
+                    origin,
+                    window,
+                    cx,
+                );
+            },
+        );
     }
 
     fn begin_storage_move(
@@ -568,9 +589,18 @@ impl Hosts {
         let authorization = self.cloud.move_authorization(destination);
         let mut credentials = Vec::new();
         let mut moved_hosts = Vec::new();
+        let mut group_proxy_logins = Vec::new();
         let destination_groups =
             Self::move_destination_groups(self.library_documents(destination), &transfer);
         for item in transfer.items() {
+            if let Document::Group { id, .. } = &item.source
+                && let Some(proxy) = item
+                    .source
+                    .proxy()
+                    .filter(|proxy| proxy.requires_authentication)
+            {
+                group_proxy_logins.push(ProxyLogin::lookup_id(&source_scope, *id, proxy));
+            }
             if let (Some((source_id, source_target)), Some((destination_id, target))) = (
                 self.effective_profile_target(source, &item.source),
                 alumnus_client_core::credentials::profile_target_in(
@@ -578,9 +608,8 @@ impl Hosts {
                     &destination_groups,
                 ),
             ) {
-                let (Some(from), Some(to), Some(edited)) = (
+                let (Some(from), Some(edited)) = (
                     self.association(source, source_id, &source_target),
-                    self.association(destination, destination_id, &target),
                     self.association(source, source_id, &target),
                 ) else {
                     self.error = Some(self.text(tr!("storage_move_failed")));
@@ -592,11 +621,30 @@ impl Hosts {
                 let password_edited = self.password_edited_for_move(&from, &edited, cx);
                 let source_preferences =
                     ProfilePreferences::new(&source_scope, &item.source, &source_target);
-                let destination_preferences =
-                    ProfilePreferences::new(&destination_scope, &item.destination, &target);
+                let linked_login = if matches!(source, Library::Team(..)) {
+                    self.keychain
+                        .read(cx)
+                        .linked_username(&from)
+                        .map(|username| {
+                            let destination =
+                                profile_id(&destination_scope, destination_id, &target);
+                            MovedIdentityLogin {
+                                username: username.to_owned(),
+                                retained: identities.iter().any(|edit| {
+                                    edit.identity.username == username
+                                        && edit
+                                            .identity
+                                            .links
+                                            .iter()
+                                            .any(|link| link.association == destination)
+                                }),
+                            }
+                        })
+                } else {
+                    None
+                };
                 credentials.push(CredentialMove {
                     from,
-                    to,
                     current,
                     password_edited,
                     same_target,
@@ -605,9 +653,16 @@ impl Hosts {
                             == alumnus_client_core::store::canonical_host(&target.host)
                         && source_target.username == target.username,
                     source_target,
+                    source_id,
+                    source_scope: source_scope.clone(),
                     destination_connection: destination.connection(),
+                    destination_id,
+                    destination_scope: destination_scope.clone(),
+                    destination_target: target,
+                    source_team: matches!(source, Library::Team(..)),
+                    destination_team: matches!(destination, Library::Team(..)),
+                    linked_login,
                     source_preferences,
-                    destination_preferences,
                     proxy_identities: proxy_identities.clone(),
                 });
                 moved_hosts.push((source_id, destination_id));
@@ -638,7 +693,7 @@ impl Hosts {
                 );
             }
             transfer.set_identity_link_edits(identity_links);
-            let result = if let Some(replica) = &destination_replica
+            let mut result = if let Some(replica) = &destination_replica
                 && (matches!(destination, Library::Team(_, _)) || source_replica.is_some())
             {
                 let Some(authorization) = authorization else {
@@ -667,6 +722,19 @@ impl Hosts {
                     .move_with_credentials(direction, transfer, credentials)
                     .await
             };
+            if let Ok((_, cleaned)) = &mut result
+                && !group_proxy_logins.is_empty()
+            {
+                *cleaned &= tokio::task::spawn_blocking(move || {
+                    let mut cleaned = true;
+                    for id in group_proxy_logins {
+                        cleaned &= ProxyLogin::save(&id, None).is_ok();
+                    }
+                    cleaned
+                })
+                .await
+                .unwrap_or(false);
+            }
             let mut views = Vec::new();
             for (library, replica) in [(source, source_replica), (destination, destination_replica)]
             {
@@ -802,6 +870,7 @@ impl Hosts {
             editor.scroll = previous.scroll.clone();
             self.editor = Some(editor);
             self.refresh_profile_credentials(window, cx);
+            self.refresh_team_credential_storage(cx);
         }
     }
 }

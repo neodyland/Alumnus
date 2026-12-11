@@ -8,6 +8,8 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use crate::{
+    credentials::profile_target_in,
+    ssh::Target,
     store::Store,
     sync_api::{self, SyncApi},
 };
@@ -144,6 +146,31 @@ impl Replica {
     pub async fn view(&self) -> Result<(Vec<Document>, Vec<SyncIssue>), Error> {
         let state = self.state().await?;
         Ok((state.documents(), state.sync_issues()))
+    }
+
+    pub(crate) async fn has_synced_ssh_endpoint(
+        &self,
+        host: EntityKey,
+        target: &Target,
+    ) -> Result<bool, Error> {
+        let state = self.state().await?;
+        let unresolved = state.entries.iter().any(|entry| {
+            entry.key == host
+                && entry
+                    .draft
+                    .as_ref()
+                    .is_some_and(|draft| draft.blocked.is_some())
+        });
+        let matches_endpoint = |documents: &[Document]| {
+            documents
+                .iter()
+                .find(|document| document.key() == host)
+                .and_then(|document| profile_target_in(document, documents))
+                .is_some_and(|(_, saved)| saved.host == target.host && saved.port == target.port)
+        };
+        Ok(!unresolved
+            && matches_endpoint(&state.remote_documents())
+            && matches_endpoint(&state.documents()))
     }
 
     pub async fn edit(&self, mutation: Mutation) -> Result<(), Error> {

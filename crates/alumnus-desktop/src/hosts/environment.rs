@@ -8,7 +8,7 @@ use gpui_component::{
 use gpui_kit_assets::IconName;
 use uuid::Uuid;
 
-use super::{Editor, Hosts, ProfileFields};
+use super::{Editor, Hosts};
 use crate::{
     tr,
     ui::{self, FIELD_HEIGHT, FIELD_ICON_GAP, MUTED},
@@ -83,17 +83,22 @@ impl Hosts {
     pub(super) fn environment_field(
         &self,
         environment: &EnvironmentEditor,
+        inherited: &[EnvironmentVariable],
         enabled: bool,
         cx: &Context<Self>,
     ) -> Button {
         let empty = environment.saved.is_empty();
         let title = self.text(tr!("environment_variable"));
-        let label = if empty {
+        let values = if empty { inherited } else { &environment.saved };
+        let mut label = if values.is_empty() {
             title.clone()
         } else {
-            summarize_environment(&environment.saved)
+            summarize_environment(values)
         };
-        let accessible_label = if empty {
+        if empty && !inherited.is_empty() {
+            label = self.text(tr!("inherited_setting_value", value = label.as_str()));
+        }
+        let accessible_label = if values.is_empty() {
             title
         } else {
             self.text(tr!("field_value", label = title, value = label.as_str()))
@@ -123,11 +128,10 @@ impl Hosts {
         &self,
         panel: Div,
         editor: &Editor,
-        profile: &ProfileFields,
         writable: bool,
         cx: &Context<Self>,
     ) -> Div {
-        let environment = &profile.environment;
+        let environment = &editor.connection.environment;
         let Some(rows) = environment.draft.as_ref() else {
             return panel;
         };
@@ -143,11 +147,17 @@ impl Hosts {
                 .all(|row| !row.name.read(cx).value().trim().is_empty());
         let label = editor.name.read(cx).value();
         let destination = if label.trim().is_empty() {
-            profile.host.read(cx).value()
+            editor
+                .profile
+                .as_ref()
+                .map(|profile| profile.host.read(cx).value())
+                .unwrap_or_default()
         } else {
             label
         };
-        let intro = if destination.trim().is_empty() {
+        let intro = if editor.group.is_some() {
+            self.text(tr!("environment_intro_group"))
+        } else if destination.trim().is_empty() {
             self.text(tr!("environment_intro"))
         } else {
             self.text(tr!("environment_intro_host", host = destination.as_str()))
@@ -289,7 +299,7 @@ impl Hosts {
     }
 
     fn active_environment_mut(&mut self) -> Option<&mut EnvironmentEditor> {
-        Some(&mut self.editor.as_mut()?.profile.as_mut()?.environment)
+        Some(&mut self.editor.as_mut()?.connection.environment)
     }
 
     fn environment_writable(&self) -> bool {
@@ -309,14 +319,11 @@ impl Hosts {
         let Some(editor) = self.editor.as_ref() else {
             return;
         };
-        let Some(profile) = editor.profile.as_ref() else {
-            return;
-        };
-        if profile.environment.saved.is_empty() && !self.cloud.can_write(editor.library) {
+        let environment = &editor.connection.environment;
+        if environment.saved.is_empty() && !self.cloud.can_write(editor.library) {
             return;
         }
-        let rows = profile
-            .environment
+        let rows = environment
             .saved
             .iter()
             .map(|variable| VariableRow::new(&variable.name, &variable.value, window, cx))

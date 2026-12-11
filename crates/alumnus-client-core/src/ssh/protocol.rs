@@ -7,6 +7,19 @@ pub struct Target {
     pub username: String,
 }
 
+impl Target {
+    pub fn is_port_change_from(&self, previous: &Self) -> bool {
+        self.port != previous.port
+            && self.username == previous.username
+            && self.matches_endpoint(&previous.host, self.port)
+    }
+
+    pub fn matches_endpoint(&self, host: &str, port: u16) -> bool {
+        self.port == port
+            && crate::store::canonical_host(&self.host) == crate::store::canonical_host(host)
+    }
+}
+
 pub const DEFAULT_PORT: u16 = 22;
 
 pub enum Authentication {
@@ -103,6 +116,10 @@ pub struct PtyOptions {
 
 pub enum Command {
     Input(Vec<u8>),
+    InputWithReceipt {
+        bytes: Vec<u8>,
+        written: oneshot::Sender<()>,
+    },
     Resize(TerminalSize),
 }
 

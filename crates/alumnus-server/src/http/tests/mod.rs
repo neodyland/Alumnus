@@ -27,8 +27,10 @@ use tokio::{net::TcpListener, sync::Notify, task::JoinHandle};
 
 mod authentication;
 mod fixture;
+mod interface_theme;
 mod personal_vault;
 mod replicas;
+mod team_credentials;
 mod team_vaults;
 
 use fixture::*;

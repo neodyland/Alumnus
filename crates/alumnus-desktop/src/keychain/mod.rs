@@ -23,7 +23,7 @@ use alumnus_client_core::store::Store;
 use gpui::{App, Entity, EntityId, PathPromptOptions, Subscription, Task, Window, prelude::*};
 use gpui_component::input::{InputEvent, InputState, TextareaState};
 use mf2::{Message, native::NativeI18n};
-pub(crate) use private::{PersonalCredentials, PersonalVaultUnlocked, PrivateLocation};
+pub(crate) use private::{KeySources, PersonalCredentials, PersonalVaultUnlocked, PrivateLocation};
 use std::{path::PathBuf, rc::Rc};
 use storage::{Error, KeyUpdate};
 pub use storage::{KeyEntry, Vault};

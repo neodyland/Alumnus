@@ -12,7 +12,9 @@ use gpui_component::{
 };
 use gpui_kit_assets::IconName;
 
-use super::{Document, Hosts, Library, TerminalTools, Uuid, snippet_matches, snippet_name};
+use super::{
+    Document, Hosts, Library, SnippetAction, TerminalTools, Uuid, snippet_matches, snippet_name,
+};
 use crate::{
     hosts::tabs::TabPane,
     sessions::Session,
@@ -575,6 +577,7 @@ impl Hosts {
         let action = script.clone();
         let run_record = record.clone();
         let paste_record = record.clone();
+        let copy_record = record.clone();
         let can_edit = record.is_some();
         let copied = self
             .snippets
@@ -643,10 +646,10 @@ impl Hosts {
                                                 if let Some(tab) = hosts.shell.active_tab {
                                                     hosts.error = None;
                                                     if let Some((library, document)) = &run_record {
-                                                        hosts.run_snippet(
+                                                        hosts.use_snippet(
                                                             *library,
                                                             document,
-                                                            Some(tab),
+                                                            SnippetAction::Run(Some(tab)),
                                                             window,
                                                             cx,
                                                         );
@@ -666,26 +669,51 @@ impl Hosts {
                                             .text_size(px(ui::TEXT_XS))
                                             .label(self.text(tr!("paste")))
                                             .on_click(cx.listener(move |hosts, _, window, cx| {
-                                                if paste_record.as_ref().is_some_and(
-                                                    |(_, document)| document.validate().is_err(),
-                                                ) {
-                                                    return;
-                                                }
-                                                if let Some(terminal) =
-                                                    hosts.active_snippet_terminal(cx)
-                                                {
-                                                    let pasted =
-                                                        terminal.update(cx, |terminal, cx| {
-                                                            terminal.focus.focus(window, cx);
-                                                            terminal.paste_snippet(&paste, cx)
-                                                        });
-                                                    hosts.error = (!pasted).then(|| {
-                                                        hosts.text(tr!("snippet_paste_unavailable"))
-                                                    });
-                                                    cx.notify();
+                                                if let Some(tab) = hosts.shell.active_tab {
+                                                    if let Some((library, document)) = &paste_record
+                                                    {
+                                                        hosts.use_snippet(
+                                                            *library,
+                                                            document,
+                                                            SnippetAction::Paste(tab),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    } else {
+                                                        hosts.paste_in_snippet_tab(
+                                                            tab, &paste, window, cx,
+                                                        );
+                                                    }
                                                 }
                                             })),
                                     )
+                                    .when_some(copy_record, |actions, (library, document)| {
+                                        let copied =
+                                            self.snippets.snippet_copy.as_ref().is_some_and(
+                                                |(scope, entry, _)| {
+                                                    *scope == library && *entry == id
+                                                },
+                                            );
+                                        actions.child(
+                                            ui::copy_button(
+                                                "copy-rail-snippet",
+                                                copied,
+                                                self.text(tr!("copy")),
+                                                &self.messages,
+                                            )
+                                            .on_click(
+                                                cx.listener(move |hosts, _, window, cx| {
+                                                    hosts.use_snippet(
+                                                        library,
+                                                        &document,
+                                                        SnippetAction::Copy,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }),
+                                            ),
+                                        )
+                                    })
                             })
                             .when(!in_terminal, |actions| {
                                 actions.child(
@@ -781,14 +809,14 @@ impl Hosts {
         let targets = matches!(&document, Document::Snippet { targets, .. } if !targets.is_empty());
         let button = Button::new("run-snippet")
             .primary()
-            .w_full()
+            .flex_1()
             .label(self.text(tr!("snippet_run")));
         if targets {
             return button
                 .disabled(!valid)
                 .on_click(cx.listener(move |hosts, _, window, cx| {
                     hosts.flush_snippet(cx);
-                    hosts.run_snippet(library, &document, None, window, cx);
+                    hosts.use_snippet(library, &document, SnippetAction::Run(None), window, cx);
                 }))
                 .into_any_element();
         }
@@ -814,8 +842,13 @@ impl Hosts {
                         PopupMenuItem::new(label.clone()).on_click(move |_, window, cx| {
                             let _ = weak.update(cx, |hosts, cx| {
                                 hosts.flush_snippet(cx);
-                                hosts.switch_tab(Some(id), window, cx);
-                                hosts.run_snippet(library, &document, Some(id), window, cx);
+                                hosts.use_snippet(
+                                    library,
+                                    &document,
+                                    SnippetAction::Run(Some(id)),
+                                    window,
+                                    cx,
+                                );
                             });
                         }),
                     )

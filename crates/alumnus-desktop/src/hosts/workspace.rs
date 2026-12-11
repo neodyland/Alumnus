@@ -129,7 +129,9 @@ impl Hosts {
             weak.update(cx, |this, cx| this.finish_before_close(window, cx))
                 .unwrap_or(true)
         });
-        let appearance = cx.new(|cx| Appearance::new(runtime.clone(), Rc::clone(&messages), cx));
+        let settings_owner = cx.weak_entity();
+        let appearance =
+            cx.new(|cx| Appearance::new(runtime.clone(), Rc::clone(&messages), settings_owner, cx));
         let keychain = cx.new(|_| Keychain::new(runtime.clone(), Rc::clone(&messages)));
         let logs =
             cx.new(|cx| Logs::new(&data_dir, runtime.clone(), Rc::clone(&messages), window, cx));

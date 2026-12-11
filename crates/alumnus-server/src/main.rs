@@ -61,7 +61,20 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
     let state = Arc::new(http::AppState {
         password,
-        sync: SyncService::new(pool, CursorCodec::new(&cursor_secret, generation)?),
+        sync: {
+            let sync = SyncService::new(pool, CursorCodec::new(&cursor_secret, generation)?);
+            match env::var("ALUMNUS_TEAM_CREDENTIAL_KEY") {
+                Ok(value) if !value.is_empty() => {
+                    let decoded = zeroize::Zeroizing::new(STANDARD.decode(value)?);
+                    if decoded.len() != 32 {
+                        return Err("ALUMNUS_TEAM_CREDENTIAL_KEY must contain 32 base64-encoded random bytes".into());
+                    }
+                    sync.with_team_credential_key(&decoded)?
+                }
+                Ok(_) | Err(env::VarError::NotPresent) => sync,
+                Err(error) => return Err(error.into()),
+            }
+        },
         identity,
     });
 

@@ -7,10 +7,12 @@ use std::{
 };
 
 use alumnus_client_core::ssh::{self, Command, Event, mosh};
-use portable_pty::CommandBuilder;
 use tokio::{runtime::Handle, time};
 
-use super::{local::Event as PtyEvent, local_pty};
+use super::{
+    local::Event as PtyEvent,
+    local_pty::{self, PtyCommand},
+};
 
 pub(crate) fn launcher() -> Result<mosh::Launch, mosh::Error> {
     let path = executable().ok_or(mosh::Error::ClientMissing)?;
@@ -55,7 +57,7 @@ async fn run(path: PathBuf, session: mosh::ClientSession) -> Result<Option<u32>,
         events,
         cancel,
     } = session;
-    let mut command = CommandBuilder::new(path);
+    let mut command = PtyCommand::new(path);
     let ip = match endpoint.address {
         SocketAddr::V6(address) if address.scope_id() != 0 => {
             format!("{}%{}", address.ip(), address.scope_id())

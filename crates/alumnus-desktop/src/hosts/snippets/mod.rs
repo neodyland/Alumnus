@@ -7,7 +7,7 @@ use crate::{
     tr,
     ui::PanelMotion,
 };
-use alumnus_sync_protocol::{EntityKind, MAX_SNIPPET_TARGETS};
+use alumnus_sync_protocol::{EntityKind, MAX_SNIPPET_TARGETS, SnippetInput};
 use gpui::{App, Entity, FocusHandle, ScrollHandle, Subscription, Task, Window, prelude::*};
 use gpui_component::{
     input::{InputEvent, InputState, TextareaState},
@@ -15,13 +15,16 @@ use gpui_component::{
 };
 use std::collections::HashMap;
 mod editor;
+mod inputs;
+mod run_inputs;
 mod storage;
 mod tools;
 mod view;
+use inputs::InputEditor;
 use tools::SnippetRail;
 pub(super) use tools::TerminalPanel;
 
 mod library;
 
-use library::SnippetEditor;
+use library::{SnippetAction, SnippetEditor};
 pub(in crate::hosts) use library::{Snippets, TerminalTools, snippet_matches, snippet_name};

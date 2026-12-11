@@ -1,6 +1,8 @@
 use alumnus_sync_protocol::{
     ApiError, CreateVault, EntityKind, ErrorCode, InviteToVault, Operation, PasswordLogin,
-    PasswordRefresh, PasswordTokens, SignInConfiguration, TeamVault, VaultInvitation, VaultMember,
+    PasswordRefresh, PasswordTokens, SetVaultArchive, SignInConfiguration,
+    TeamCredentialEditRecord, TeamCredentialRecord, TeamCredentialUpdate, TeamVault,
+    VaultInvitation, VaultMember,
 };
 use axum::{
     Extension, Json, Router,

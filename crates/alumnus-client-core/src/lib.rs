@@ -13,6 +13,7 @@ pub mod oidc;
 pub mod private_vault;
 pub mod quick_connect;
 pub mod replica;
+pub mod snippet;
 pub mod ssh;
 pub mod store;
 pub mod sync_api;

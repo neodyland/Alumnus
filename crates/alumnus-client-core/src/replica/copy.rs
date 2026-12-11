@@ -307,9 +307,31 @@ fn copy_hosts(
                 pending.push(group);
             }
         }
+        if let Some(id) = source.startup_snippet() {
+            let snippet = EntityKey {
+                kind: EntityKind::Snippet,
+                id,
+            };
+            if sources.contains_key(&snippet) && selected.insert(snippet) {
+                pending.push(snippet);
+            }
+        }
         let jump_hosts = match source {
             Document::Profile { jump_hosts, .. } => jump_hosts.as_deref().unwrap_or_default(),
             Document::Group { settings, .. } => settings.jump_hosts.as_deref().unwrap_or_default(),
+            Document::Snippet { package_id, .. } => {
+                if let Some(id) = package_id {
+                    let package = EntityKey {
+                        kind: EntityKind::SnippetPackage,
+                        id: *id,
+                    };
+                    if sources.contains_key(&package) && selected.insert(package) {
+                        pending.push(package);
+                    }
+                }
+                continue;
+            }
+            Document::SnippetPackage { .. } => continue,
             _ => return Err(Error::MissingRecord),
         };
         for &id in jump_hosts {
@@ -330,6 +352,8 @@ fn copy_hosts(
     let mut groups = Vec::new();
     let mut group_depth = HashMap::new();
     let mut profiles = Vec::new();
+    let mut packages = Vec::new();
+    let mut snippets = Vec::new();
     let mut hosts = Vec::new();
     for (key, id) in &copies {
         let source = *sources.get(key).ok_or(Error::MissingRecord)?;
@@ -344,6 +368,16 @@ fn copy_hosts(
                 .copied()
         });
         document.set_parent_group(parent);
+        if let Some(startup) = document.startup_snippet_mut() {
+            *startup = startup.and_then(|id| {
+                copies
+                    .get(&EntityKey {
+                        kind: EntityKind::Snippet,
+                        id,
+                    })
+                    .copied()
+            });
+        }
         match &mut document {
             Document::Group {
                 id: group,
@@ -405,11 +439,45 @@ fn copy_hosts(
                 }
                 profiles.push(document);
             }
+            Document::SnippetPackage { id: package, .. } => {
+                *package = *id;
+                packages.push(document);
+            }
+            Document::Snippet {
+                id: snippet,
+                package_id,
+                targets,
+                ..
+            } => {
+                *snippet = *id;
+                *package_id = package_id.and_then(|id| {
+                    copies
+                        .get(&EntityKey {
+                            kind: EntityKind::SnippetPackage,
+                            id,
+                        })
+                        .copied()
+                });
+                targets.retain_mut(|target| {
+                    if let Some(id) = copies.get(&EntityKey {
+                        kind: EntityKind::Profile,
+                        id: *target,
+                    }) {
+                        *target = *id;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                snippets.push(document);
+            }
             _ => return Err(Error::InvalidResponse),
         }
     }
     groups.sort_by_key(|document| group_depth[&document.key().id]);
     groups.extend(profiles);
+    groups.extend(packages);
+    groups.extend(snippets);
     Ok((groups, hosts))
 }
 

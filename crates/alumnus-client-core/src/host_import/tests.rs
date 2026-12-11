@@ -144,7 +144,10 @@ mod reconciling {
     use alumnus_sync_protocol::{Document, ProxyKind, ProxySettings, TerminalSettings};
     use uuid::Uuid;
 
-    use super::super::{Duplicates, Host, Mode, Preview, Update, reconcile, validate_import};
+    use super::super::{
+        Credential, Duplicates, Host, Mode, Plan, Preview, Update, reconcile, validate_import,
+    };
+    use crate::credentials::{profile_id, profile_target_in};
 
     fn existing_profile(id: u128, host: &str, port: Option<u16>, group: Option<u128>) -> Document {
         Document::Profile {
@@ -156,7 +159,7 @@ mod reconciling {
             group_id: group.map(Uuid::from_u128),
             backspace: None,
             terminal: TerminalSettings {
-                mosh: true,
+                mosh: Some(true),
                 ..Default::default()
             },
             proxy: Some(ProxySettings {
@@ -182,11 +185,20 @@ mod reconciling {
         }
     }
 
+    fn group_with_port(id: u128, name: &str, port: u16) -> Document {
+        let mut group = existing_group(id, name, None);
+        if let Document::Group { settings, .. } = &mut group {
+            settings.port = Some(port);
+        }
+        group
+    }
+
     fn existing_snippet(id: u128, name: &str, script: &str) -> Document {
         Document::Snippet {
             id: Uuid::from_u128(id),
             name: name.into(),
             script: script.into(),
+            inputs: Vec::new(),
             package_id: None,
             targets: Vec::new(),
         }
@@ -243,6 +255,70 @@ mod reconciling {
             [other_user]
         );
         validate_import(&reconciled.changes, &existing).unwrap();
+    }
+
+    #[test]
+    fn same_address_and_username_do_not_match_on_different_inherited_ports() {
+        let existing = [
+            group_with_port(1, "Production", 2200),
+            existing_profile(2, "server.example", None, Some(1)),
+        ];
+        let imported = [
+            group_with_port(3, "Production", 2222),
+            existing_profile(4, "server.example", None, Some(3)),
+        ];
+        let reconciled = reconcile(&imported, &existing, Mode::Replace);
+        assert!(reconciled.changes.updated.is_empty());
+        assert_eq!(reconciled.duplicates.hosts, 0);
+        let added = &reconciled.changes.added[0];
+        assert_eq!(added.parent_group(), Some(existing[0].key().id));
+        assert_eq!(profile_target_in(added, &existing).unwrap().1.port, 2222);
+    }
+
+    #[test]
+    fn restored_credentials_use_the_port_of_a_reused_group() {
+        let existing = [
+            group_with_port(1, "Production", 2222),
+            existing_profile(2, "server.example", None, Some(1)),
+        ];
+        let imported = [
+            group_with_port(3, "Production", 2222),
+            existing_profile(4, "server.example", None, Some(3)),
+        ];
+        let mut reconciled = reconcile(&imported, &existing, Mode::Replace);
+        let plan = Plan {
+            credentials: vec![Credential {
+                profile: imported[1].key().id,
+                password: None,
+                key: Some(0),
+            }],
+            ..Default::default()
+        };
+        let (writes, missing) =
+            plan.prepare_credentials(&mut reconciled, &existing, "local", false);
+        let (id, target) = profile_target_in(&existing[1], &existing).unwrap();
+        assert_eq!(missing, 0);
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0].key, Some(0));
+        assert_eq!(writes[0].association, profile_id("local", id, &target));
+        assert!(writes[0].matches_destination(&existing));
+        let changed = [group_with_port(1, "Production", 2200), existing[1].clone()];
+        assert!(!writes[0].matches_destination(&changed));
+    }
+
+    #[test]
+    fn team_import_keeps_a_username_on_the_device_even_without_a_password_or_key() {
+        let imported = [existing_profile(1, "server.example", None, None)];
+        let mut reconciled = reconcile(&imported, &[], Mode::Add);
+        let (writes, missing) =
+            Plan::default().prepare_credentials(&mut reconciled, &[], "team", true);
+        let shared = &reconciled.changes.added[0];
+        assert!(matches!(shared, Document::Profile { username, .. } if username.is_empty()));
+        let (id, target) = profile_target_in(shared, &[]).unwrap();
+        assert_eq!(missing, 0);
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0].username.as_deref(), Some("alice"));
+        assert_eq!(writes[0].association, profile_id("team", id, &target));
     }
 
     #[test]
@@ -352,6 +428,36 @@ mod reconciling {
             }]
         );
         assert_eq!(reconciled.duplicates.snippets, 1);
+    }
+
+    #[test]
+    fn replace_only_updates_same_named_snippets_in_the_same_package() {
+        let package = |id, name: &str| Document::SnippetPackage {
+            id: Uuid::from_u128(id),
+            name: name.to_owned(),
+        };
+        let deployment = |id, package, script| {
+            let mut snippet = existing_snippet(id, "Deploy", script);
+            if let Document::Snippet { package_id, .. } = &mut snippet {
+                *package_id = Some(Uuid::from_u128(package));
+            }
+            snippet
+        };
+        let existing = [
+            package(1, "Production"),
+            package(2, "Staging"),
+            deployment(3, 1, "echo production"),
+            deployment(4, 2, "echo old staging"),
+        ];
+        let imported = [package(5, "Staging"), deployment(6, 5, "echo new staging")];
+        let reconciled = reconcile(&imported, &existing, Mode::Replace);
+        assert_eq!(
+            reconciled.changes.updated,
+            [Update {
+                expected: existing[3].clone(),
+                document: deployment(4, 2, "echo new staging"),
+            }]
+        );
     }
 
     #[test]

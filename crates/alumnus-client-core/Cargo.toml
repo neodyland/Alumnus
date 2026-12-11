@@ -61,9 +61,9 @@ rcgen.workspace = true
 rsa.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1.1.6", features = ["fs"] }
+rustix = { version = "1", features = ["fs"] }
 
 [target."cfg(windows)".dependencies]
 ciborium = { version = "0.2", optional = true }
 p256 = { version = "0.14", default-features = false, features = ["ecdsa"], optional = true }
-windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Networking_WindowsWebServices", "Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Networking_WindowsWebServices", "Win32_Storage_FileSystem", "Win32_System_LibraryLoader"] }

@@ -220,7 +220,8 @@ pub fn vertical_scroll(region: Stateful<Div>, scroll: &ScrollHandle) -> Stateful
     region
         .overflow_y_scroll()
         .track_scroll(scroll)
-        .vertical_scrollbar(scroll)
+        // The child layout moves with the content, but the handle's viewport stays fixed.
+        .child(Scrollbar::vertical(scroll))
 }
 
 pub fn loading_icon(size: f32, cx: &App) -> gpui::AnyElement {

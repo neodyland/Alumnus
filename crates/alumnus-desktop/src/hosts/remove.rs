@@ -231,6 +231,21 @@ impl Hosts {
         let replica = request.replica.clone();
         let batch = matches!(records, RecordRemoval::Selection(_));
         let scope = self.credential_scope(library);
+        let linked_logins = records
+            .records()
+            .iter()
+            .filter(|_| matches!(library, Library::Team(..)))
+            .filter_map(|document| {
+                let (id, target) = self.effective_profile_target(library, document)?;
+                let association = self.association(library, id, &target)?;
+                let username = self
+                    .keychain
+                    .read(cx)
+                    .linked_username(&association)?
+                    .to_owned();
+                Some((association, username))
+            })
+            .collect();
         if replica.is_some() {
             self.cloud.cancel_library_sync(library);
         }
@@ -241,7 +256,7 @@ impl Hosts {
         cx.notify();
         let work = self.runtime.spawn(async move {
             records
-                .execute(&store, replica.as_deref(), scope.as_deref())
+                .execute(&store, replica.as_deref(), scope.as_deref(), linked_logins)
                 .await
         });
         cx.spawn_in(window, async move |session, cx| {

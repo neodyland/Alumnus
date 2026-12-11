@@ -4,7 +4,8 @@ Version 1. Implemented in `crates/alumnus-client-core/src/backup/`.
 
 An Alumnus backup holds the records of one library (the local library or one cloud vault): hosts,
 groups, snippets, snippet packages and port forwarding rules. It can also hold the saved passwords
-and SSH keys of those hosts, encrypted under a passphrase the user chooses at export time.
+and SSH keys of those hosts, along with device-private SSH usernames. These values are encrypted
+under a passphrase the user chooses at export time.
 
 The Export section of the Import / Export page writes these files. The "Alumnus backup" source on
 the same page reads them.
@@ -16,7 +17,8 @@ A backup is one UTF-8 JSON document. Alumnus suggests the name
 lowercase, with each run of characters that are not letters or digits replaced by one `-`.
 A name that ends up empty becomes `library`.
 
-Alumnus refuses to read a file larger than 16 MiB (16,777,216 bytes).
+Alumnus reads and writes files up to 16 MiB (16,777,216 bytes). An exported library must contain
+at most 1,024 records.
 
 Alumnus writes a backup through a temporary file in the target directory and then renames it into
 place. The path therefore holds either its old content or the complete backup. On Unix the file is
@@ -67,7 +69,7 @@ kinds:
 | `kind`            | Record                | References it carries                                                         |
 | ----------------- | --------------------- | ----------------------------------------------------------------------------- |
 | `profile`         | A host                | `group_id`, `jump_hosts[]`, `terminal.startup_snippet`                        |
-| `group`           | A host group          | `parent_id`, `settings.jump_hosts[]` (`settings.identity` is always cleared)  |
+| `group`           | A host group          | `parent_id`, `settings.jump_hosts[]`, `settings.startup_snippet`              |
 | `snippet`         | A snippet             | `package_id`, `targets[]`                                                     |
 | `snippet_package` | A snippet package     | none                                                                          |
 | `forwarding_rule` | A port forwarding rule | `ssh_host`                                                                   |
@@ -179,12 +181,13 @@ backups with secrets must reproduce this canonical form exactly.
   so they are counted as unreadable and left out.
 - **`credentials[]`** give the saved sign-in of one exported host:
   - `profile` is the `id` of a `profile` document in this backup.
+  - `username` is the device-private SSH username, when one is saved for a Team Vault host.
   - `password` is the host's saved password. It is left out when there is none.
   - `key` is the `id` of an entry in `keys` that the host signs in with. It is left out when
     there is none.
 
-  A credential has at least one of `password` and `key`. A host whose key could not be exported
-  keeps only its password, and is dropped from the list if it has none.
+  A credential contains a username, password, or key. If a key cannot be exported, any username
+  or password is still included.
 
 ## Import
 
@@ -207,15 +210,17 @@ Reading a backup goes through these steps, in order:
 6. **Review and apply.** From here the backup goes through the same review as every other import.
    The user picks a destination library and chooses either Add or "Update duplicates in place", and
    is warned about duplicates:
-   - Hosts match on address, port (unset means 22) and username.
+   - Hosts match on address, effective SSH port, and username.
    - Groups match on their path of names from the top level.
-   - Snippets and snippet packages match by name.
+   - Snippets match by name within the same package. Snippet packages match by name.
    - Forwarding rules never match, so they are always added.
 
    In replace mode, an updated host keeps its current group when the imported host has none.
+   If reusing a group would change the imported host's effective port, the import sets the port
+   explicitly on the host.
 7. **Secrets.** Keys are added to the destination device's Keychain under new ids. A key that is
    already there is reused. Each credential is then saved for its host in the destination library,
-   pointing at the new key id.
+   pointing at the new key id. Imported login names are saved on the device for Team Vault hosts.
 
 ## Generated passphrases
 

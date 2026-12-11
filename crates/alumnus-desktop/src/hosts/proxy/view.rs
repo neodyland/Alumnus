@@ -19,14 +19,16 @@ impl Hosts {
     pub(in crate::hosts) fn proxy_field(
         &self,
         field: &ProxyField,
+        inherited: Option<&alumnus_sync_protocol::ProxySettings>,
         enabled: bool,
         cx: &Context<Self>,
     ) -> Button {
-        let label = field
-            .saved
-            .as_ref()
-            .map_or_else(|| self.text(tr!("proxy")), |proxy| proxy.address());
-        let accessible_name = field.saved.as_ref().map_or_else(
+        let proxy = field.saved.as_ref().or(inherited);
+        let mut label = proxy.map_or_else(|| self.text(tr!("proxy")), |proxy| proxy.address());
+        if field.saved.is_none() && inherited.is_some() {
+            label = self.text(tr!("inherited_setting_value", value = label.as_str()));
+        }
+        let accessible_name = proxy.map_or_else(
             || label.clone(),
             |_| self.text(tr!("proxy_field_value", endpoint = label.as_str())),
         );

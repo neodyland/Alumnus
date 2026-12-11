@@ -154,17 +154,14 @@ pub(crate) fn map_references(document: &mut Document, map: impl Fn(Uuid) -> Opti
     let map_all = |ids: &mut Vec<Uuid>| *ids = ids.iter().filter_map(|&id| map(id)).collect();
     let parent = document.parent_group().and_then(&map);
     document.set_parent_group(parent);
+    if let Some(snippet) = document.startup_snippet_mut() {
+        *snippet = snippet.and_then(&map);
+    }
     match document {
         Document::Profile {
-            jump_hosts,
-            terminal,
+            jump_hosts: Some(jump_hosts),
             ..
-        } => {
-            if let Some(jump_hosts) = jump_hosts {
-                map_all(jump_hosts);
-            }
-            terminal.startup_snippet = terminal.startup_snippet.and_then(&map);
-        }
+        } => map_all(jump_hosts),
         Document::Group { settings, .. } => {
             if let Some(jump_hosts) = &mut settings.jump_hosts {
                 map_all(jump_hosts);
@@ -352,6 +349,7 @@ impl Preview {
             id: Uuid::new_v4(),
             name: name.trim().to_owned(),
             script: script.to_owned(),
+            inputs: Vec::new(),
             package_id: None,
             targets: Vec::new(),
         };

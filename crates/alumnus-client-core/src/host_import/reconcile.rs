@@ -28,6 +28,18 @@ pub struct Duplicates {
 pub struct Changes {
     pub added: Vec<Document>,
     pub updated: Vec<Update>,
+    /// Existing groups whose settings were used to plan this import, never written back.
+    pub expected_groups: Vec<Document>,
+}
+
+impl Changes {
+    pub(crate) fn matches_existing(&self, stored: &[Document]) -> bool {
+        self.updated
+            .iter()
+            .map(|update| &update.expected)
+            .chain(&self.expected_groups)
+            .all(|expected| stored.contains(expected))
+    }
 }
 
 /// An overwrite of `expected`, rejected if the stored document no longer equals it.
@@ -53,7 +65,10 @@ enum Identity {
         port: u16,
         username: String,
     },
-    Group(Vec<String>),
+    Group {
+        parent: Option<Uuid>,
+        name: String,
+    },
     Snippet {
         package: Option<Uuid>,
         name: String,
@@ -94,18 +109,6 @@ fn identities<'a>(
     documents: &'a [Document],
     usernames: &'a HashMap<Uuid, String>,
 ) -> impl Iterator<Item = (Identity, &'a Document)> {
-    let names: HashMap<Uuid, (&str, Option<Uuid>)> = documents
-        .iter()
-        .filter_map(|document| match document {
-            Document::Group {
-                id,
-                name,
-                parent_id,
-                ..
-            } => Some((*id, (name.as_str(), *parent_id))),
-            _ => None,
-        })
-        .collect();
     documents.iter().filter_map(move |document| {
         let identity = match document {
             Document::Profile { id, .. } => {
@@ -120,7 +123,12 @@ fn identities<'a>(
                         .to_owned(),
                 }
             }
-            Document::Group { id, .. } => Identity::Group(group_path(&names, *id)?),
+            Document::Group {
+                name, parent_id, ..
+            } => Identity::Group {
+                parent: *parent_id,
+                name: name.trim().to_owned(),
+            },
             Document::Snippet {
                 name, package_id, ..
             } if !name.trim().is_empty() => Identity::Snippet {
@@ -132,22 +140,6 @@ fn identities<'a>(
         };
         Some((identity, document))
     })
-}
-
-/// Names from the root to `id`, or `None` for a group whose ancestry is broken or cyclic.
-fn group_path(names: &HashMap<Uuid, (&str, Option<Uuid>)>, id: Uuid) -> Option<Vec<String>> {
-    let mut path = Vec::new();
-    let mut next = Some(id);
-    while let Some(id) = next {
-        if path.len() == names.len() {
-            return None;
-        }
-        let (name, parent) = names.get(&id)?;
-        path.push(name.trim().to_owned());
-        next = *parent;
-    }
-    path.reverse();
-    Some(path)
 }
 
 fn sort_name(document: &Document) -> &str {
@@ -183,14 +175,17 @@ pub fn reconcile_with_usernames(
     let mut reconciled = Reconciled::default();
     let mut replaced: HashMap<Uuid, &Document> = HashMap::new();
     let mut claimed = HashSet::new();
-    let mut packages = HashMap::new();
+    let mut containers = HashMap::new();
     for (mut identity, document) in identities(imported, &HashMap::new()) {
-        if let Identity::Snippet {
+        if let Identity::Group {
+            parent: Some(id), ..
+        }
+        | Identity::Snippet {
             package: Some(id), ..
         } = &mut identity
         {
-            // A newly added package cannot have existing snippets.
-            let Some(destination) = packages.get(id) else {
+            // A newly added parent cannot have existing children, even under a duplicate name.
+            let Some(destination) = containers.get(id) else {
                 continue;
             };
             *id = *destination;
@@ -206,8 +201,13 @@ pub fn reconcile_with_usernames(
             _ => duplicates.snippets += 1,
         }
         let first = claimed.insert(found.key());
-        if first && matches!(document, Document::SnippetPackage { .. }) {
-            packages.insert(document.key().id, found.key().id);
+        if first
+            && matches!(
+                document,
+                Document::Group { .. } | Document::SnippetPackage { .. }
+            )
+        {
+            containers.insert(document.key().id, found.key().id);
         }
         if mode == Mode::Replace && first {
             replaced.insert(document.key().id, found);
@@ -287,6 +287,31 @@ pub fn reconcile_with_usernames(
             expected: existing.clone(),
             document: updated,
         });
+    }
+    let changes = &mut reconciled.changes;
+    let mut groups: HashMap<_, _> = existing
+        .iter()
+        .filter_map(|group| match group {
+            Document::Group { id, .. } => Some((*id, group)),
+            _ => None,
+        })
+        .collect();
+    // An update may also keep its existing parent when the source omits the group.
+    let parents = changes
+        .added
+        .iter()
+        .chain(changes.updated.iter().map(|update| &update.document))
+        .filter_map(Document::parent_group);
+    let reused = imported.iter().filter_map(|document| match document {
+        Document::Group { id, .. } => reconciled.remap.get(id).copied(),
+        _ => None,
+    });
+    for id in reused.chain(parents) {
+        let mut next = Some(id);
+        while let Some(group) = next.and_then(|id| groups.remove(&id)) {
+            changes.expected_groups.push(group.clone());
+            next = group.parent_group();
+        }
     }
     reconciled
 }

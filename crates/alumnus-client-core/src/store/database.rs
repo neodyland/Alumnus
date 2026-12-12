@@ -655,7 +655,7 @@ impl Store {
     }
 
     /// Adds and updates the records of an import in one transaction, failing with
-    /// [`StoreError::HostsChanged`] if an added key exists or an updated record changed.
+    /// [`StoreError::HostsChanged`] if an added key exists or an updated record or reused group changed.
     pub async fn import_local_hosts(
         &self,
         changes: &crate::host_import::Changes,
@@ -666,10 +666,7 @@ impl Store {
             .added
             .iter()
             .any(|document| stored.iter().any(|stored| stored.key() == document.key()))
-            || changes
-                .updated
-                .iter()
-                .any(|update| !stored.contains(&update.expected))
+            || !changes.matches_existing(&stored)
         {
             return Err(StoreError::HostsChanged);
         }

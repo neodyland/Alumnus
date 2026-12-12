@@ -178,7 +178,7 @@ impl Replica {
     }
 
     /// Adds and updates the records of an import in one draft, failing with [`Error::Conflict`]
-    /// if an added key exists or an updated record changed.
+    /// if an added key exists or an updated record or reused group changed.
     pub async fn import_hosts(
         &self,
         changes: crate::host_import::Changes,
@@ -200,10 +200,7 @@ impl Replica {
                     .entries
                     .iter()
                     .any(|entry| entry.key == document.key())
-            }) || changes
-                .updated
-                .iter()
-                .any(|update| !documents.contains(&update.expected))
+            }) || !changes.matches_existing(&documents)
             {
                 return Err(Error::Conflict);
             }

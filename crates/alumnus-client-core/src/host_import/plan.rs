@@ -88,16 +88,29 @@ impl Plan {
                 Some(Document::Profile { username, .. }) => username.as_str(),
                 _ => "",
             };
+            let has_login = !username.trim().is_empty();
+            let credential = credentials.remove(id);
+            let password = credential.and_then(|value| value.password.as_ref());
+            if !has_login && password.is_some() {
+                prepared.skipped_passwords += 1;
+            }
+            let password = password.filter(|_| has_login).cloned();
+            // Keys still locked at submission were skipped. Keep the other key indices stable.
+            let key = credential.and_then(|value| value.key).filter(|&index| {
+                self.keys
+                    .get(index)
+                    .is_some_and(|key| !key.requires_passphrase())
+            });
             // A login resolved through a group is a match, not a new host-level override.
             if !team
                 && group_id.is_some()
                 && previous.and_then(Document::parent_group) == *group_id
-                && !credentials.contains_key(id)
+                && password.is_none()
+                && key.is_none()
             {
                 shared_username.clone_into(username);
                 continue;
             }
-            let has_login = !username.trim().is_empty();
             let private_username = if team {
                 let imported = std::mem::replace(username, shared_username.to_owned());
                 has_login.then_some(imported)
@@ -105,15 +118,9 @@ impl Plan {
                 None
             };
             let Some((id, target)) = credentials::profile_target_in(document, &groups) else {
+                prepared.unassociated += usize::from(credential.is_some());
                 continue;
             };
-            let credential = credentials.remove(&id);
-            let password = credential.and_then(|value| value.password.as_ref());
-            if !has_login && password.is_some() {
-                prepared.skipped_passwords += 1;
-            }
-            let password = password.filter(|_| has_login).cloned();
-            let key = credential.and_then(|value| value.key);
             if (password.is_some() || key.is_some())
                 && let Document::Profile {
                     prefer_group_credentials,
@@ -134,7 +141,7 @@ impl Plan {
                 });
             }
         }
-        prepared.unassociated = credentials.len();
+        prepared.unassociated += credentials.len();
         prepared
     }
 }

@@ -1,5 +1,5 @@
 use super::*;
-use crate::host_import::{Changes, Update};
+use crate::host_import::{Changes, Mode, Update, reconcile};
 use crate::store::StoreError;
 
 #[tokio::test]
@@ -134,7 +134,7 @@ async fn moving_a_host_unlinks_confirmed_references_and_rebinds_its_identity() {
 fn added(documents: &[Document]) -> Changes {
     Changes {
         added: documents.to_vec(),
-        updated: Vec::new(),
+        ..Default::default()
     }
 }
 
@@ -175,6 +175,51 @@ pub(super) async fn host_import_keeps_batches_atomic_in_local_storage_and_the_re
 }
 
 #[tokio::test]
+async fn import_rechecks_reused_groups_before_writing_hosts() {
+    let parent = group(Uuid::new_v4(), "Prod").into_document().unwrap();
+    let mut child = group(Uuid::new_v4(), "Web").into_document().unwrap();
+    child.set_parent_group(Some(parent.key().id));
+    let other = group(Uuid::new_v4(), "Unrelated").into_document().unwrap();
+    let existing = [parent, child, other];
+    let imported_parent = group(Uuid::new_v4(), "Prod").into_document().unwrap();
+    let mut imported_child = group(Uuid::new_v4(), "Web").into_document().unwrap();
+    imported_child.set_parent_group(Some(imported_parent.key().id));
+    let mut host = profile(Uuid::new_v4(), imported_child.key().id)
+        .into_document()
+        .unwrap();
+    if let Document::Profile { port, .. } = &mut host {
+        *port = None;
+    }
+    let imported = [imported_parent, imported_child, host];
+    let changes = reconcile(&imported, &existing, Mode::Replace).changes;
+    assert_eq!(changes.added.len(), 1);
+    assert_eq!(changes.added[0].parent_group(), Some(existing[1].key().id));
+
+    for index in 0..existing.len() {
+        let (store, replica) = storage_replica(Vec::new()).await;
+        store.import_local_hosts(&added(&existing)).await.unwrap();
+        replica.import_hosts(added(&existing)).await.unwrap();
+        let mut changed = existing[index].clone();
+        if let Document::Group { settings, .. } = &mut changed {
+            settings.port = Some(2222);
+        }
+        store.save_local(&changed).await.unwrap();
+        replica.edit(Mutation::put(changed)).await.unwrap();
+        let local = store.import_local_hosts(&changes).await;
+        let synced = replica.import_hosts(changes.clone()).await;
+        if index == 2 {
+            assert!(local.unwrap().contains(&changes.added[0]));
+            assert!(synced.unwrap().0.contains(&changes.added[0]));
+        } else {
+            assert!(matches!(local, Err(StoreError::HostsChanged)));
+            assert!(matches!(synced, Err(Error::Conflict)));
+            assert_eq!(store.local_documents().await.unwrap().len(), existing.len());
+            assert_eq!(replica.documents().await.unwrap().len(), existing.len());
+        }
+    }
+}
+
+#[tokio::test]
 pub(super) async fn host_import_updates_unchanged_records_and_rejects_changed_ones() {
     let (store, replica) = storage_replica(Vec::new()).await;
     let group_id = Uuid::new_v4();
@@ -201,6 +246,7 @@ pub(super) async fn host_import_updates_unchanged_records_and_rejects_changed_on
             expected: host.clone(),
             document: renamed.clone(),
         }],
+        ..Default::default()
     };
     let stored = store.import_local_hosts(&changes).await.unwrap();
     let (synced, _) = replica.import_hosts(changes.clone()).await.unwrap();
@@ -221,6 +267,7 @@ pub(super) async fn host_import_updates_unchanged_records_and_rejects_changed_on
             expected: host,
             document: renamed.clone(),
         }],
+        ..Default::default()
     };
     assert!(matches!(
         store.import_local_hosts(&stale).await,

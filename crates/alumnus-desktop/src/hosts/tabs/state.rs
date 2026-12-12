@@ -710,6 +710,11 @@ impl Hosts {
             self.selection = None;
             self.flush_editor(cx);
         }
+        if self.shell.active_tab != id
+            && let Some(terminal) = self.active_tab().and_then(|tab| tab.panel_terminal(cx))
+        {
+            terminal.update(cx, |terminal, _| terminal.deactivate());
+        }
         self.shell.active_tab = id;
         let logs_visible = id.is_none() && self.shell.workspace == Workspace::Logs;
         self.logs

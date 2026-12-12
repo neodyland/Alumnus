@@ -145,10 +145,18 @@ mod reconciling {
     use uuid::Uuid;
 
     use super::super::{
-        Credential, Duplicates, Host, Mode, Plan, Preview, Update, matching_profiles, reconcile,
-        reconcile_with_usernames, validate_import,
+        Credential, Duplicates, Host, Key, Mode, Plan, Preview, Update, matching_profiles,
+        reconcile, reconcile_with_usernames, validate_import,
     };
     use crate::credentials::{ProfileCredentials, profile_id, profile_target_in};
+
+    fn import_key() -> Key {
+        Key::new(
+            "test".into(),
+            crate::keys::generate(crate::keys::KeyGeneration::Ed25519, None).unwrap(),
+            Default::default(),
+        )
+    }
 
     fn existing_profile(id: u128, host: &str, port: Option<u16>, group: Option<u128>) -> Document {
         Document::Profile {
@@ -288,6 +296,7 @@ mod reconciling {
         ];
         let mut reconciled = reconcile(&imported, &existing, Mode::Replace);
         let plan = Plan {
+            keys: vec![import_key()],
             credentials: vec![Credential {
                 profile: imported[1].key().id,
                 host_fingerprint: None,
@@ -425,6 +434,7 @@ mod reconciling {
                 for key in [None, Some(0)] {
                     let mut reconciled = reconcile(&imported, &[], Mode::Add);
                     let plan = Plan {
+                        keys: vec![import_key()],
                         credentials: vec![Credential {
                             profile: imported[0].key().id,
                             host_fingerprint: Some("original-pin".into()),
@@ -482,6 +492,61 @@ mod reconciling {
         assert_eq!(repeated.changes.updated[0].expected, *shared);
         assert_eq!(repeated.changes.updated[0].document, *shared);
         assert_eq!(writes[0].username.as_deref(), Some("alice"));
+    }
+
+    #[test]
+    fn skipped_key_only_replaces_group_credentials_if_a_password_remains() {
+        let mut existing = [
+            existing_group(1, "Prod", None),
+            existing_profile(2, "server.example", None, Some(1)),
+        ];
+        if let Document::Group { settings, .. } = &mut existing[0] {
+            settings.identity = Some(Uuid::from_u128(10));
+        }
+        if let Document::Profile {
+            username,
+            prefer_group_credentials,
+            ..
+        } = &mut existing[1]
+        {
+            username.clear();
+            *prefer_group_credentials = true;
+        }
+        let mut plan = Plan::default();
+        let profile = import_host(&mut plan.preview, "server.example", "alice", &["Prod"]);
+        plan.keys.push(Key::new(
+            "locked".into(),
+            zeroize::Zeroizing::new("-----BEGIN ENCRYPTED PRIVATE KEY-----".into()),
+            Default::default(),
+        ));
+        assert!(plan.keys[0].requires_passphrase());
+        plan.credentials.push(Credential {
+            profile,
+            host_fingerprint: None,
+            password: None,
+            key: Some(0),
+        });
+        for with_password in [false, true] {
+            plan.credentials[0].password =
+                with_password.then(|| zeroize::Zeroizing::new("secret".into()));
+            let mut result = reconcile_with_usernames(
+                plan.preview.documents(),
+                &existing,
+                Mode::Replace,
+                &[(existing[1].key().id, "alice".into())].into(),
+            );
+            let prepared = plan.prepare_credentials(&mut result, &existing, "local", false);
+            let updated = &result.changes.updated[0].document;
+            assert_eq!(updated.prefers_group_credentials(), !with_password);
+            let (_, target) = profile_target_in(updated, &existing).unwrap();
+            assert_eq!(target.username, if with_password { "alice" } else { "" });
+            assert_eq!(prepared.unassociated, 0);
+            assert_eq!(prepared.writes.len(), usize::from(with_password));
+            if let Some(write) = prepared.writes.first() {
+                assert!(write.password.is_some());
+                assert_eq!(write.key, None);
+            }
+        }
     }
 
     #[test]
@@ -611,6 +676,41 @@ mod reconciling {
         assert_eq!(reconciled.duplicates.groups, 1);
         assert!(reconciled.changes.updated.is_empty());
         validate_import(&reconciled.changes, &existing).unwrap();
+    }
+
+    #[test]
+    fn a_new_duplicate_parent_keeps_its_children_and_hosts() {
+        let existing = [
+            existing_group(1, "Prod", None),
+            existing_group(2, "Web", Some(1)),
+        ];
+        let imported = [
+            existing_group(3, "Prod", None),
+            existing_group(4, "Prod", None),
+            existing_group(5, "Web", Some(4)),
+            existing_profile(6, "web.example", None, Some(5)),
+        ];
+        let result = reconcile(&imported, &existing, Mode::Replace);
+        assert_eq!(result.duplicates.groups, 2);
+        assert_eq!(result.changes.added, imported[1..]);
+        assert_eq!(result.changes.expected_groups, existing[..1]);
+        validate_import(&result.changes, &existing).unwrap();
+    }
+
+    #[test]
+    fn matching_children_must_belong_to_the_chosen_existing_parent() {
+        let existing = [
+            existing_group(1, "Prod", None),
+            existing_group(2, "Prod", None),
+            existing_group(3, "Web", Some(2)),
+        ];
+        let imported = [
+            existing_group(4, "Prod", None),
+            existing_group(5, "Web", Some(4)),
+        ];
+        let result = reconcile(&imported, &existing, Mode::Replace);
+        assert_eq!(result.changes.added, [existing_group(5, "Web", Some(1))]);
+        assert_eq!(result.duplicates.groups, 1);
     }
 
     #[test]

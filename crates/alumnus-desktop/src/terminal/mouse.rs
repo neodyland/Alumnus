@@ -48,6 +48,20 @@ impl Mouse {
         }
     }
 
+    fn release_all(&mut self, mode: TermMode) {
+        // The hidden tab won't receive mouse-up events. Finish drags at the last reported cell.
+        let mut previous = std::mem::take(self);
+        if let Some(cell) = previous.last_cell {
+            for code in 0..3 {
+                if previous.releases[usize::from(code)].is_some()
+                    && let Some(bytes) = report(mode, code, true, cell, Modifiers::default())
+                {
+                    previous.release(code, bytes);
+                }
+            }
+        }
+    }
+
     fn motion(
         &self,
         mode: TermMode,
@@ -99,19 +113,24 @@ fn report(
     let code = if release { 3 } else { code };
     let mut bytes = vec![0x1b, b'[', b'M', 32 + code + modifiers];
     for coordinate in [x, y] {
+        // A drag may end beyond the last encodable cell. Still release the button.
+        let limit = if mode.contains(TermMode::UTF8_MOUSE) {
+            2015
+        } else {
+            223
+        };
+        let coordinate = if release {
+            coordinate.min(limit)
+        } else {
+            coordinate
+        };
         if mode.contains(TermMode::UTF8_MOUSE) {
-            if coordinate > 2015 {
+            if coordinate > limit {
                 return None;
             }
             let value = char::from_u32(32 + coordinate as u32)?;
             bytes.extend_from_slice(value.encode_utf8(&mut [0; 2]).as_bytes());
         } else {
-            // A drag may end beyond the last encodable cell. Still release the button.
-            let coordinate = if release {
-                coordinate.min(223)
-            } else {
-                coordinate
-            };
             bytes.push(u8::try_from(32 + coordinate).ok()?);
         }
     }
@@ -119,6 +138,11 @@ fn report(
 }
 
 impl Terminal {
+    pub(crate) fn deactivate(&mut self) {
+        self.selection_scroll.stop();
+        self.mouse.release_all(*self.term.mode());
+    }
+
     pub(super) fn tracks_mouse(&self, modifiers: Modifiers) -> bool {
         self.connected
             && self.term.grid().display_offset() == 0
@@ -288,6 +312,30 @@ mod tests {
         for expected in [0, 32, 3] {
             assert!(matches!(receiver.try_recv(), Ok(Command::Input(data)) if data == [expected]));
         }
+    }
+
+    #[test]
+    fn leaving_a_tab_releases_each_held_button_once_and_allows_new_presses() {
+        let mode = TermMode::MOUSE_DRAG | TermMode::SGR_MOUSE;
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(2);
+        let mut mouse = Mouse {
+            last_cell: Some(Point::new(3, Column(4))),
+            wheel: 0.5,
+            ..Default::default()
+        };
+        mouse.releases[0] = mouse.reserve_release(0, &sender);
+        mouse.releases[2] = mouse.reserve_release(2, &sender);
+        assert_eq!(sender.capacity(), 0);
+        mouse.release_all(mode);
+        mouse.release_all(mode);
+        for expected in [b"\x1b[<0;5;4m", b"\x1b[<2;5;4m"] {
+            assert!(matches!(receiver.try_recv(), Ok(Command::Input(data)) if data == expected));
+        }
+        assert!(receiver.try_recv().is_err());
+        assert!(mouse.last_cell.is_none());
+        assert_eq!(mouse.wheel, 0.);
+        assert!(mouse.reserve_release(0, &sender).is_some());
+        assert!(mouse.reserve_release(2, &sender).is_some());
     }
 
     #[test]

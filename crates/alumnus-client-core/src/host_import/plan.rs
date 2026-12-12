@@ -17,6 +17,10 @@ pub struct Plan {
 }
 
 impl Plan {
+    pub fn is_empty(&self) -> bool {
+        self.preview.documents().is_empty() && self.keys.is_empty()
+    }
+
     /// For each of [`Plan::keys`], the first Keychain entry with the same public-key fingerprint.
     pub fn existing_keys(&self, entries: &[KeyEntry]) -> Vec<Option<Uuid>> {
         self.keys

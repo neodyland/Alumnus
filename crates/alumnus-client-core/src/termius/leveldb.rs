@@ -1,4 +1,7 @@
-use std::{collections::HashMap, path::Path};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+};
 
 use super::Error;
 
@@ -12,35 +15,120 @@ const BLOCK_TRAILER: usize = 5;
 /// Live user keys and values of a LevelDB directory: the newest sequence number of each key
 /// wins, and keys whose newest entry is a deletion are dropped.
 pub(super) fn read(dir: &Path) -> Result<HashMap<Vec<u8>, Vec<u8>>, Error> {
-    let mut files = std::fs::read_dir(dir)?
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.extension()
-                .is_some_and(|extension| extension == "log" || extension == "ldb")
-        })
-        .collect::<Vec<_>>();
-    files.sort();
     let mut budget = MAX_TOTAL_BYTES;
+    let current = current_manifest(dir)?;
+    let manifest = dir.join(&current);
+    let bytes = read_file(&manifest, budget)?;
+    let manifest_size = bytes.len();
+    budget -= manifest_size;
+    let mut live = LiveFiles::default();
+    if !records(&bytes, |edit| live.apply(edit))? {
+        return Err(Error::Format);
+    }
+    let min_log = live.min_log.ok_or(Error::Format)?;
     let mut newest = Newest::default();
-    for path in files {
-        let bytes = crate::file_import::read(&path, budget).map_err(|error| match error {
-            crate::file_import::Error::Io(error) => Error::Read(error),
-            crate::file_import::Error::NotFile => Error::Format,
-            crate::file_import::Error::TooLarge => Error::TooLarge,
-        })?;
-        budget -= bytes.len();
-        if path.extension().is_some_and(|extension| extension == "log") {
-            log(&bytes, &mut newest)?;
-        } else {
-            table(&bytes, &mut budget, &mut newest)?;
+    for number in live.tables {
+        let mut path = dir.join(format!("{number:06}.ldb"));
+        if !path.try_exists()? {
+            path.set_extension("sst");
         }
+        let bytes = read_file(&path, budget)?;
+        budget -= bytes.len();
+        table(&bytes, &mut budget, &mut newest)?;
+    }
+    // A rotated WAL may already contain writes before its number reaches the manifest.
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        let Some(number) = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_suffix(".log"))
+            .and_then(|number| number.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        if number == 0 || (number < min_log && number != live.prev_log) {
+            continue;
+        }
+        let bytes = read_file(&path, budget)?;
+        budget -= bytes.len();
+        records(&bytes, |record| batch(record, &mut newest))?;
+    }
+    // Do not combine tables and logs from different compactions.
+    if current_manifest(dir)? != current || manifest.metadata()?.len() != manifest_size as u64 {
+        return Err(Error::Format);
     }
     Ok(newest
         .0
         .into_iter()
         .filter_map(|(key, (_, value))| Some((key, value?)))
         .collect())
+}
+
+fn read_file(path: &Path, budget: usize) -> Result<zeroize::Zeroizing<Vec<u8>>, Error> {
+    crate::file_import::read(path, budget).map_err(|error| match error {
+        crate::file_import::Error::Io(error) => Error::Read(error),
+        crate::file_import::Error::NotFile => Error::Format,
+        crate::file_import::Error::TooLarge => Error::TooLarge,
+    })
+}
+
+fn current_manifest(dir: &Path) -> Result<String, Error> {
+    let bytes = read_file(&dir.join("CURRENT"), 128)?;
+    let name = std::str::from_utf8(&bytes)
+        .map_err(|_| Error::Format)?
+        .trim_end();
+    if !name.strip_prefix("MANIFEST-").is_some_and(|number| {
+        !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+    }) {
+        return Err(Error::Format);
+    }
+    Ok(name.to_owned())
+}
+
+#[derive(Default)]
+struct LiveFiles {
+    min_log: Option<u64>,
+    prev_log: u64,
+    tables: HashSet<u64>,
+}
+
+impl LiveFiles {
+    /// LevelDB VersionEdit tags. A level change deletes and re-adds the same file number.
+    fn apply(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        let mut at = 0;
+        let skip_string = |at: &mut usize| {
+            let length = varint(bytes, at)?;
+            slice(bytes, at, length).map(|_| ())
+        };
+        while at < bytes.len() {
+            match varint(bytes, &mut at)? {
+                1 => skip_string(&mut at)?,
+                2 => self.min_log = Some(varint(bytes, &mut at)?),
+                3 | 4 => {
+                    varint(bytes, &mut at)?;
+                }
+                5 => {
+                    varint(bytes, &mut at)?;
+                    skip_string(&mut at)?;
+                }
+                6 => {
+                    varint(bytes, &mut at)?;
+                    self.tables.remove(&varint(bytes, &mut at)?);
+                }
+                7 => {
+                    varint(bytes, &mut at)?;
+                    self.tables.insert(varint(bytes, &mut at)?);
+                    varint(bytes, &mut at)?;
+                    skip_string(&mut at)?;
+                    skip_string(&mut at)?;
+                }
+                9 => self.prev_log = varint(bytes, &mut at)?,
+                _ => return Err(Error::Format),
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Default)]
@@ -82,9 +170,9 @@ fn slice<'a>(bytes: &'a [u8], at: &mut usize, length: u64) -> Result<&'a [u8], E
     Ok(result)
 }
 
-/// A write-ahead log. A damaged or unfinished record ends its block, as in LevelDB's own reader,
-/// because a log that is still being written commonly ends mid-record.
-fn log(bytes: &[u8], newest: &mut Newest) -> Result<(), Error> {
+/// The manifest and write-ahead logs use the same fragmented record format.
+/// Returns false for an unfinished final record, which is safe to ignore only in a WAL.
+fn records(bytes: &[u8], mut visit: impl FnMut(&[u8]) -> Result<(), Error>) -> Result<bool, Error> {
     let mut record = Vec::new();
     let mut in_record = false;
     for block in bytes.chunks(LOG_BLOCK) {
@@ -93,18 +181,20 @@ fn log(bytes: &[u8], newest: &mut Newest) -> Result<(), Error> {
             let length = usize::from(u16::from_le_bytes([block[at + 4], block[at + 5]]));
             let kind = block[at + 6];
             let start = at + LOG_HEADER;
-            if kind == 0 || start + length > block.len() {
-                in_record = false;
+            if kind == 0 && block[at..].iter().all(|byte| *byte == 0) {
                 break;
             }
-            let data = &block[start..start + length];
+            let Some(data) = block.get(start..start + length) else {
+                return if block.len() < LOG_BLOCK {
+                    Ok(false)
+                } else {
+                    Err(Error::Format)
+                };
+            };
             at = start + length;
             match kind {
-                1 => {
-                    batch(data, newest)?;
-                    in_record = false;
-                }
-                2 => {
+                1 if !in_record => visit(data)?,
+                2 if !in_record => {
                     record.clear();
                     record.extend_from_slice(data);
                     in_record = true;
@@ -112,15 +202,15 @@ fn log(bytes: &[u8], newest: &mut Newest) -> Result<(), Error> {
                 3 | 4 if in_record => {
                     record.extend_from_slice(data);
                     if kind == 4 {
-                        batch(&record, newest)?;
+                        visit(&record)?;
                         in_record = false;
                     }
                 }
-                _ => in_record = false,
+                _ => return Err(Error::Format),
             }
         }
     }
-    Ok(())
+    Ok(!in_record)
 }
 
 fn batch(bytes: &[u8], newest: &mut Newest) -> Result<(), Error> {
@@ -371,6 +461,44 @@ mod tests {
     }
 
     #[test]
+    fn compaction_leftovers_and_obsolete_logs_are_not_imported() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let write = |name: &str, data: Vec<u8>| std::fs::write(dir.join(name), data).unwrap();
+        write("CURRENT", b"MANIFEST-000009\n".to_vec());
+        let mut manifest = log_record(1, &[2, 3, 7, 0, 2, 90, 0, 0]);
+        manifest.extend(log_record(1, &[2, 8, 9, 6, 6, 0, 2, 7, 1, 7, 90, 0, 0]));
+        write("MANIFEST-000009", manifest);
+        for (name, key) in [("000002.ldb", "deleted"), ("000007.ldb", "live")] {
+            write(
+                name,
+                table_file(&[(internal(key.as_bytes(), 1, true), vec![1])], false),
+            );
+        }
+        for (name, key) in [
+            ("000003.log", "obsolete"),
+            ("000006.log", "previous"),
+            ("000008.log", "active"),
+            ("000010.log", "rotated"),
+        ] {
+            write(
+                name,
+                log_record(1, &write_batch(2, &[(key.as_bytes(), Some(&[2]))])),
+            );
+        }
+        let entries = read(dir).unwrap();
+        assert_eq!(entries.len(), 4);
+        for key in ["live", "previous", "active", "rotated"] {
+            assert!(entries.contains_key(key.as_bytes()));
+        }
+        write(
+            "MANIFEST-000009",
+            log_record(1, &[2, 8, 7, 0, 11, 90, 0, 0]),
+        );
+        assert!(read(dir).is_err());
+    }
+
+    #[test]
     fn log_tombstones_and_fragments_resolve_by_sequence() {
         let second = write_batch(10, &[(b"gone", None), (b"kept", Some(b"two"))]);
         let mut bytes = log_record(
@@ -388,7 +516,7 @@ mod tests {
         bytes.extend(log_record(4, &second[7..]));
         bytes.extend(log_record(2, b"unfinished"));
         let mut newest = Newest::default();
-        log(&bytes, &mut newest).unwrap();
+        records(&bytes, |record| batch(record, &mut newest)).unwrap();
         newest.put(b"solo", 1, Some(b"stale"));
         assert_eq!(
             live(newest),

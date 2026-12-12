@@ -190,6 +190,7 @@ fn export_resolves_references_and_plan_attaches_credentials() {
             shared: 1,
             undecryptable: 0,
             unreadable: 0,
+            unresolved: 0,
         }
     );
     let (plan, _) = plan(export).unwrap();
@@ -265,6 +266,32 @@ fn export_resolves_references_and_plan_attaches_credentials() {
     let changes =
         crate::host_import::reconcile(documents, &[], crate::host_import::Mode::Add).changes;
     crate::host_import::validate_import(&changes, &[]).unwrap();
+}
+
+#[test]
+fn broken_credential_links_are_reported_separately_from_absent_settings() {
+    let mut input = records();
+    input.configs.rows.pop();
+    input.configs.unreadable = 1;
+    input.identities.rows.clear();
+    input.identities.unreadable = 1;
+    let export = reader().export(&input).unwrap();
+    assert_eq!(export.hosts.len(), 1);
+    assert_eq!(export.skipped.not_ssh, 1);
+    assert_eq!(export.skipped.unreadable, 2);
+    assert_eq!(export.skipped.unresolved, 2);
+}
+
+#[test]
+fn keys_survive_an_import_with_no_hosts_or_other_documents() {
+    let mut input = records();
+    input.hosts.rows.clear();
+    input.groups.rows.clear();
+    input.snippets.rows.clear();
+    let (plan, _) = plan(reader().export(&input).unwrap()).unwrap();
+    assert!(plan.preview.documents().is_empty());
+    assert_eq!(plan.keys.len(), 1);
+    assert!(!plan.is_empty());
 }
 
 #[test]

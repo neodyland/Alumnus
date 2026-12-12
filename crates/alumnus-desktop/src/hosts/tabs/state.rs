@@ -575,12 +575,10 @@ impl Hosts {
                 let (_, mut target) = self
                     .effective_profile_target(library, document)
                     .ok_or(*id)?;
-                let defaults = self.profile_group_defaults(library, document);
-
-                let configured = self.session_credentials(
+                let configured = self.profile_session_credentials(
                     RecentHost { library, id: *id },
+                    document,
                     &mut target,
-                    GroupCredentials::new(document, defaults.identity),
                     cx,
                 );
                 Ok(SessionHop {
@@ -594,6 +592,22 @@ impl Hosts {
                 })
             })
             .collect()
+    }
+
+    pub(in crate::hosts) fn profile_session_credentials(
+        &self,
+        profile: RecentHost,
+        document: &Document,
+        target: &mut Target,
+        cx: &App,
+    ) -> Option<ConfiguredCredentials> {
+        let defaults = self.profile_group_defaults(profile.library, document);
+        self.session_credentials(
+            profile,
+            target,
+            GroupCredentials::new(document, defaults.identity),
+            cx,
+        )
     }
 
     pub(super) fn session_credentials(

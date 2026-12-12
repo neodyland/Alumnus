@@ -165,6 +165,7 @@ import_termius_shared = Shared team records not imported: {$count}
 import_termius_not_ssh = Non-SSH hosts skipped: {$count}
 import_termius_undecryptable = Records that could not be decrypted: {$count}
 import_termius_unreadable = Unreadable records skipped: {$count}
+import_termius_unresolved = SSH settings or credential links that could not be read: {$count}
 import_termius_keys_failed = Keys not added to the Keychain: {$count}
 import_termius_credentials_failed = Host credentials not saved: {$count}
 import_mode = Records that already exist

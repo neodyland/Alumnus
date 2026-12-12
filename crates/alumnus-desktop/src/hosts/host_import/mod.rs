@@ -1,4 +1,4 @@
-use std::rc::Rc;
+use std::{collections::HashMap, rc::Rc};
 
 use alumnus_client_core::{
     credentials::ProfileCredentials,
@@ -100,6 +100,20 @@ struct Written {
     failed_credentials: usize,
 }
 
+#[derive(Default)]
+struct TeamLogins {
+    profiles: Vec<(Uuid, String, Option<String>)>,
+    usernames: HashMap<Uuid, String>,
+    loading: Option<gpui::Task<()>>,
+    failed: bool,
+}
+
+impl TeamLogins {
+    fn blocks_import(&self, mode: Mode) -> bool {
+        self.loading.is_some() || (self.failed && mode == Mode::Replace)
+    }
+}
+
 /// How an import lands in the destination: the reconciled documents, and for each planned key the
 /// Keychain entry it duplicates.
 struct Matched {
@@ -108,12 +122,25 @@ struct Matched {
 }
 
 impl Matched {
-    fn new(source: &Source, mode: Mode, library: Library, hosts: &Hosts, cx: &App) -> Self {
+    fn new(
+        source: &Source,
+        mode: Mode,
+        library: Library,
+        hosts: &Hosts,
+        logins: &TeamLogins,
+        cx: &App,
+    ) -> Self {
         let documents = source.preview().documents();
         let existing = hosts.library_documents(library);
+        let keychain = hosts.keychain.read(cx);
         Self {
-            reconciled: host_import::reconcile(documents, existing, mode),
-            keys: source.plan.existing_keys(hosts.keychain.read(cx).entries()),
+            reconciled: host_import::reconcile_with_usernames(
+                documents,
+                existing,
+                mode,
+                &logins.usernames,
+            ),
+            keys: source.plan.existing_keys(keychain.entries()),
         }
     }
 
@@ -134,6 +161,7 @@ pub(super) struct ImportPage {
     scroll: ScrollHandle,
     storage: StorageSelect<Library>,
     destination: Library,
+    logins: TeamLogins,
     stage: Stage,
     reading: Option<Reading>,
     key_needed: bool,
@@ -219,6 +247,7 @@ impl Hosts {
                 page.stage = Stage::Choose;
             }
             page.destination = destination;
+            page.logins = TeamLogins::default();
             page.error = None;
             page.storage.refresh(options, destination, window, cx);
             cx.notify();
@@ -256,6 +285,7 @@ impl ImportPage {
             scroll: ScrollHandle::new(),
             storage,
             destination: Library::Local,
+            logins: TeamLogins::default(),
             stage: Stage::Choose,
             reading: None,
             key_needed: false,
@@ -387,16 +417,85 @@ impl ImportPage {
         cx.notify();
     }
 
+    fn refresh_logins(&mut self, cx: &mut Context<Self>) {
+        let library = self.destination;
+        let Stage::Review(source) = &self.stage else {
+            self.logins = TeamLogins::default();
+            return;
+        };
+        if !matches!(library, Library::Team(..)) || source.preview().hosts == 0 {
+            self.logins = TeamLogins::default();
+            return;
+        }
+        let Some(owner) = self.hosts.upgrade() else {
+            return;
+        };
+        let hosts = owner.read(cx);
+        let Some(scope) = hosts.credential_scope(library) else {
+            return;
+        };
+        let keychain = hosts.keychain.read(cx);
+        let profiles: Vec<_> = host_import::matching_associations(
+            source.preview().documents(),
+            hosts.library_documents(library),
+            &scope,
+        )
+        .into_iter()
+        .map(|(id, association)| {
+            let username = keychain
+                .linked_username(&association)
+                .map(str::to_owned)
+                .or_else(|| hosts.draft_credentials(&association, cx)?.username);
+            (id, association, username)
+        })
+        .collect();
+        if self.logins.profiles == profiles {
+            return;
+        }
+        self.logins = TeamLogins::default();
+        if profiles.is_empty() {
+            return;
+        }
+        self.logins.profiles = profiles.clone();
+        let job = self.runtime.spawn_blocking(move || {
+            let mut usernames = HashMap::new();
+            for (id, association, known) in profiles {
+                let username = match known {
+                    Some(username) => Some(username),
+                    None => {
+                        ProfileCredentials::load(&association)?.and_then(|value| value.username)
+                    }
+                };
+                if let Some(username) = username {
+                    usernames.insert(id, username);
+                }
+            }
+            Ok::<_, alumnus_client_core::credentials::CredentialError>(usernames)
+        });
+        self.logins.loading = Some(cx.spawn(async move |page, cx| {
+            let result = job.await;
+            let _ = page.update(cx, |page, cx| {
+                page.logins.loading = None;
+                match result {
+                    Ok(Ok(names)) => page.logins.usernames = names,
+                    _ => page.logins.failed = true,
+                }
+                cx.notify();
+            });
+        }));
+    }
+
     fn submit(&mut self, cx: &mut Context<Self>) {
+        self.refresh_logins(cx);
         let Stage::Review(source) = &self.stage else {
             return;
         };
-        if self.saving || source.preview().documents().is_empty() {
+        if self.saving || source.plan.is_empty() || self.logins.blocks_import(self.mode) {
             return;
         }
+        let has_documents = !source.preview().documents().is_empty();
         let library = self.destination;
         let mode = self.mode;
-        let summary = self.summary(source);
         let fallback_label = self.text(match source.origin {
             Origin::Backup(_) => tr!("import_backup_key_label"),
             _ => tr!("import_termius_key_label"),
@@ -404,25 +503,39 @@ impl ImportPage {
         let Some(target) = self
             .hosts
             .update(cx, |hosts, cx| {
-                if hosts.storage_busy() || !hosts.cloud.can_write(library) {
+                if hosts.storage_busy()
+                    || (has_documents && !hosts.cloud.can_write(library))
+                    || (!source.plan.keys.is_empty() && hosts.keychain.read(cx).busy())
+                {
                     return None;
                 }
-                let store = hosts.library_store.database.clone()?;
-                let replica = if library == Library::Local {
+                let store = if has_documents {
+                    Some(hosts.library_store.database.clone()?)
+                } else {
+                    None
+                };
+                let replica = if !has_documents || library == Library::Local {
                     None
                 } else {
                     Some(hosts.cloud.replica(library)?.clone())
                 };
-                let scope = hosts.credential_scope(library)?;
                 let vault = hosts.keychain.read(cx).vault();
-                let label = library.label(hosts);
-                let mut matched = Matched::new(source, mode, library, hosts, cx);
-                let (writes, unassociated) = source.plan.prepare_credentials(
-                    &mut matched.reconciled,
-                    hosts.library_documents(library),
-                    &scope,
-                    matches!(library, Library::Team(..)),
-                );
+                let label = if has_documents {
+                    library.label(hosts)
+                } else {
+                    self.text(tr!("keychain"))
+                };
+                let mut matched = Matched::new(source, mode, library, hosts, &self.logins, cx);
+                let (writes, unassociated) = if has_documents {
+                    source.plan.prepare_credentials(
+                        &mut matched.reconciled,
+                        hosts.library_documents(library),
+                        &hosts.credential_scope(library)?,
+                        matches!(library, Library::Team(..)),
+                    )
+                } else {
+                    (Vec::new(), 0)
+                };
                 hosts.pending = true;
                 cx.notify();
                 Some((store, replica, vault, label, matched, writes, unassociated))
@@ -442,11 +555,8 @@ impl ImportPage {
         };
         let keys = key_updates(&source.plan, &reused, &fallback_label);
         let reused_keys = reused.iter().flatten().count();
-        let counts = self.text(tr!(
-            "import_result",
-            added = reconciled.changes.added.len() + keys.iter().flatten().count(),
-            updated = reconciled.remap.len() + reused_keys
-        ));
+        let added = reconciled.changes.added.len();
+        let updated = reconciled.remap.len() + reused_keys;
         let changes = reconciled.changes;
         self.error = None;
         self.saving = true;
@@ -461,6 +571,15 @@ impl ImportPage {
                     _ => None,
                 });
             }
+            let failed_keys = imported.iter().filter(|entry| entry.is_none()).count() - reused_keys;
+            let Some(store) = store else {
+                return Ok(Written {
+                    view: None,
+                    keys: imported.into_iter().flatten().collect(),
+                    failed_keys,
+                    failed_credentials: 0,
+                });
+            };
             let view = match cloud {
                 Some(replica) => replica
                     .import_hosts(changes)
@@ -500,7 +619,6 @@ impl ImportPage {
                     failed_credentials += 1;
                 }
             }
-            let failed_keys = imported.iter().filter(|entry| entry.is_none()).count() - reused_keys;
             Ok(Written {
                 view: Some(view),
                 keys: imported.into_iter().flatten().collect(),
@@ -511,6 +629,7 @@ impl ImportPage {
         cx.spawn(async move |page, cx| {
             let mut result = write.await.unwrap_or(Err(WriteFailure::Save));
             let saved = result.is_ok();
+            let saved_keys = result.as_ref().map_or(0, |written| written.keys.len());
             let _ = owner.update(cx, |hosts, cx| {
                 hosts.pending = false;
                 if let Ok(written) = &mut result {
@@ -534,12 +653,27 @@ impl ImportPage {
                 page.saving = false;
                 match result {
                     Ok(written) => {
+                        let Stage::Review(source) = &page.stage else {
+                            return;
+                        };
+                        let summary = page.summary(source, saved_keys + reused_keys);
+                        let counts = page.text(tr!(
+                            "import_result",
+                            added = added + saved_keys,
+                            updated = updated
+                        ));
                         let mut failures = Vec::new();
                         if written.failed_keys != 0 {
-                            failures.push(page.text(tr!(
+                            let warning = page.text(tr!(
                                 "import_termius_keys_failed",
                                 count = written.failed_keys
-                            )));
+                            ));
+                            if !has_documents && saved_keys + reused_keys == 0 {
+                                page.error = Some(warning);
+                                cx.notify();
+                                return;
+                            }
+                            failures.push(warning);
                         }
                         if written.failed_credentials != 0 {
                             failures.push(page.text(tr!(
@@ -568,7 +702,7 @@ impl ImportPage {
         cx.notify();
     }
 
-    fn summary(&self, source: &Source) -> String {
+    fn summary(&self, source: &Source, keys: usize) -> String {
         let plan = &source.plan;
         match source.origin {
             Origin::File(_) => self.text(tr!(
@@ -580,7 +714,7 @@ impl ImportPage {
                 "import_termius_counts",
                 hosts = plan.preview.hosts,
                 groups = plan.preview.groups(),
-                keys = plan.keys.len(),
+                keys = keys,
                 credentials = plan.credentials.len(),
                 snippets = plan.preview.snippets
             )),
@@ -595,7 +729,7 @@ impl ImportPage {
                     .iter()
                     .filter(|document| matches!(document, Document::ForwardingRule { .. }))
                     .count(),
-                keys = plan.keys.len(),
+                keys = keys,
                 credentials = plan.credentials.len()
             )),
         }
@@ -627,6 +761,10 @@ impl ImportPage {
                 (
                     skipped.unreadable,
                     self.text(tr!("import_termius_unreadable", count = skipped.unreadable)),
+                ),
+                (
+                    skipped.unresolved,
+                    self.text(tr!("import_termius_unresolved", count = skipped.unresolved)),
                 ),
             ] {
                 if count != 0 {
@@ -863,7 +1001,13 @@ impl ImportPage {
     fn duplicates(&self, source: &Source, cx: &App) -> Option<String> {
         let hosts = self.hosts.upgrade()?;
         let hosts = hosts.read(cx);
-        let matched = Matched::new(source, self.mode, self.destination, hosts, cx);
+        if self.logins.loading.is_some() {
+            return Some(self.text(tr!("team_credential_loading")));
+        }
+        if self.logins.failed {
+            return Some(self.text(tr!("keychain_credential_error")));
+        }
+        let matched = Matched::new(source, self.mode, self.destination, hosts, &self.logins, cx);
         match self.mode {
             Mode::Add => {
                 let duplicates = matched.reconciled.duplicates;
@@ -896,7 +1040,11 @@ impl ImportPage {
                 (!records.is_empty()).then(|| {
                     self.text(tr!(
                         "import_duplicates_add",
-                        library = self.destination.label(hosts),
+                        library = if source.preview().documents().is_empty() {
+                            self.text(tr!("keychain"))
+                        } else {
+                            self.destination.label(hosts)
+                        },
                         records = records.join(", ")
                     ))
                 })
@@ -910,7 +1058,8 @@ impl ImportPage {
 
     fn review(&self, source: &Source, cx: &Context<Self>) -> Div {
         let preview = source.preview();
-        let empty = preview.documents().is_empty();
+        let empty = source.plan.is_empty();
+        let has_documents = !preview.documents().is_empty();
         let name = match &source.origin {
             Origin::File(name) => name.clone(),
             Origin::Termius(_) => self.text(tr!("import_termius_title")),
@@ -918,8 +1067,8 @@ impl ImportPage {
         };
         ui::section(self.text(tr!("import_hosts_preview")))
             .child(Self::muted(name))
-            .child(div().child(self.summary(source)))
-            .when(!empty, |section| {
+            .child(div().child(self.summary(source, source.plan.keys.len())))
+            .when(has_documents, |section| {
                 section.child(self.preview_records(preview))
             })
             .children(self.skipped(source).into_iter().map(Self::muted))
@@ -928,17 +1077,19 @@ impl ImportPage {
             })
             .when(!empty, |section| {
                 section
-                    .child(
-                        ui::labeled_field(
-                            self.text(tr!("host_storage")),
-                            self.storage.render(
-                                "host-import-storage",
+                    .when(has_documents, |section| {
+                        section.child(
+                            ui::labeled_field(
                                 self.text(tr!("host_storage")),
-                                self.saving,
-                            ),
+                                self.storage.render(
+                                    "host-import-storage",
+                                    self.text(tr!("host_storage")),
+                                    self.saving,
+                                ),
+                            )
+                            .max_w(px(320.)),
                         )
-                        .max_w(px(320.)),
-                    )
+                    })
                     .child(self.mode_choice(cx))
                     .when_some(self.duplicates(source, cx), |section, notice| {
                         section.child(div().text_color(WARNING.rgb()).child(notice))
@@ -964,7 +1115,7 @@ impl ImportPage {
                             .primary()
                             .label(self.text(tr!("import_hosts_action")))
                             .loading(self.saving)
-                            .disabled(self.saving || empty)
+                            .disabled(self.saving || empty || self.logins.blocks_import(self.mode))
                             .on_click(cx.listener(|page, _, _, cx| page.submit(cx))),
                     ),
             )
@@ -1060,6 +1211,7 @@ async fn save_credentials(
 
 impl Render for ImportPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.refresh_logins(cx);
         let body = match &self.stage {
             Stage::Choose => self.choose(window, cx),
             Stage::Review(source) => self.review(source, cx),

@@ -2,14 +2,14 @@ use std::{collections::HashSet, path::PathBuf, rc::Rc, time::SystemTime};
 
 use alumnus_client_core::{
     backup::{self, Secrets},
-    credentials::{self, ProfileCredentials},
+    credentials::ProfileCredentials,
 };
 use alumnus_sync_protocol::Document;
 use gpui::{ClipboardItem, Div, Entity, WeakEntity, Window, div, prelude::*, px};
 use gpui_component::{
     ActiveTheme as _, Disableable as _, FocusableExt as _,
     button::{Button, ButtonVariants as _},
-    input::InputState,
+    input::{InputEvent, InputState},
     switch::Switch,
 };
 use gpui_kit_assets::IconName;
@@ -18,7 +18,7 @@ use tokio::runtime::Handle;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use super::{Hosts, Library};
+use super::{Hosts, Library, tabs::RecentHost};
 use crate::{
     keychain::KeySources,
     tr,
@@ -56,8 +56,31 @@ struct Job {
 
 struct SecretSource {
     passphrase: Zeroizing<String>,
-    scope: Option<String>,
+    profiles: Vec<(Uuid, Option<ProfileSource>)>,
     keys: KeySources,
+}
+
+struct ProfileSource {
+    association: String,
+    username: Option<String>,
+    host: Option<ProfileCredentials>,
+    inherited: Option<ProfileCredentials>,
+    prefer_group: bool,
+}
+
+impl ProfileSource {
+    fn load(self) -> Result<Option<ProfileCredentials>, ()> {
+        let host = match (self.prefer_group, self.host) {
+            (true, _) => None,
+            (_, Some(host)) => Some(host),
+            (_, None) => ProfileCredentials::load(&self.association).map_err(|_| ())?,
+        };
+        let Some(mut credentials) = host.or(self.inherited) else {
+            return Ok(None);
+        };
+        credentials.username = credentials.username.or(self.username);
+        Ok(Some(credentials))
+    }
 }
 
 pub(super) struct ExportPanel {
@@ -76,12 +99,56 @@ pub(super) struct ExportPanel {
 }
 
 impl Hosts {
+    fn can_export(&self, library: Library) -> bool {
+        (library != Library::Local || self.library_store.database.is_some())
+            && self.cloud.can_read(library)
+    }
+
+    fn export_secrets(
+        &self,
+        library: Library,
+        passphrase: Zeroizing<String>,
+        cx: &gpui::App,
+    ) -> SecretSource {
+        let profiles = self
+            .library_documents(library)
+            .iter()
+            .filter_map(|document| {
+                let Document::Profile { id, username, .. } = document else {
+                    return None;
+                };
+                let (_, mut target) = self.effective_profile_target(library, document)?;
+                let source = self
+                    .profile_session_credentials(
+                        RecentHost { library, id: *id },
+                        document,
+                        &mut target,
+                        cx,
+                    )
+                    .filter(|configured| !configured.ambiguous_identity)
+                    .map(|configured| ProfileSource {
+                        association: configured.association,
+                        username: (target.username != *username).then_some(target.username),
+                        host: configured.host,
+                        inherited: configured.inherited,
+                        prefer_group: configured.prefer_group,
+                    });
+                Some((*id, source))
+            })
+            .collect();
+        SecretSource {
+            passphrase,
+            profiles,
+            keys: self.keychain.read(cx).key_sources(),
+        }
+    }
+
     fn readable_storage_options(&self) -> StorageOptions<Library> {
         let mut options = StorageOptions::for_vaults(&self.messages);
         for library in self
             .cloud
             .libraries()
-            .filter(|&library| self.cloud.can_read(library))
+            .filter(|&library| self.can_export(library))
         {
             options.sections[usize::from(library != Library::Local)].push(StorageChoice {
                 id: format!("export-choice-{library:?}").into(),
@@ -98,10 +165,15 @@ impl Hosts {
         let options = self.readable_storage_options();
         let export = self.import.read(cx).export.clone();
         let current = export.read(cx).library;
-        let library = if self.cloud.can_read(current) {
+        let library = if self.can_export(current) {
             current
         } else {
-            Library::Local
+            options
+                .sections
+                .iter()
+                .flatten()
+                .next()
+                .map_or(Library::Local, |choice| choice.target)
         };
         export.update(cx, |panel, cx| {
             panel.library = library;
@@ -128,6 +200,16 @@ impl ExportPanel {
         });
         let passphrase = cx.new(|cx| InputState::new(window, cx).masked(true));
         let confirm = cx.new(|cx| InputState::new(window, cx).masked(true));
+        for field in [&passphrase, &confirm] {
+            cx.subscribe(field, |panel, _, event, cx| {
+                if matches!(event, InputEvent::Change) && !panel.exporting {
+                    panel.generated = None;
+                    panel.done = None;
+                    cx.notify();
+                }
+            })
+            .detach();
+        }
         Self {
             hosts,
             messages,
@@ -166,6 +248,7 @@ impl ExportPanel {
             });
         }
         self.generated = Some(passphrase);
+        self.done = None;
         self.error = None;
         cx.notify();
     }
@@ -213,7 +296,7 @@ impl ExportPanel {
         }
         self.done = None;
         self.error = None;
-        if self.include_secrets {
+        let passphrase = if self.include_secrets {
             let passphrase = self.passphrase.read(cx).value();
             if passphrase.is_empty() {
                 self.error = Some(self.text(tr!("export_passphrase_required")));
@@ -224,17 +307,28 @@ impl ExportPanel {
                 cx.notify();
                 return;
             }
-        }
+            if self
+                .generated
+                .as_ref()
+                .is_some_and(|value| passphrase != value.as_str())
+            {
+                self.generated = None;
+            }
+            Some(Zeroizing::new(passphrase.to_string()))
+        } else {
+            None
+        };
         let library = self.library;
-        let Some((label, documents, scope, keys)) = self
+        let Some((label, documents, secrets)) = self
             .hosts
             .update(cx, |hosts, cx| {
-                hosts.cloud.can_read(library).then(|| {
+                (hosts.can_export(library)
+                    && (passphrase.is_none() || !hosts.keychain.read(cx).private_sync_busy()))
+                .then(|| {
                     (
                         library.label(hosts),
                         hosts.library_documents(library).to_vec(),
-                        hosts.credential_scope(library),
-                        hosts.keychain.read(cx).key_sources(),
+                        passphrase.map(|value| hosts.export_secrets(library, value, cx)),
                     )
                 })
             })
@@ -263,19 +357,14 @@ impl ExportPanel {
                 });
                 return;
             };
-            let Ok(Some(job)) = panel.update_in(cx, |panel, window, cx| {
-                let secrets = panel.include_secrets.then(|| SecretSource {
-                    passphrase: Zeroizing::new(panel.passphrase.read(cx).value().to_string()),
-                    scope,
-                    keys,
-                });
+            let Ok(job) = panel.update_in(cx, |panel, window, cx| {
                 panel.clear_passphrases(window, cx);
-                Some(Job {
+                Job {
                     path,
                     library: label,
                     documents,
                     secrets,
-                })
+                }
             }) else {
                 return;
             };
@@ -381,8 +470,7 @@ async fn write(job: Job) -> Result<Summary, backup::Error> {
     }
     let secrets = match job.secrets {
         Some(source) => {
-            let (secrets, unreadable) =
-                read_secrets(&export.documents, source.scope, source.keys).await;
+            let (secrets, unreadable) = read_secrets(source.profiles, source.keys).await;
             summary.keys = secrets.keys.len();
             summary.credentials = secrets.credentials.len();
             summary.unreadable_secrets = unreadable;
@@ -404,28 +492,16 @@ async fn write(job: Job) -> Result<Summary, backup::Error> {
     Ok(summary)
 }
 
-/// The saved credentials of the exported profiles, read the way the host editor reads them, and
-/// the keys they use. Also returns how many credentials and keys could not be read.
+/// Resolves the session's credential sources without fetching team-shared secrets.
 async fn read_secrets(
-    documents: &[Document],
-    scope: Option<String>,
+    profiles: Vec<(Uuid, Option<ProfileSource>)>,
     sources: KeySources,
 ) -> (Secrets, usize) {
-    let Some(scope) = scope else {
-        return (Secrets::default(), 0);
-    };
-    let associations: Vec<(Uuid, String)> = documents
-        .iter()
-        .filter_map(|document| {
-            let (id, target) = credentials::profile_target_in(document, documents)?;
-            Some((id, credentials::profile_id(&scope, id, &target)))
-        })
-        .collect();
-    let count = associations.len();
+    let count = profiles.len();
     let loaded = tokio::task::spawn_blocking(move || {
-        associations
+        profiles
             .into_iter()
-            .map(|(profile, association)| (profile, ProfileCredentials::load(&association)))
+            .map(|(profile, source)| (profile, source.ok_or(()).and_then(ProfileSource::load)))
             .collect::<Vec<_>>()
     })
     .await;
@@ -576,5 +652,36 @@ impl Render for ExportPanel {
                         .on_click(cx.listener(|panel, _, window, cx| panel.export(window, cx))),
                 ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn export_keeps_the_login_and_secrets_of_the_selected_identity() {
+        let key = Uuid::new_v4();
+        let source = ProfileSource {
+            association: String::new(),
+            username: Some("alice".into()),
+            host: Some(ProfileCredentials {
+                password: Some(Zeroizing::new("linked".into())),
+                key: Some(key),
+                ..Default::default()
+            }),
+            inherited: Some(ProfileCredentials {
+                password: Some(Zeroizing::new("inherited".into())),
+                ..Default::default()
+            }),
+            prefer_group: false,
+        };
+        let credentials = source.load().unwrap().unwrap();
+        assert_eq!(credentials.username.as_deref(), Some("alice"));
+        assert_eq!(
+            credentials.password.as_deref().map(String::as_str),
+            Some("linked")
+        );
+        assert_eq!(credentials.key, Some(key));
     }
 }

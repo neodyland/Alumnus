@@ -3,7 +3,10 @@ use std::collections::{HashMap, HashSet};
 use alumnus_sync_protocol::Document;
 use uuid::Uuid;
 
-use crate::{credentials::profile_target_in, store::canonical_host};
+use crate::{
+    credentials::{profile_id, profile_target_in},
+    store::canonical_host,
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Mode {
@@ -61,7 +64,43 @@ enum Identity {
     Package(String),
 }
 
-fn identities(documents: &[Document]) -> impl Iterator<Item = (Identity, &Document)> {
+fn address(host: &str) -> String {
+    let host = host.trim();
+    canonical_host(
+        host.strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(host),
+    )
+}
+
+/// Only profiles at imported endpoints need a credential-store lookup.
+pub fn matching_associations(
+    imported: &[Document],
+    existing: &[Document],
+    scope: &str,
+) -> Vec<(Uuid, String)> {
+    let endpoints: HashSet<_> = imported
+        .iter()
+        .filter_map(|document| {
+            let (_, target) = profile_target_in(document, imported)?;
+            Some((address(&target.host), target.port))
+        })
+        .collect();
+    existing
+        .iter()
+        .filter_map(|document| {
+            let (id, target) = profile_target_in(document, existing)?;
+            endpoints
+                .contains(&(address(&target.host), target.port))
+                .then(|| (id, profile_id(scope, id, &target)))
+        })
+        .collect()
+}
+
+fn identities<'a>(
+    documents: &'a [Document],
+    usernames: &'a HashMap<Uuid, String>,
+) -> impl Iterator<Item = (Identity, &'a Document)> {
     let names: HashMap<Uuid, (&str, Option<Uuid>)> = documents
         .iter()
         .filter_map(|document| match document {
@@ -83,23 +122,22 @@ fn identities(documents: &[Document]) -> impl Iterator<Item = (Identity, &Docume
         .collect();
     documents.iter().filter_map(move |document| {
         let identity = match document {
-            Document::Profile { .. } => {
+            Document::Profile { id, .. } => {
                 let (_, target) = profile_target_in(document, documents)?;
-                let address = target.host.trim();
-                let address = address
-                    .strip_prefix('[')
-                    .and_then(|address| address.strip_suffix(']'))
-                    .unwrap_or(address);
                 Identity::Host {
-                    address: canonical_host(address),
+                    address: address(&target.host),
                     port: target.port,
-                    username: target.username.trim().to_owned(),
+                    username: usernames
+                        .get(id)
+                        .unwrap_or(&target.username)
+                        .trim()
+                        .to_owned(),
                 }
             }
             Document::Group { id, .. } => Identity::Group(group_path(&names, *id)?),
             Document::Snippet {
                 name, package_id, ..
-            } => Identity::Snippet {
+            } if !name.trim().is_empty() => Identity::Snippet {
                 package: match package_id {
                     Some(id) => Some(packages.get(id)?.to_string()),
                     None => None,
@@ -143,7 +181,17 @@ fn sort_name(document: &Document) -> &str {
 /// before their children and snippet packages before their snippets, as a [`super::Preview`]
 /// does. Forwarding rules have no identity, so they are always added.
 pub fn reconcile(imported: &[Document], existing: &[Document], mode: Mode) -> Reconciled {
-    let mut candidates: Vec<_> = identities(existing).collect();
+    reconcile_with_usernames(imported, existing, mode, &HashMap::new())
+}
+
+/// Device-only usernames affect matching, never the expected shared document of an update.
+pub fn reconcile_with_usernames(
+    imported: &[Document],
+    existing: &[Document],
+    mode: Mode,
+    usernames: &HashMap<Uuid, String>,
+) -> Reconciled {
+    let mut candidates: Vec<_> = identities(existing, usernames).collect();
     candidates.sort_by_key(|(_, document)| (sort_name(document), document.key().id));
     let mut index = HashMap::new();
     for (identity, document) in candidates {
@@ -152,7 +200,7 @@ pub fn reconcile(imported: &[Document], existing: &[Document], mode: Mode) -> Re
     let mut reconciled = Reconciled::default();
     let mut replaced: HashMap<Uuid, &Document> = HashMap::new();
     let mut claimed = HashSet::new();
-    for (identity, document) in identities(imported) {
+    for (identity, document) in identities(imported, &HashMap::new()) {
         let Some(&found) = index.get(&identity) else {
             continue;
         };

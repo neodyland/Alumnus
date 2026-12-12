@@ -202,12 +202,14 @@ impl Cloud {
         match library {
             Library::Local => true,
             Library::Cloud(_) => self.can_write(library),
-            Library::Team(id, team) => {
-                self.can_write(Library::Cloud(id))
-                    && self
-                        .connection(id)
-                        .is_some_and(|connection| connection.team(team).is_some())
-            }
+            Library::Team(id, team) => self
+                .connection(id)
+                .filter(|connection| {
+                    !matches!(connection.status, Status::SignIn)
+                        && !connection.status.requires_upgrade()
+                })
+                .and_then(|connection| connection.active_team(team))
+                .is_some(),
         }
     }
 

@@ -145,7 +145,8 @@ mod reconciling {
     use uuid::Uuid;
 
     use super::super::{
-        Credential, Duplicates, Host, Mode, Plan, Preview, Update, reconcile, validate_import,
+        Credential, Duplicates, Host, Mode, Plan, Preview, Update, matching_associations,
+        reconcile, reconcile_with_usernames, validate_import,
     };
     use crate::credentials::{profile_id, profile_target_in};
 
@@ -319,6 +320,25 @@ mod reconciling {
         assert_eq!(writes.len(), 1);
         assert_eq!(writes[0].username.as_deref(), Some("alice"));
         assert_eq!(writes[0].association, profile_id("team", id, &target));
+
+        let existing = std::slice::from_ref(shared);
+        let incoming = [existing_profile(2, "server.example", None, None)];
+        assert_eq!(
+            matching_associations(&incoming, existing, "team"),
+            [(id, writes[0].association.clone())]
+        );
+        let mut repeated = reconcile_with_usernames(
+            &incoming,
+            existing,
+            Mode::Replace,
+            &[(id, writes[0].username.clone().unwrap())].into(),
+        );
+        let (writes, _) =
+            Plan::default().prepare_credentials(&mut repeated, existing, "team", true);
+        assert!(repeated.changes.added.is_empty());
+        assert_eq!(repeated.changes.updated[0].expected, *shared);
+        assert_eq!(repeated.changes.updated[0].document, *shared);
+        assert_eq!(writes[0].username.as_deref(), Some("alice"));
     }
 
     #[test]
@@ -410,6 +430,16 @@ mod reconciling {
         assert_eq!(reconciled.duplicates.groups, 1);
         assert!(reconciled.changes.updated.is_empty());
         validate_import(&reconciled.changes, &existing).unwrap();
+    }
+
+    #[test]
+    fn replace_does_not_overwrite_unrelated_unnamed_snippets() {
+        let existing = [existing_snippet(1, "", "uptime")];
+        let imported = [existing_snippet(2, "", "df -h")];
+        let result = reconcile(&imported, &existing, Mode::Replace);
+        assert_eq!(result.duplicates.snippets, 0);
+        assert_eq!(result.changes.added, imported);
+        assert!(result.changes.updated.is_empty());
     }
 
     #[test]

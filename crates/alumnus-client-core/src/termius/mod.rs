@@ -93,6 +93,8 @@ pub struct Skipped {
     pub undecryptable: usize,
     /// Rows that could not be decoded, and keys without a private key.
     pub unreadable: usize,
+    /// SSH configuration, identity, or key references that could not be resolved.
+    pub unresolved: usize,
 }
 
 /// The Termius database directory of this user, when Termius is installed.
@@ -156,7 +158,7 @@ pub fn parse_key(text: &str) -> Option<LocalKey> {
 pub fn read(dir: &Path, key: &[u8; 32]) -> Result<Export, Error> {
     let entries = leveldb::read(dir)?;
     let mut stores = indexeddb::stores(&entries, &STORES);
-    if !stores.contains_key("hosts") {
+    if !stores.contains_key("hosts") && !stores.contains_key("keys") {
         return Err(Error::Format);
     }
     let mut take = |name| stores.remove(name).unwrap_or_default();
@@ -203,6 +205,16 @@ fn by_local_id(rows: &[Value]) -> HashMap<u64, usize> {
 
 fn reference(row: &Value, field: &str) -> Option<u64> {
     Some(row.get(field)?.get("local_id")?.as_f64()?.to_bits())
+}
+
+fn resolve(row: &Value, field: &str, index: &HashMap<u64, usize>) -> Result<Option<usize>, ()> {
+    if matches!(row.get(field), None | Some(Value::Null | Value::Undefined)) {
+        return Ok(None);
+    }
+    reference(row, field)
+        .and_then(|id| index.get(&id).copied())
+        .map(Some)
+        .ok_or(())
 }
 
 fn is_shared(row: &Value) -> bool {
@@ -263,6 +275,8 @@ impl Reader {
     fn export(mut self, records: &Records) -> Result<Export, Error> {
         self.skipped.unreadable = records.hosts.unreadable
             + records.groups.unreadable
+            + records.configs.unreadable
+            + records.identities.unreadable
             + records.keys.unreadable
             + records.snippets.unreadable;
         let (groups, group_index) = self.groups(&records.groups.rows);
@@ -271,14 +285,24 @@ impl Reader {
         let configs = by_local_id(&records.configs.rows);
         let mut hosts = Vec::new();
         for row in &records.hosts.rows {
-            let Some(config) = reference(row, "ssh_config").and_then(|id| configs.get(&id)) else {
-                self.skipped.not_ssh += 1;
-                continue;
+            let config = match resolve(row, "ssh_config", &configs) {
+                Ok(Some(index)) => &records.configs.rows[index],
+                Ok(None) => {
+                    self.skipped.not_ssh += 1;
+                    continue;
+                }
+                Err(()) => {
+                    self.skipped.unresolved += 1;
+                    continue;
+                }
             };
-            let config = &records.configs.rows[*config];
-            let identity = reference(config, "identity")
-                .and_then(|id| identities.get(&id))
-                .map(|index| &records.identities.rows[*index]);
+            let identity = match resolve(config, "identity", &identities) {
+                Ok(index) => index.map(|index| &records.identities.rows[index]),
+                Err(()) => {
+                    self.skipped.unresolved += 1;
+                    None
+                }
+            };
             let Some([label, address]) = self.decrypt_all(row, ["label", "address"]) else {
                 continue;
             };
@@ -305,9 +329,12 @@ impl Reader {
                 port,
                 username: username.to_string(),
                 password,
-                key: identity
-                    .and_then(|identity| reference(identity, "ssh_key"))
-                    .and_then(|id| key_index.get(&id).copied()),
+                key: identity.and_then(|identity| {
+                    resolve(identity, "ssh_key", &key_index).unwrap_or_else(|()| {
+                        self.skipped.unresolved += 1;
+                        None
+                    })
+                }),
                 group: reference(row, "group").and_then(|id| group_index.get(&id).copied()),
             });
         }

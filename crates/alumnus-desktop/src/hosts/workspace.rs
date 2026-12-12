@@ -481,6 +481,9 @@ impl Hosts {
         self.selected_host = None;
         self.selection = None;
         self.shell.workspace = workspace;
+        if workspace == Workspace::ImportExport {
+            self.prepare_import(window, cx);
+        }
         self.scope = Scope::All;
         if workspace == Workspace::CloudSync {
             self.prepare_cloud_form(window, cx);
@@ -491,9 +494,6 @@ impl Hosts {
         }
         if workspace == Workspace::Sftp {
             self.initialize_sftp(window, cx);
-        }
-        if workspace == Workspace::ImportExport {
-            self.prepare_import(window, cx);
         }
         self.switch_tab(None, window, cx);
     }

@@ -4,6 +4,7 @@ pub(crate) mod encoding;
 pub(crate) mod highlighting;
 pub(crate) mod history;
 mod ime;
+mod keyboard;
 mod keys;
 pub(crate) mod local;
 mod local_pty;

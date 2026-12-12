@@ -113,6 +113,7 @@ impl Default for ShortcutPreferences {
 pub struct TerminalPreferences {
     pub autoreconnect: bool,
     pub copy_on_selection: bool,
+    pub allow_osc52_copy: bool,
     pub bell_sound: bool,
     pub bright_bold: bool,
     pub clear_snippet_inputs_on_success: bool,
@@ -174,6 +175,7 @@ impl Default for TerminalPreferences {
         Self {
             autoreconnect: true,
             copy_on_selection: false,
+            allow_osc52_copy: false,
             bell_sound: false,
             bright_bold: true,
             clear_snippet_inputs_on_success: true,

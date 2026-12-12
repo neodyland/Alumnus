@@ -29,6 +29,35 @@ fn tracking(mode: TermMode, modifiers: Modifiers) -> bool {
     mode.intersects(TermMode::MOUSE_MODE) && !modifiers.shift
 }
 
+fn alternate_scroll(mode: TermMode) -> bool {
+    mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL)
+        && !mode.intersects(TermMode::MOUSE_MODE)
+}
+
+fn wheel_report(
+    mode: TermMode,
+    steps: i32,
+    cell: Point<usize>,
+    mods: Modifiers,
+) -> Option<Vec<u8>> {
+    if steps == 0 || mods.shift {
+        return None;
+    }
+    let bytes = if alternate_scroll(mode) {
+        let prefix = if mode.contains(TermMode::APP_CURSOR) {
+            b'O'
+        } else {
+            b'['
+        };
+        vec![0x1b, prefix, if steps > 0 { b'A' } else { b'B' }]
+    } else if tracking(mode, mods) {
+        report(mode, if steps > 0 { 64 } else { 65 }, false, cell, mods)?
+    } else {
+        return None;
+    };
+    Some(bytes.repeat(steps.unsigned_abs() as usize))
+}
+
 impl Mouse {
     pub(super) fn pressed(&self, button: MouseButton) -> bool {
         button_code(button).is_some_and(|code| self.releases[usize::from(code)].is_some())
@@ -141,12 +170,21 @@ impl Terminal {
     pub(crate) fn deactivate(&mut self) {
         self.selection_scroll.stop();
         self.mouse.release_all(*self.term.mode());
+        let releases = self.keyboard.release_all();
+        if self.connected && !releases.is_empty() {
+            let _ = self.sender.try_send(Command::Input(releases.into_bytes()));
+        }
     }
 
     pub(super) fn tracks_mouse(&self, modifiers: Modifiers) -> bool {
         self.connected
             && self.term.grid().display_offset() == 0
             && tracking(*self.term.mode(), modifiers)
+    }
+
+    pub(super) fn forwards_wheel(&self, modifiers: Modifiers) -> bool {
+        self.tracks_mouse(modifiers)
+            || (self.connected && !modifiers.shift && alternate_scroll(*self.term.mode()))
     }
 
     pub(super) fn mouse_press(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
@@ -203,15 +241,9 @@ impl Terminal {
         let steps = self
             .mouse
             .wheel_steps(event.delta, self.appearance.row_height());
-        let code = if steps > 0 { 64 } else { 65 };
         let cell = self.viewport_cell(event.position).0;
-        if steps != 0
-            && let Some(bytes) = report(*self.term.mode(), code, false, cell, event.modifiers)
-        {
-            self.queue_input(
-                Command::Input(bytes.repeat(steps.unsigned_abs() as usize)),
-                cx,
-            );
+        if let Some(bytes) = wheel_report(*self.term.mode(), steps, cell, event.modifiers) {
+            self.queue_input(Command::Input(bytes), cx);
         }
     }
 }
@@ -336,6 +368,42 @@ mod tests {
         assert_eq!(mouse.wheel, 0.);
         assert!(mouse.reserve_release(0, &sender).is_some());
         assert!(mouse.reserve_release(2, &sender).is_some());
+    }
+
+    #[test]
+    fn alternate_scroll_respects_cursor_mode_mouse_tracking_and_shift() {
+        let cell = Point::new(0, Column(0));
+        let mods = Modifiers::default();
+        let mode = TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL;
+        assert_eq!(wheel_report(mode, 2, cell, mods).unwrap(), b"\x1b[A\x1b[A");
+        assert_eq!(
+            wheel_report(mode | TermMode::APP_CURSOR, -1, cell, mods).unwrap(),
+            b"\x1bOB"
+        );
+        assert_eq!(
+            wheel_report(
+                mode | TermMode::MOUSE_DRAG | TermMode::SGR_MOUSE,
+                1,
+                cell,
+                mods
+            )
+            .unwrap(),
+            b"\x1b[<64;1;1M"
+        );
+        assert!(
+            wheel_report(
+                mode,
+                1,
+                cell,
+                Modifiers {
+                    shift: true,
+                    ..mods
+                }
+            )
+            .is_none()
+        );
+        assert!(wheel_report(TermMode::ALT_SCREEN, 1, cell, mods).is_none());
+        assert!(wheel_report(TermMode::ALTERNATE_SCROLL, 1, cell, mods).is_none());
     }
 
     #[test]

@@ -537,6 +537,12 @@ impl Appearance {
                         |preferences| &mut preferences.copy_on_selection,
                     ),
                     (
+                        "allow-osc52-copy",
+                        self.messages.format(&tr!("terminal_allow_osc52_copy")),
+                        settings.allow_osc52_copy,
+                        |preferences| &mut preferences.allow_osc52_copy,
+                    ),
+                    (
                         "terminal-bell",
                         self.messages.format(&tr!("terminal_bell_sound")),
                         settings.bell_sound,

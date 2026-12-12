@@ -311,6 +311,7 @@ async fn appearance_and_terminal_settings_survive_reopening() {
     let terminal = TerminalPreferences {
         autoreconnect: false,
         copy_on_selection: true,
+        allow_osc52_copy: true,
         bell_sound: true,
         bright_bold: false,
         clear_snippet_inputs_on_success: false,

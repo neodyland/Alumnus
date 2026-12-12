@@ -21,10 +21,68 @@ use super::{
     appearance::{TerminalAppearance, TerminalColors},
     emulator::*,
     highlighting::{self, HighlightKind},
+    keyboard::Action,
 };
 use crate::shortcuts::{CopyTerminal, PasteTerminal};
 
+fn web_link(uri: &str) -> Option<url::Url> {
+    if uri.len() > 4096 || uri.chars().any(char::is_control) {
+        return None;
+    }
+    let url = url::Url::parse(uri).ok()?;
+    (matches!(url.scheme(), "http" | "https")
+        && url.host().is_some()
+        && url.username().is_empty()
+        && url.password().is_none())
+    .then_some(url)
+}
+
 impl Terminal {
+    fn follow_link(
+        &self,
+        event: &gpui::MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let shortcut = if cfg!(target_os = "macos") {
+            event.modifiers.platform
+        } else {
+            event.modifiers.control
+        };
+        if event.button != MouseButton::Left
+            || !shortcut
+            || !self.viewport.contains(&event.position)
+        {
+            return false;
+        }
+        let (point, _) = self.mouse_cell(event.position);
+        let Some(link) = self.term.grid()[point].hyperlink() else {
+            return false;
+        };
+        let Some(url) = web_link(link.uri()) else {
+            return false;
+        };
+        // A remote process can put any label over the actual destination.
+        let [title, cancel, open] = &self.link_prompt;
+        let answer = window.prompt(
+            gpui::PromptLevel::Warning,
+            title,
+            Some(url.as_str()),
+            &[
+                gpui::PromptButton::cancel(cancel.clone()),
+                gpui::PromptButton::ok(open.clone()),
+            ],
+            cx,
+        );
+        cx.spawn(async move |terminal, cx| {
+            if answer.await == Ok(1) {
+                let _ = terminal.update(cx, |_, cx| cx.open_url(url.as_str()));
+            }
+        })
+        .detach();
+        true
+    }
+
     fn geometry(
         &mut self,
         viewport: Bounds<Pixels>,
@@ -158,8 +216,9 @@ impl Terminal {
 }
 
 impl Render for Terminal {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.update_scrollback(cx);
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.observe_focus(window, cx);
+        self.update_options(cx);
         let terminal = cx.entity();
         let focus = self.focus.clone();
         let input = terminal.clone();
@@ -181,16 +240,48 @@ impl Render for Terminal {
                 terminal.paste(window, cx);
             }))
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
-                if this.focus.is_focused(window) && this.key(&event.keystroke, cx) {
+                let action = if event.is_held {
+                    Action::Repeat
+                } else {
+                    Action::Press
+                };
+                if this.focus.is_focused(window)
+                    && !event.prefer_character_input
+                    && this.key(&event.keystroke, action, window.capslock().on, cx)
+                {
                     cx.stop_propagation();
                 }
             }))
+            .on_key_up(cx.listener(|this, event: &gpui::KeyUpEvent, window, cx| {
+                if this.focus.is_focused(window)
+                    && this.key(&event.keystroke, Action::Release, window.capslock().on, cx)
+                {
+                    cx.stop_propagation();
+                }
+            }))
+            .on_modifiers_changed(cx.listener(
+                |this, event: &gpui::ModifiersChangedEvent, window, cx| {
+                    if this.connected && this.focus.is_focused(window) && this.marked.is_empty() {
+                        let text = this
+                            .keyboard
+                            .modifiers_changed(event.modifiers, event.capslock.on);
+                        if !text.is_empty() {
+                            this.queue_input(
+                                alumnus_client_core::ssh::Command::Input(text.into_bytes()),
+                                cx,
+                            );
+                        }
+                    }
+                },
+            ))
             .on_any_mouse_down(
                 cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
                     if matches!(event.button, MouseButton::Navigate(_)) {
                         return;
                     }
-                    if this.tracks_mouse(event.modifiers) {
+                    if this.follow_link(event, window, cx) {
+                        cx.stop_propagation();
+                    } else if this.tracks_mouse(event.modifiers) {
                         this.focus.focus(window, cx);
                         this.mouse_press(event, cx);
                         cx.stop_propagation();
@@ -221,7 +312,7 @@ impl Render for Terminal {
             }))
             .on_scroll(cx.listener(|this, event: &gpui::ScrollEvent, _, cx| {
                 cx.stop_propagation();
-                if this.tracks_mouse(event.modifiers)
+                if this.forwards_wheel(event.modifiers)
                     && this.selection_scroll.last_drag_position.is_none()
                 {
                     this.mouse_wheel(event, cx);
@@ -458,7 +549,10 @@ impl Frame {
                 continue;
             };
             let cell = indexed.cell;
-            let flags = cell.flags;
+            let mut flags = cell.flags;
+            if cell.hyperlink().is_some() {
+                flags.insert(Flags::UNDERLINE);
+            }
             let mut fg = color(
                 cell.fg,
                 content.colors,
@@ -735,6 +829,36 @@ mod tests {
     use alacritty_terminal::{term::Config, vte::ansi::Processor};
 
     use super::*;
+
+    #[test]
+    fn osc8_links_end_at_the_terminator_and_only_web_destinations_can_open() {
+        let grid = GridSize {
+            columns: 80,
+            rows: 24,
+            width: 0,
+            height: 0,
+        };
+        let mut term = Term::new(Config::default(), &grid, Replies::default());
+        let mut parser: Processor = Processor::new();
+        parser.advance(
+            &mut term,
+            b"\x1b]8;id=a;https://example.org/#ok\x1b\\X\x1b]8;;\x1b\\Y",
+        );
+        let link = term.grid()[Line(0)][Column(0)].hyperlink().unwrap();
+        assert_eq!(
+            web_link(link.uri()).unwrap().as_str(),
+            "https://example.org/#ok"
+        );
+        assert!(term.grid()[Line(0)][Column(1)].hyperlink().is_none());
+        for uri in [
+            "file:///test",
+            "javascript:void(0)",
+            "https://user@example.org",
+            "https://example.org/\n",
+        ] {
+            assert!(web_link(uri).is_none());
+        }
+    }
 
     #[test]
     fn only_actively_edited_lines_are_skipped_even_without_a_final_newline() {

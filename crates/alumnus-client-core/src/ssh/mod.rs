@@ -28,6 +28,7 @@ use tokio_util::{
 };
 use zeroize::Zeroizing;
 pub mod agent_forwarding;
+pub mod compatibility;
 mod forwarding;
 pub mod key_export;
 pub mod mosh;

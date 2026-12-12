@@ -27,6 +27,7 @@ mod floating_field;
 pub mod remove_dialog;
 pub mod search_select;
 pub(crate) mod snippet_prompt;
+pub(crate) mod ssh_compatibility;
 pub mod storage_select;
 mod theme;
 pub mod value_menu;

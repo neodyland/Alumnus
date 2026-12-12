@@ -206,6 +206,26 @@ async fn cloud_accounts_keep_their_own_settings_across_sign_in_and_sign_out() {
     let secrets = Arc::new(TestSecrets::default());
     let alice_scope =
         crate::credentials::identifier(&["https://work.example/", "password", "alice"]);
+    let host = crate::ssh::Target {
+        host: "router.example".into(),
+        port: 22,
+        username: "root".into(),
+    };
+    let profile = Uuid::new_v4();
+    let work_ssh = crate::ssh::compatibility::LegacyRsaHostKey::new(
+        &alice_scope,
+        profile,
+        &host,
+        Some(original.id),
+    );
+    let personal_ssh = crate::ssh::compatibility::LegacyRsaHostKey::new(
+        "personal",
+        profile,
+        &host,
+        Some(personal.id),
+    );
+    work_ssh.set_allowed(&store, true).await.unwrap();
+    personal_ssh.set_allowed(&store, true).await.unwrap();
     secrets
         .write("Alumnus private vault", &alice_scope, b"master-key")
         .unwrap();
@@ -213,6 +233,12 @@ async fn cloud_accounts_keep_their_own_settings_across_sign_in_and_sign_out() {
         .remove_cloud_connection_with_secrets(original.id, secrets.clone())
         .await
         .unwrap();
+    assert!(!work_ssh.is_allowed(&store).await.unwrap());
+    assert!(personal_ssh.is_allowed(&store).await.unwrap());
+    assert!(matches!(
+        work_ssh.set_allowed(&store, true).await,
+        Err(StoreError::MissingCloud)
+    ));
     assert!(matches!(
         secrets.read("Alumnus private vault", &alice_scope),
         Err(keyring::Error::NoEntry)
@@ -285,10 +311,12 @@ async fn appearance_and_terminal_settings_survive_reopening() {
     let terminal = TerminalPreferences {
         autoreconnect: false,
         copy_on_selection: true,
+        allow_osc52_copy: true,
         bell_sound: true,
         bright_bold: false,
         clear_snippet_inputs_on_success: false,
         emulation: crate::ssh::TerminalType::Vt100,
+        colorterm: crate::ssh::ColorTerm::Bit24,
         font_size: 17,
         theme: TerminalTheme::Midnight,
         keyword_highlighting: KeywordHighlighting {
@@ -374,10 +402,11 @@ fn saved_font_and_motion_preferences_gain_the_terminal_defaults() {
 }
 
 #[test]
-fn older_terminal_preferences_clear_snippet_inputs_after_success_by_default() {
+fn older_terminal_preferences_gain_defaults_for_new_settings() {
     let saved: TerminalPreferences =
         serde_json::from_value(serde_json::json!({"autoreconnect": false})).unwrap();
     assert!(saved.clear_snippet_inputs_on_success);
+    assert_eq!(saved.colorterm, crate::ssh::ColorTerm::Disabled);
 }
 
 #[tokio::test]

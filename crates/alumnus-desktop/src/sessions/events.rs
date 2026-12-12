@@ -280,7 +280,10 @@ impl Session {
             }
         };
         self.try_configured(window, cx);
-        let status = self.status();
+        let status = match &self.phase {
+            Phase::Closed(Err(error)) => self.failure_reason(error),
+            _ => self.status(),
+        };
         match &self.phase {
             Phase::Closed(Err(ssh::Error::Cancelled)) => tracing::info!("SSH connection cancelled"),
             Phase::Closed(Err(_)) => {

@@ -7,7 +7,7 @@ use crate::{
     ui::{self, ERROR, MUTED},
 };
 use alumnus_client_core::{
-    ssh::TerminalType,
+    ssh::{ColorTerm, TerminalType},
     store::{AppearancePreferences, InterfaceTheme, Store, TerminalPreferences},
 };
 use gpui::{

@@ -1,6 +1,41 @@
 use alacritty_terminal::term::TermMode;
 use alumnus_sync_protocol::BackspaceMode;
-use gpui::Keystroke;
+use gpui::{Keystroke, Modifiers};
+
+pub(super) fn modifier_number(mods: Modifiers) -> u8 {
+    1 + u8::from(mods.shift)
+        + 2 * u8::from(mods.alt)
+        + 4 * u8::from(mods.control)
+        + 8 * u8::from(mods.platform)
+}
+
+pub(super) fn functional_key(symbol: &str) -> Option<(u32, char)> {
+    Some(match symbol {
+        "up" => (1, 'A'),
+        "down" => (1, 'B'),
+        "right" => (1, 'C'),
+        "left" => (1, 'D'),
+        "home" => (1, 'H'),
+        "end" => (1, 'F'),
+        "f1" => (1, 'P'),
+        "f2" => (1, 'Q'),
+        "f3" => (1, 'R'),
+        "f4" => (1, 'S'),
+        "insert" => (2, '~'),
+        "delete" => (3, '~'),
+        "pageup" => (5, '~'),
+        "pagedown" => (6, '~'),
+        "f5" => (15, '~'),
+        "f6" => (17, '~'),
+        "f7" => (18, '~'),
+        "f8" => (19, '~'),
+        "f9" => (20, '~'),
+        "f10" => (21, '~'),
+        "f11" => (23, '~'),
+        "f12" => (24, '~'),
+        _ => return None,
+    })
+}
 
 pub(super) fn encode_key(
     key: &Keystroke,
@@ -12,50 +47,16 @@ pub(super) fn encode_key(
         return None;
     }
     let symbol = key.key.as_str();
-    let number = 1 + u8::from(mods.shift) + 2 * u8::from(mods.alt) + 4 * u8::from(mods.control);
-    let navigation = match symbol {
-        "up" => Some('A'),
-        "down" => Some('B'),
-        "right" => Some('C'),
-        "left" => Some('D'),
-        "home" => Some('H'),
-        "end" => Some('F'),
-        "f1" => Some('P'),
-        "f2" => Some('Q'),
-        "f3" => Some('R'),
-        "f4" => Some('S'),
-        _ => None,
-    };
-    if let Some(code) = navigation {
+    let number = modifier_number(mods);
+    if let Some((value, code)) = functional_key(symbol) {
         let ss3 = symbol.starts_with('f') || mode.contains(TermMode::APP_CURSOR);
         return Some(if number > 1 {
-            format!("\x1b[1;{number}{code}")
+            format!("\x1b[{value};{number}{code}")
+        } else if code == '~' {
+            format!("\x1b[{value}~")
         } else {
             format!("\x1b{}{code}", if ss3 { 'O' } else { '[' })
         });
-    }
-    let escape = match symbol {
-        "insert" => 2,
-        "delete" => 3,
-        "pageup" => 5,
-        "pagedown" => 6,
-        "f5" => 15,
-        "f6" => 17,
-        "f7" => 18,
-        "f8" => 19,
-        "f9" => 20,
-        "f10" => 21,
-        "f11" => 23,
-        "f12" => 24,
-        _ => 0,
-    };
-    if escape != 0 {
-        let suffix = if number == 1 {
-            String::new()
-        } else {
-            format!(";{number}")
-        };
-        return Some(format!("\x1b[{escape}{suffix}~"));
     }
     if symbol == "tab" && mods.shift {
         return Some("\x1b[Z".into());

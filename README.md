@@ -31,6 +31,30 @@ Everything starts local on SQLite and your OS credential store. When you want mu
 
 ---
 
+## Terminal controls
+
+In **Settings → General → Terminal settings**, set **SSH color support (COLORTERM)** to
+`truecolor` or `24bit` to advertise RGB color support on new SSH connections. The default
+is **Don't send**. A host or group environment variable takes precedence. If the server
+ignores this request, check its SSH environment policy or set `COLORTERM` in the remote shell.
+
+Applications such as `htop` receive clicks, drags, and wheel events when they enable mouse tracking.
+Hold Shift to select text or scroll through terminal history. With right-click paste enabled,
+use Shift + right-click to paste while tracking is active.
+
+In the alternate screen, the wheel sends up and down keys when mouse tracking is off and
+alternate scrolling is enabled (DEC mode 1007). Applications can request focus events
+(DEC mode 1004), the Kitty keyboard protocol, or xterm `modifyOtherKeys`. These modes
+are negotiated per terminal. Kitty takes priority when both keyboard modes are active.
+
+Ctrl-click an underlined OSC 8 link (Cmd-click on macOS) to review the destination before
+opening it. Only HTTP and HTTPS links without embedded credentials are allowed.
+
+To let terminal applications copy text to your system clipboard, enable **Allow the focused
+terminal to copy text to the clipboard (OSC 52)** in **Settings → General → Terminal settings**.
+This permission is off by default and applies to the focused terminal in the active window.
+Only enable it for trusted workloads. Clipboard reads through OSC 52 are always blocked.
+
 ## Quick Start
 
 ### Install a release

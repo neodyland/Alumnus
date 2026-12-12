@@ -21,10 +21,68 @@ use super::{
     appearance::{TerminalAppearance, TerminalColors},
     emulator::*,
     highlighting::{self, HighlightKind},
+    keyboard::Action,
 };
 use crate::shortcuts::{CopyTerminal, PasteTerminal};
 
+fn web_link(uri: &str) -> Option<url::Url> {
+    if uri.len() > 4096 || uri.chars().any(char::is_control) {
+        return None;
+    }
+    let url = url::Url::parse(uri).ok()?;
+    (matches!(url.scheme(), "http" | "https")
+        && url.host().is_some()
+        && url.username().is_empty()
+        && url.password().is_none())
+    .then_some(url)
+}
+
 impl Terminal {
+    fn follow_link(
+        &self,
+        event: &gpui::MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let shortcut = if cfg!(target_os = "macos") {
+            event.modifiers.platform
+        } else {
+            event.modifiers.control
+        };
+        if event.button != MouseButton::Left
+            || !shortcut
+            || !self.viewport.contains(&event.position)
+        {
+            return false;
+        }
+        let (point, _) = self.mouse_cell(event.position);
+        let Some(link) = self.term.grid()[point].hyperlink() else {
+            return false;
+        };
+        let Some(url) = web_link(link.uri()) else {
+            return false;
+        };
+        // A remote process can put any label over the actual destination.
+        let [title, cancel, open] = &self.link_prompt;
+        let answer = window.prompt(
+            gpui::PromptLevel::Warning,
+            title,
+            Some(url.as_str()),
+            &[
+                gpui::PromptButton::cancel(cancel.clone()),
+                gpui::PromptButton::ok(open.clone()),
+            ],
+            cx,
+        );
+        cx.spawn(async move |terminal, cx| {
+            if answer.await == Ok(1) {
+                let _ = terminal.update(cx, |_, cx| cx.open_url(url.as_str()));
+            }
+        })
+        .detach();
+        true
+    }
+
     fn geometry(
         &mut self,
         viewport: Bounds<Pixels>,
@@ -62,22 +120,26 @@ impl Terminal {
         ))
     }
 
-    fn mouse_cell(&self, position: gpui::Point<Pixels>) -> (Point, Side) {
+    pub(super) fn viewport_cell(&self, position: gpui::Point<Pixels>) -> (Point<usize>, Side) {
         let relative = position - self.viewport.origin;
         let column = (relative.x / self.column_width).clamp(0., self.grid.columns as f32 - 0.01);
         let row =
             ((relative.y / px(self.appearance.row_height())) as usize).min(self.grid.rows - 1);
-        let location = viewport_to_point(
-            self.term.grid().display_offset(),
-            Point::new(row, Column(column as usize)),
-        );
         (
-            location,
+            Point::new(row, Column(column as usize)),
             if column.fract() < 0.5 {
                 Side::Left
             } else {
                 Side::Right
             },
+        )
+    }
+
+    fn mouse_cell(&self, position: gpui::Point<Pixels>) -> (Point, Side) {
+        let (cell, side) = self.viewport_cell(position);
+        (
+            viewport_to_point(self.term.grid().display_offset(), cell),
+            side,
         )
     }
 
@@ -154,8 +216,9 @@ impl Terminal {
 }
 
 impl Render for Terminal {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.update_scrollback(cx);
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.observe_focus(window, cx);
+        self.update_options(cx);
         let terminal = cx.entity();
         let focus = self.focus.clone();
         let input = terminal.clone();
@@ -177,30 +240,65 @@ impl Render for Terminal {
                 terminal.paste(window, cx);
             }))
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
-                if this.focus.is_focused(window) && this.key(&event.keystroke, cx) {
+                let action = if event.is_held {
+                    Action::Repeat
+                } else {
+                    Action::Press
+                };
+                if this.focus.is_focused(window)
+                    && !event.prefer_character_input
+                    && this.key(&event.keystroke, action, window.capslock().on, cx)
+                {
                     cx.stop_propagation();
                 }
             }))
-            .on_mouse_down(
-                MouseButton::Left,
+            .on_key_up(cx.listener(|this, event: &gpui::KeyUpEvent, window, cx| {
+                if this.focus.is_focused(window)
+                    && this.key(&event.keystroke, Action::Release, window.capslock().on, cx)
+                {
+                    cx.stop_propagation();
+                }
+            }))
+            .on_modifiers_changed(cx.listener(
+                |this, event: &gpui::ModifiersChangedEvent, window, cx| {
+                    if this.connected && this.focus.is_focused(window) && this.marked.is_empty() {
+                        let text = this
+                            .keyboard
+                            .modifiers_changed(event.modifiers, event.capslock.on);
+                        if !text.is_empty() {
+                            this.queue_input(
+                                alumnus_client_core::ssh::Command::Input(text.into_bytes()),
+                                cx,
+                            );
+                        }
+                    }
+                },
+            ))
+            .on_any_mouse_down(
                 cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
-                    this.focus.focus(window, cx);
-                    let (cell, side) = this.mouse_cell(event.position);
-                    let selection = match event.click_count {
-                        2 => SelectionType::Semantic,
-                        3.. => SelectionType::Lines,
-                        _ => SelectionType::Simple,
-                    };
-                    this.term.selection = Some(Selection::new(selection, cell, side));
-                    this.selection_scroll.stop();
-                    this.selection_scroll.last_drag_position = Some(event.position);
-                    cx.notify();
-                }),
-            )
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(|this, _, window, cx| {
-                    if this.connected
+                    if matches!(event.button, MouseButton::Navigate(_)) {
+                        return;
+                    }
+                    if this.follow_link(event, window, cx) {
+                        cx.stop_propagation();
+                    } else if this.tracks_mouse(event.modifiers) {
+                        this.focus.focus(window, cx);
+                        this.mouse_press(event, cx);
+                        cx.stop_propagation();
+                    } else if event.button == MouseButton::Left {
+                        this.focus.focus(window, cx);
+                        let (cell, side) = this.mouse_cell(event.position);
+                        let selection = match event.click_count {
+                            2 => SelectionType::Semantic,
+                            3.. => SelectionType::Lines,
+                            _ => SelectionType::Simple,
+                        };
+                        this.term.selection = Some(Selection::new(selection, cell, side));
+                        this.selection_scroll.stop();
+                        this.selection_scroll.last_drag_position = Some(event.position);
+                        cx.notify();
+                    } else if event.button == MouseButton::Right
+                        && this.connected
                         && crate::appearance::terminal_preferences(cx).copy_on_selection
                     {
                         this.focus.focus(window, cx);
@@ -209,10 +307,24 @@ impl Render for Terminal {
                     }
                 }),
             )
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                this.mouse_move(event, cx);
+            }))
             .on_scroll(cx.listener(|this, event: &gpui::ScrollEvent, _, cx| {
+                cx.stop_propagation();
+                if this.forwards_wheel(event.modifiers)
+                    && this.selection_scroll.last_drag_position.is_none()
+                {
+                    this.mouse_wheel(event, cx);
+                    return;
+                }
                 let row_height = this.appearance.row_height();
                 let pixels = match event.delta {
                     ScrollDelta::Pixels(delta) => f32::from(delta.y),
+                    // Windows reports Shift+wheel on the horizontal axis.
+                    ScrollDelta::Lines(delta) if event.modifiers.shift && delta.y == 0. => {
+                        delta.x * row_height * 3.
+                    }
                     ScrollDelta::Lines(delta) => delta.y * row_height * 3.,
                 };
                 this.scroll_pixels += pixels;
@@ -225,7 +337,6 @@ impl Render for Terminal {
                     }
                     cx.notify();
                 }
-                cx.stop_propagation();
             }))
             .child(
                 canvas(
@@ -289,9 +400,15 @@ impl Render for Terminal {
                         });
                         let release = input.downgrade();
                         window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
-                            if phase.capture()
-                                && event.button == MouseButton::Left
-                                && let Some(view) = release.upgrade()
+                            if !phase.capture() {
+                                return;
+                            }
+                            let Some(view) = release.upgrade() else {
+                                return;
+                            };
+                            if view.read(cx).mouse.pressed(event.button) {
+                                view.update(cx, |view, _| view.mouse_release(event));
+                            } else if event.button == MouseButton::Left
                                 && view.read(cx).selection_scroll.last_drag_position.is_some()
                             {
                                 view.update(cx, |view, cx| view.finish_selection(event, cx));
@@ -432,7 +549,10 @@ impl Frame {
                 continue;
             };
             let cell = indexed.cell;
-            let flags = cell.flags;
+            let mut flags = cell.flags;
+            if cell.hyperlink().is_some() {
+                flags.insert(Flags::UNDERLINE);
+            }
             let mut fg = color(
                 cell.fg,
                 content.colors,
@@ -709,6 +829,36 @@ mod tests {
     use alacritty_terminal::{term::Config, vte::ansi::Processor};
 
     use super::*;
+
+    #[test]
+    fn osc8_links_end_at_the_terminator_and_only_web_destinations_can_open() {
+        let grid = GridSize {
+            columns: 80,
+            rows: 24,
+            width: 0,
+            height: 0,
+        };
+        let mut term = Term::new(Config::default(), &grid, Replies::default());
+        let mut parser: Processor = Processor::new();
+        parser.advance(
+            &mut term,
+            b"\x1b]8;id=a;https://example.org/#ok\x1b\\X\x1b]8;;\x1b\\Y",
+        );
+        let link = term.grid()[Line(0)][Column(0)].hyperlink().unwrap();
+        assert_eq!(
+            web_link(link.uri()).unwrap().as_str(),
+            "https://example.org/#ok"
+        );
+        assert!(term.grid()[Line(0)][Column(1)].hyperlink().is_none());
+        for uri in [
+            "file:///test",
+            "javascript:void(0)",
+            "https://user@example.org",
+            "https://example.org/\n",
+        ] {
+            assert!(web_link(uri).is_none());
+        }
+    }
 
     #[test]
     fn only_actively_edited_lines_are_skipped_even_without_a_final_newline() {

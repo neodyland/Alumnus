@@ -4,6 +4,25 @@ use super::{Phase, Session, SessionTabStatus};
 use crate::tr;
 
 impl Session {
+    pub(super) fn failure_reason(&self, error: &ssh::Error) -> String {
+        match error {
+            ssh::Error::AddressResolution(cause) => {
+                self.text(tr!("connection_address_error", reason = cause.to_string()))
+            }
+            ssh::Error::Io(cause) => self.text(tr!(
+                "connection_transport_error",
+                reason = cause.to_string()
+            )),
+            ssh::Error::Proxy(ssh::proxy::Error::Io(cause)) => {
+                self.text(tr!("connection_proxy_error", reason = cause.to_string()))
+            }
+            ssh::Error::Ssh(cause) => {
+                self.text(tr!("connection_ssh_error", reason = cause.to_string()))
+            }
+            _ => self.status(),
+        }
+    }
+
     pub(crate) fn tab_status(&self) -> SessionTabStatus {
         match &self.phase {
             Phase::Ready | Phase::Connecting | Phase::Authenticating => {

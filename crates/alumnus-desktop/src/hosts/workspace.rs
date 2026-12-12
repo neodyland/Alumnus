@@ -22,6 +22,7 @@ pub struct Hosts {
     pub(super) scope: Scope,
     pub(super) library_store: library::LibraryStore,
     pub(super) known_hosts: Entity<known_hosts::KnownHosts>,
+    pub(super) import: Entity<host_import::ImportPage>,
     pub(super) editor: Option<Editor>,
     pub(super) autosave: autosave::Autosave,
     pub(super) credential_writes: CredentialWrites,
@@ -64,6 +65,7 @@ pub(super) enum Workspace {
     KnownHosts,
     Logs,
     Snippets,
+    ImportExport,
     Sftp,
     PortForwarding,
 }
@@ -140,6 +142,16 @@ impl Hosts {
                 runtime.clone(),
                 messages.clone(),
                 focus.clone(),
+            )
+        });
+        let import_owner = cx.weak_entity();
+        let import = cx.new(|cx| {
+            host_import::ImportPage::new(
+                import_owner,
+                runtime.clone(),
+                messages.clone(),
+                window,
+                cx,
             )
         });
         let known_hosts_write = cx.subscribe(
@@ -315,6 +327,7 @@ impl Hosts {
             scope: Scope::All,
             library_store: library::LibraryStore::default(),
             known_hosts,
+            import,
             editor: None,
             autosave: autosave::Autosave::default(),
             credential_writes: CredentialWrites::default(),
@@ -461,6 +474,9 @@ impl Hosts {
         if self.shell.workspace == Workspace::Snippets {
             self.close_snippet_editor(cx);
         }
+        if self.shell.workspace == Workspace::ImportExport {
+            self.leave_export(window, cx);
+        }
         if self.shell.workspace == Workspace::PortForwarding {
             self.close_forwarding(cx);
         }
@@ -468,6 +484,9 @@ impl Hosts {
         self.selected_host = None;
         self.selection = None;
         self.shell.workspace = workspace;
+        if workspace == Workspace::ImportExport {
+            self.prepare_import(window, cx);
+        }
         self.scope = Scope::All;
         if workspace == Workspace::CloudSync {
             self.prepare_cloud_form(window, cx);

@@ -1,6 +1,6 @@
 # Alumnus backup file format
 
-Version 1. Implemented in `crates/alumnus-client-core/src/backup/`.
+Versions 1 and 2. Implemented in `crates/alumnus-client-core/src/backup/`.
 
 An Alumnus backup holds the records of one library (the local library or one cloud vault): hosts,
 groups, snippets, snippet packages and port forwarding rules. It can also hold the saved passwords
@@ -48,7 +48,7 @@ created with mode `0600`.
 | Field        | Type             | Meaning                                                              |
 | ------------ | ---------------- | -------------------------------------------------------------------- |
 | `format`     | string           | Always `"alumnus-backup"`.                                           |
-| `version`    | integer          | Always `1` for this specification.                                   |
+| `version`    | integer          | `1` or `2`. See [Compatibility](#compatibility).                       |
 | `created_at` | string           | Export time in UTC, as `YYYY-MM-DDTHH:MM:SSZ`.                       |
 | `library`    | string           | Display name of the exported library. Informational only.            |
 | `documents`  | array            | The library's records. See [Documents](#documents).                  |
@@ -56,7 +56,7 @@ created with mode `0600`.
 
 Unknown fields are rejected at the top level, in `secrets`, in `secrets.kdf` and in every document.
 A reader checks `format` and `version` first. A file whose `format` differs is "not an Alumnus
-backup". A file whose `version` differs is "made by an unsupported version of Alumnus". A later
+backup". A file with an unknown `version` is "made by an unsupported version of Alumnus". A later
 format that is incompatible must change `version`.
 
 ## Documents
@@ -165,7 +165,7 @@ backups with secrets must reproduce this canonical form exactly.
     }
   ],
   "credentials": [
-    { "profile": "0b9e…", "password": "…" },
+    { "profile": "0b9e…", "host_fingerprint": "SHA256:…", "password": "…" },
     { "profile": "71c4…", "key": "5d2a…" }
   ]
 }
@@ -181,13 +181,19 @@ backups with secrets must reproduce this canonical form exactly.
   so they are counted as unreadable and left out.
 - **`credentials[]`** give the saved sign-in of one exported host:
   - `profile` is the `id` of a `profile` document in this backup.
-  - `username` is the device-private SSH username, when one is saved for a Team Vault host.
+  - `username` is the SSH login override from the device or an Identity, when present.
+  - `host_fingerprint` is the SSH host key fingerprint pinned to these credentials, when present.
+    Version 2 adds this optional field inside the encrypted payload.
   - `password` is the host's saved password. It is left out when there is none.
   - `key` is the `id` of an entry in `keys` that the host signs in with. It is left out when
     there is none.
 
   A credential contains a username, password, or key. If a key cannot be exported, any username
   or password is still included.
+
+The export resolves linked and inherited Identities for each host. It excludes passwords
+remembered only at the SSH sign-in prompt and secrets stored in the Team Vault's shared
+credential service.
 
 ## Import
 
@@ -212,7 +218,8 @@ Reading a backup goes through these steps, in order:
    is warned about duplicates:
    - Hosts match on address, effective SSH port, and username.
    - Groups match on their path of names from the top level.
-   - Snippets match by name within the same package. Snippet packages match by name.
+   - Packages match by name. Named snippets match by name within the selected destination
+     package ID or among other unpackaged snippets. Unnamed snippets are always added.
    - Forwarding rules never match, so they are always added.
 
    In replace mode, an updated host keeps its current group when the imported host has none.
@@ -221,6 +228,10 @@ Reading a backup goes through these steps, in order:
 7. **Secrets.** Keys are added to the destination device's Keychain under new ids. A key that is
    already there is reused. Each credential is then saved for its host in the destination library,
    pointing at the new key id. Imported login names are saved on the device for Team Vault hosts.
+   Passwords without a login name are skipped. In replace mode, hosts linked to an Identity
+   keep that link and skip the incoming profile credentials. A restored credential retains
+   its original host key pin even when the destination trusts a different key. If merging
+   credentials would change an existing pin, Alumnus skips that credential and reports it.
 
 ## Generated passphrases
 
@@ -236,6 +247,9 @@ The format does not require generated passphrases. Any passphrase works.
 
 ## Compatibility
 
+- Current writers use version 2 for encrypted backups and version 1 for files without secrets.
+  Current readers accept both versions. A version 1 encrypted backup has no original host key
+  pins to restore. A version 1 reader cannot open version 2 files.
 - A reader must reject any `version` it does not implement and must not guess.
 - A writer must not add fields to version 1. Readers reject unknown fields, so new fields require a
   new version.

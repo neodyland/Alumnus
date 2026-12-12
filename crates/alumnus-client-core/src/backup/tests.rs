@@ -60,6 +60,7 @@ fn secrets() -> Secrets {
         }],
         credentials: vec![Credential {
             profile: Uuid::from_u128(2),
+            host_fingerprint: Some("original-host-pin".into()),
             username: None,
             password: Some(Zeroizing::new("hunter2".into())),
             key: Some(Uuid::from_u128(7)),
@@ -144,10 +145,15 @@ fn secrets_open_only_with_the_passphrase_and_the_exported_documents() {
     .unwrap();
     let text = String::from_utf8(bytes.clone()).unwrap();
     assert!(!text.contains("hunter2") && !text.contains("private key"));
+    assert!(!text.contains("original-host-pin"));
 
     let backup = parse(&bytes).unwrap();
     assert!(backup.has_secrets());
     let opened = backup.open("correct horse").unwrap().unwrap();
+    assert_eq!(
+        opened.credentials[0].host_fingerprint.as_deref(),
+        Some("original-host-pin")
+    );
     assert_eq!(
         opened
             .keys
@@ -196,7 +202,7 @@ fn unknown_formats_and_versions_are_rejected() {
     let text = String::from_utf8(bytes).unwrap();
 
     assert!(matches!(
-        parse(text.replace("\"version\": 1", "\"version\": 2").as_bytes()),
+        parse(text.replace("\"version\": 1", "\"version\": 3").as_bytes()),
         Err(Error::Version)
     ));
     assert!(matches!(
@@ -446,6 +452,32 @@ mod importing {
     }
 
     #[test]
+    fn legacy_encrypted_credentials_can_be_opened_without_a_pin() {
+        let mut secrets = super::secrets();
+        secrets.credentials[0].host_fingerprint = None;
+        let bytes = super::encode(
+            "Personal",
+            SystemTime::UNIX_EPOCH,
+            &super::export(&super::library()),
+            Some((&secrets, "legacy")),
+        )
+        .unwrap();
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(text.contains("\"version\": 2"));
+        let legacy = text.replace("\"version\": 2", "\"version\": 1");
+        let backup = super::parse(legacy.as_bytes()).unwrap();
+        let opened = backup.open("legacy").unwrap().unwrap();
+        assert_eq!(opened.credentials[0].host_fingerprint, None);
+        assert_eq!(
+            opened.credentials[0]
+                .password
+                .as_deref()
+                .map(String::as_str),
+            Some("hunter2")
+        );
+    }
+
+    #[test]
     fn opened_secrets_follow_the_fresh_profile_ids() {
         let secrets = Secrets {
             keys: vec![Key {
@@ -457,18 +489,21 @@ mod importing {
             credentials: vec![
                 Credential {
                     profile: id(3),
+                    host_fingerprint: Some("original-host-pin".into()),
                     username: Some("personal-operator".into()),
                     password: Some(Zeroizing::new("hunter2".into())),
                     key: Some(id(70)),
                 },
                 Credential {
                     profile: id(99),
+                    host_fingerprint: None,
                     username: None,
                     password: Some(Zeroizing::new("orphan".into())),
                     key: None,
                 },
                 Credential {
                     profile: id(4),
+                    host_fingerprint: None,
                     username: None,
                     password: None,
                     key: Some(id(71)),
@@ -490,6 +525,12 @@ mod importing {
             matches!(profile, Document::Profile { username, .. } if username == "personal-operator")
         );
         let a = profile.key().id;
+        let mut reconciled = reconcile(plan.preview.documents(), &[], Mode::Add);
+        let prepared = plan.prepare_credentials(&mut reconciled, &[], "local", false);
+        assert_eq!(
+            prepared.writes[0].host_fingerprint.as_deref(),
+            Some("original-host-pin")
+        );
         assert_eq!(
             plan.credentials
                 .iter()

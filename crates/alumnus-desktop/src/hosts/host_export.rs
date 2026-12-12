@@ -193,7 +193,6 @@ impl ExportPanel {
     ) -> Self {
         let storage = StorageSelect::new(window, cx, |panel: &mut Self, library, _, cx| {
             panel.library = library;
-            panel.generated = None;
             panel.done = None;
             panel.error = None;
             cx.notify();
@@ -414,6 +413,7 @@ impl ExportPanel {
                 keys = summary.keys,
                 credentials = summary.credentials
             )));
+            lines.push(self.text(tr!("export_session_passwords_excluded")));
         }
         let mut warnings = Vec::new();
         if summary.not_exported != 0 {
@@ -523,6 +523,7 @@ async fn read_secrets(
                 }
                 credentials.push(backup::Credential {
                     profile,
+                    host_fingerprint: value.host_fingerprint,
                     username: value.username,
                     password: value.password,
                     key: value.key,
@@ -605,6 +606,12 @@ impl Render for ExportPanel {
                             .text_size(px(TEXT_SM))
                             .text_color(MUTED.rgb())
                             .child(self.text(tr!("export_secrets_help"))),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(TEXT_SM))
+                            .text_color(MUTED.rgb())
+                            .child(self.text(tr!("export_session_passwords_excluded"))),
                     )
                     .child(
                         ui::field(self.text(tr!("export_passphrase")), &self.passphrase)

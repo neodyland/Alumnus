@@ -148,7 +148,7 @@ mod reconciling {
         Credential, Duplicates, Host, Mode, Plan, Preview, Update, matching_associations,
         reconcile, reconcile_with_usernames, validate_import,
     };
-    use crate::credentials::{profile_id, profile_target_in};
+    use crate::credentials::{ProfileCredentials, profile_id, profile_target_in};
 
     fn existing_profile(id: u128, host: &str, port: Option<u16>, group: Option<u128>) -> Document {
         Document::Profile {
@@ -290,15 +290,16 @@ mod reconciling {
         let plan = Plan {
             credentials: vec![Credential {
                 profile: imported[1].key().id,
+                host_fingerprint: None,
                 password: None,
                 key: Some(0),
             }],
             ..Default::default()
         };
-        let (writes, missing) =
-            plan.prepare_credentials(&mut reconciled, &existing, "local", false);
+        let prepared = plan.prepare_credentials(&mut reconciled, &existing, "local", false);
+        let writes = prepared.writes;
         let (id, target) = profile_target_in(&existing[1], &existing).unwrap();
-        assert_eq!(missing, 0);
+        assert_eq!(prepared.unassociated, 0);
         assert_eq!(writes.len(), 1);
         assert_eq!(writes[0].key, Some(0));
         assert_eq!(writes[0].association, profile_id("local", id, &target));
@@ -308,15 +309,111 @@ mod reconciling {
     }
 
     #[test]
+    fn restore_preserves_the_pin_and_does_not_rebind_other_credentials() {
+        let imported = [existing_profile(1, "server.example", None, None)];
+        let mut reconciled = reconcile(&imported, &[], Mode::Add);
+        let plan = Plan {
+            credentials: vec![Credential {
+                profile: imported[0].key().id,
+                host_fingerprint: Some("source".into()),
+                password: Some(zeroize::Zeroizing::new("secret".into())),
+                key: None,
+            }],
+            ..Default::default()
+        };
+        let result = plan.prepare_credentials(&mut reconciled, &[], "local", false);
+        let write = &result.writes[0];
+        let restored = write.merge(ProfileCredentials::default(), None).unwrap();
+        assert_eq!(restored.host_fingerprint.as_deref(), Some("source"));
+        let saved = ProfileCredentials {
+            key: Some(Uuid::from_u128(7)),
+            host_fingerprint: Some("destination".into()),
+            ..Default::default()
+        };
+        assert!(write.merge(saved.clone(), None).is_none());
+        let same = ProfileCredentials {
+            host_fingerprint: Some("source".into()),
+            ..saved
+        };
+        let merged = write.merge(same, None).unwrap();
+        assert_eq!(merged.key, Some(Uuid::from_u128(7)));
+        assert_eq!(
+            merged.password.as_deref().map(String::as_str),
+            Some("secret")
+        );
+    }
+
+    #[test]
+    fn replace_keeps_linked_credentials_and_writes_other_profiles() {
+        let existing = [existing_profile(1, "linked.example", None, None)];
+        let imported = [
+            existing_profile(2, "linked.example", None, None),
+            existing_profile(3, "new.example", None, None),
+        ];
+        let plan = Plan {
+            credentials: imported
+                .iter()
+                .map(|document| Credential {
+                    profile: document.key().id,
+                    host_fingerprint: None,
+                    password: Some(zeroize::Zeroizing::new("secret".into())),
+                    key: None,
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let mut reconciled = reconcile(&imported, &existing, Mode::Replace);
+        let mut prepared = plan.prepare_credentials(&mut reconciled, &existing, "local", false);
+        let (id, target) = profile_target_in(&existing[0], &existing).unwrap();
+        let linked = profile_id("local", id, &target);
+        assert_eq!(prepared.skip_linked(|association| association == linked), 1);
+        assert_eq!(prepared.writes.len(), 1);
+        assert_eq!(prepared.writes[0].profile, imported[1].key().id);
+    }
+
+    #[test]
+    fn passwords_require_an_imported_login_but_keys_do_not() {
+        let mut imported = [existing_profile(1, "server.example", None, None)];
+        for team in [false, true] {
+            for username in ["", "  ", "alice"] {
+                if let Document::Profile { username: name, .. } = &mut imported[0] {
+                    *name = username.into();
+                }
+                for key in [None, Some(0)] {
+                    let mut reconciled = reconcile(&imported, &[], Mode::Add);
+                    let plan = Plan {
+                        credentials: vec![Credential {
+                            profile: imported[0].key().id,
+                            host_fingerprint: Some("original-pin".into()),
+                            password: Some(zeroize::Zeroizing::new("password".into())),
+                            key,
+                        }],
+                        ..Default::default()
+                    };
+                    let result = plan.prepare_credentials(&mut reconciled, &[], "scope", team);
+                    let has_login = !username.trim().is_empty();
+                    assert_eq!(result.skipped_passwords, usize::from(!has_login));
+                    assert_eq!(result.writes.len(), usize::from(has_login || key.is_some()));
+                    if let Some(write) = result.writes.first() {
+                        assert_eq!(write.password.is_some(), has_login);
+                        assert_eq!(write.key, key);
+                        assert_eq!(write.host_fingerprint.as_deref(), Some("original-pin"));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn team_import_keeps_a_username_on_the_device_even_without_a_password_or_key() {
         let imported = [existing_profile(1, "server.example", None, None)];
         let mut reconciled = reconcile(&imported, &[], Mode::Add);
-        let (writes, missing) =
-            Plan::default().prepare_credentials(&mut reconciled, &[], "team", true);
+        let prepared = Plan::default().prepare_credentials(&mut reconciled, &[], "team", true);
+        let writes = prepared.writes;
         let shared = &reconciled.changes.added[0];
         assert!(matches!(shared, Document::Profile { username, .. } if username.is_empty()));
         let (id, target) = profile_target_in(shared, &[]).unwrap();
-        assert_eq!(missing, 0);
+        assert_eq!(prepared.unassociated, 0);
         assert_eq!(writes.len(), 1);
         assert_eq!(writes[0].username.as_deref(), Some("alice"));
         assert_eq!(writes[0].association, profile_id("team", id, &target));
@@ -333,8 +430,9 @@ mod reconciling {
             Mode::Replace,
             &[(id, writes[0].username.clone().unwrap())].into(),
         );
-        let (writes, _) =
-            Plan::default().prepare_credentials(&mut repeated, existing, "team", true);
+        let writes = Plan::default()
+            .prepare_credentials(&mut repeated, existing, "team", true)
+            .writes;
         assert!(repeated.changes.added.is_empty());
         assert_eq!(repeated.changes.updated[0].expected, *shared);
         assert_eq!(repeated.changes.updated[0].document, *shared);
@@ -488,6 +586,21 @@ mod reconciling {
                 document: deployment(4, 2, "echo new staging"),
             }]
         );
+
+        let existing = [
+            package(1, "Staging"),
+            package(2, "Staging"),
+            existing[3].clone(),
+        ];
+        let reconciled = reconcile(&imported, &existing, Mode::Replace);
+        assert_eq!(reconciled.remap[&Uuid::from_u128(5)], Uuid::from_u128(1));
+        assert_eq!(reconciled.duplicates.snippets, 0);
+        assert!(reconciled.changes.updated.is_empty());
+        assert_eq!(
+            reconciled.changes.added,
+            [deployment(6, 1, "echo new staging")]
+        );
+        validate_import(&reconciled.changes, &existing).unwrap();
     }
 
     #[test]

@@ -98,6 +98,8 @@ struct Written {
     keys: Vec<KeyEntry>,
     failed_keys: usize,
     failed_credentials: usize,
+    saved_credentials: usize,
+    pin_conflicts: usize,
 }
 
 #[derive(Default)]
@@ -526,7 +528,7 @@ impl ImportPage {
                     self.text(tr!("keychain"))
                 };
                 let mut matched = Matched::new(source, mode, library, hosts, &self.logins, cx);
-                let (writes, unassociated) = if has_documents {
+                let mut prepared = if has_documents {
                     source.plan.prepare_credentials(
                         &mut matched.reconciled,
                         hosts.library_documents(library),
@@ -534,11 +536,20 @@ impl ImportPage {
                         matches!(library, Library::Team(..)),
                     )
                 } else {
-                    (Vec::new(), 0)
+                    host_import::PreparedCredentials::default()
+                };
+                let linked = if mode == Mode::Replace {
+                    let keychain = hosts.keychain.read(cx);
+                    if !prepared.writes.is_empty() && keychain.private_sync_busy() {
+                        return None;
+                    }
+                    prepared.skip_linked(|association| keychain.has_identity_link(association))
+                } else {
+                    0
                 };
                 hosts.pending = true;
                 cx.notify();
-                Some((store, replica, vault, label, matched, writes, unassociated))
+                Some((store, replica, vault, label, matched, prepared, linked))
             })
             .ok()
             .flatten()
@@ -547,7 +558,12 @@ impl ImportPage {
             cx.notify();
             return;
         };
-        let (store, replica, vault, destination, matched, writes, unassociated) = target;
+        let (store, replica, vault, destination, matched, prepared, linked) = target;
+        let host_import::PreparedCredentials {
+            writes,
+            unassociated,
+            skipped_passwords,
+        } = prepared;
         let Matched { reconciled, keys } = matched;
         let reused = match mode {
             Mode::Add => vec![None; keys.len()],
@@ -578,6 +594,8 @@ impl ImportPage {
                     keys: imported.into_iter().flatten().collect(),
                     failed_keys,
                     failed_credentials: 0,
+                    saved_credentials: 0,
+                    pin_conflicts: 0,
                 });
             };
             let view = match cloud {
@@ -607,16 +625,23 @@ impl ImportPage {
                 }
             };
             let mut failed_credentials = unassociated;
+            let mut saved_credentials = 0;
+            let mut pin_conflicts = 0;
             for write in writes {
                 let key = write.key.and_then(|index| {
                     reused
                         .get(index)?
                         .or_else(|| Some(imported.get(index)?.as_ref()?.id))
                 });
-                if !write.matches_destination(&view.documents)
-                    || !save_credentials(&store, connection, write, key).await
-                {
+                if !write.matches_destination(&view.documents) {
                     failed_credentials += 1;
+                    continue;
+                }
+                let has_secret = key.is_some() || write.password.is_some();
+                match save_credentials(&store, connection, write, key).await {
+                    Ok(()) => saved_credentials += usize::from(has_secret),
+                    Err(CredentialFailure::PinConflict) => pin_conflicts += 1,
+                    Err(CredentialFailure::Storage) => failed_credentials += 1,
                 }
             }
             Ok(Written {
@@ -624,6 +649,8 @@ impl ImportPage {
                 keys: imported.into_iter().flatten().collect(),
                 failed_keys,
                 failed_credentials,
+                saved_credentials,
+                pin_conflicts,
             })
         });
         cx.spawn(async move |page, cx| {
@@ -656,7 +683,11 @@ impl ImportPage {
                         let Stage::Review(source) = &page.stage else {
                             return;
                         };
-                        let summary = page.summary(source, saved_keys + reused_keys);
+                        let summary = page.summary(
+                            source,
+                            saved_keys + reused_keys,
+                            written.saved_credentials,
+                        );
                         let counts = page.text(tr!(
                             "import_result",
                             added = added + saved_keys,
@@ -681,6 +712,24 @@ impl ImportPage {
                                 count = written.failed_credentials
                             )));
                         }
+                        if skipped_passwords != 0 {
+                            failures.push(page.text(tr!(
+                                "import_passwords_without_username",
+                                count = skipped_passwords
+                            )));
+                        }
+                        if linked != 0 {
+                            failures
+                                .push(page.text(tr!("import_linked_credentials", count = linked)));
+                        }
+                        if written.pin_conflicts != 0 {
+                            failures.push(
+                                page.text(tr!(
+                                    "import_pin_conflicts",
+                                    count = written.pin_conflicts
+                                )),
+                            );
+                        }
                         page.stage = Stage::Done {
                             summary,
                             counts,
@@ -702,7 +751,7 @@ impl ImportPage {
         cx.notify();
     }
 
-    fn summary(&self, source: &Source, keys: usize) -> String {
+    fn summary(&self, source: &Source, keys: usize, credentials: usize) -> String {
         let plan = &source.plan;
         match source.origin {
             Origin::File(_) => self.text(tr!(
@@ -715,7 +764,7 @@ impl ImportPage {
                 hosts = plan.preview.hosts,
                 groups = plan.preview.groups(),
                 keys = keys,
-                credentials = plan.credentials.len(),
+                credentials = credentials,
                 snippets = plan.preview.snippets
             )),
             Origin::Backup(_) => self.text(tr!(
@@ -730,7 +779,7 @@ impl ImportPage {
                     .filter(|document| matches!(document, Document::ForwardingRule { .. }))
                     .count(),
                 keys = keys,
-                credentials = plan.credentials.len()
+                credentials = credentials
             )),
         }
     }
@@ -1067,7 +1116,11 @@ impl ImportPage {
         };
         ui::section(self.text(tr!("import_hosts_preview")))
             .child(Self::muted(name))
-            .child(div().child(self.summary(source, source.plan.keys.len())))
+            .child(div().child(self.summary(
+                source,
+                source.plan.keys.len(),
+                source.plan.credentials.len(),
+            )))
             .when(has_documents, |section| {
                 section.child(self.preview_records(preview))
             })
@@ -1169,44 +1222,42 @@ fn key_updates(
         .collect()
 }
 
+enum CredentialFailure {
+    Storage,
+    PinConflict,
+}
+
 async fn save_credentials(
     store: &alumnus_client_core::store::Store,
     connection: Option<Uuid>,
     write: CredentialWrite,
     key: Option<Uuid>,
-) -> bool {
+) -> Result<(), CredentialFailure> {
     if write.username.is_none() && write.password.is_none() && key.is_none() {
-        return false;
+        return Err(CredentialFailure::Storage);
     }
     let association = write.association.clone();
     let Ok(Ok(saved)) =
         tokio::task::spawn_blocking(move || ProfileCredentials::load(&association)).await
     else {
-        return false;
+        return Err(CredentialFailure::Storage);
     };
-    let mut value = saved.unwrap_or_default();
-    if write.username.as_deref().is_some_and(|username| {
-        username != value.username.as_deref().unwrap_or(&write.target.username)
-    }) {
-        value.password = None;
-        value.key = None;
-    }
-    value.username = write.username.or(value.username);
-    value.password = write.password.or(value.password);
-    value.key = key.or(value.key);
+    let mut value = write
+        .merge(saved.unwrap_or_default(), key)
+        .ok_or(CredentialFailure::PinConflict)?;
     if value.host_fingerprint.is_none() {
         let Ok(saved) = store
             .saved_host_key(&write.target.host, write.target.port)
             .await
         else {
-            return false;
+            return Err(CredentialFailure::Storage);
         };
         value.host_fingerprint = saved.map(|host_key| host_key.fingerprint);
     }
     value
         .save_for_connection(store, connection, write.association)
         .await
-        .is_ok()
+        .map_err(|_| CredentialFailure::Storage)
 }
 
 impl Render for ImportPage {

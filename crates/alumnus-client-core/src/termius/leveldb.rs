@@ -5,7 +5,6 @@ use std::{
 
 use super::Error;
 
-const MAX_TOTAL_BYTES: usize = 256 * 1024 * 1024;
 const LOG_BLOCK: usize = 32 * 1024;
 const LOG_HEADER: usize = 7;
 const TABLE_MAGIC: u64 = 0xdb47_7524_8b80_fb57;
@@ -14,13 +13,12 @@ const BLOCK_TRAILER: usize = 5;
 
 /// Live user keys and values of a LevelDB directory: the newest sequence number of each key
 /// wins, and keys whose newest entry is a deletion are dropped.
-pub(super) fn read(dir: &Path) -> Result<HashMap<Vec<u8>, Vec<u8>>, Error> {
-    let mut budget = MAX_TOTAL_BYTES;
+pub(super) fn read(dir: &Path, budget: &mut usize) -> Result<HashMap<Vec<u8>, Vec<u8>>, Error> {
     let current = current_manifest(dir)?;
     let manifest = dir.join(&current);
-    let bytes = read_file(&manifest, budget)?;
+    let bytes = read_file(&manifest, *budget)?;
     let manifest_size = bytes.len();
-    budget -= manifest_size;
+    *budget -= manifest_size;
     let mut live = LiveFiles::default();
     if !records(&bytes, |edit| live.apply(edit))? {
         return Err(Error::Format);
@@ -32,9 +30,9 @@ pub(super) fn read(dir: &Path) -> Result<HashMap<Vec<u8>, Vec<u8>>, Error> {
         if !path.try_exists()? {
             path.set_extension("sst");
         }
-        let bytes = read_file(&path, budget)?;
-        budget -= bytes.len();
-        table(&bytes, &mut budget, &mut newest)?;
+        let bytes = read_file(&path, *budget)?;
+        *budget -= bytes.len();
+        table(&bytes, budget, &mut newest)?;
     }
     // A rotated WAL may already contain writes before its number reaches the manifest.
     for entry in std::fs::read_dir(dir)? {
@@ -50,8 +48,8 @@ pub(super) fn read(dir: &Path) -> Result<HashMap<Vec<u8>, Vec<u8>>, Error> {
         if number == 0 || (number < min_log && number != live.prev_log) {
             continue;
         }
-        let bytes = read_file(&path, budget)?;
-        budget -= bytes.len();
+        let bytes = read_file(&path, *budget)?;
+        *budget -= bytes.len();
         records(&bytes, |record| batch(record, &mut newest))?;
     }
     // Do not combine tables and logs from different compactions.
@@ -285,13 +283,7 @@ fn block(bytes: &[u8], offset: u64, length: u64, budget: &mut usize) -> Result<V
         .ok_or(Error::Format)?;
     match kind {
         0 => Ok(raw.to_vec()),
-        1 => {
-            let length = snap::raw::decompress_len(raw).map_err(|_| Error::Format)?;
-            *budget = budget.checked_sub(length).ok_or(Error::TooLarge)?;
-            snap::raw::Decoder::new()
-                .decompress_vec(raw)
-                .map_err(|_| Error::Format)
-        }
+        1 => super::decompress(raw, budget),
         _ => Err(Error::Format),
     }
 }
@@ -486,7 +478,7 @@ mod tests {
                 log_record(1, &write_batch(2, &[(key.as_bytes(), Some(&[2]))])),
             );
         }
-        let entries = read(dir).unwrap();
+        let entries = read(dir, &mut (1 << 20)).unwrap();
         assert_eq!(entries.len(), 4);
         for key in ["live", "previous", "active", "rotated"] {
             assert!(entries.contains_key(key.as_bytes()));
@@ -495,7 +487,7 @@ mod tests {
             "MANIFEST-000009",
             log_record(1, &[2, 8, 7, 0, 11, 90, 0, 0]),
         );
-        assert!(read(dir).is_err());
+        assert!(read(dir, &mut (1 << 20)).is_err());
     }
 
     #[test]

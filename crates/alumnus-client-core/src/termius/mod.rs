@@ -34,6 +34,7 @@ const ENCRYPTION_VERSION: u8 = 4;
 const NONCE_OFFSET: usize = 2;
 const BOX_OFFSET: usize = NONCE_OFFSET + 24;
 const MAX_GROUP_DEPTH: usize = 32;
+const MAX_TOTAL_BYTES: usize = 256 * 1024 * 1024;
 
 pub type LocalKey = Zeroizing<[u8; 32]>;
 
@@ -156,8 +157,9 @@ pub fn parse_key(text: &str) -> Option<LocalKey> {
 
 /// Reads and decrypts a Termius database directory.
 pub fn read(dir: &Path, key: &[u8; 32]) -> Result<Export, Error> {
-    let entries = leveldb::read(dir)?;
-    let mut stores = indexeddb::stores(&entries, &STORES);
+    let mut budget = MAX_TOTAL_BYTES;
+    let entries = leveldb::read(dir, &mut budget)?;
+    let mut stores = indexeddb::stores(&entries, &STORES, &mut budget)?;
     if !stores.contains_key("hosts") && !stores.contains_key("keys") {
         return Err(Error::Format);
     }
@@ -176,6 +178,14 @@ pub fn read(dir: &Path, key: &[u8; 32]) -> Result<Export, Error> {
         opened: false,
     };
     reader.export(&records)
+}
+
+fn decompress(raw: &[u8], budget: &mut usize) -> Result<Vec<u8>, Error> {
+    let length = snap::raw::decompress_len(raw).map_err(|_| Error::Format)?;
+    *budget = budget.checked_sub(length).ok_or(Error::TooLarge)?;
+    snap::raw::Decoder::new()
+        .decompress_vec(raw)
+        .map_err(|_| Error::Format)
 }
 
 struct Records {

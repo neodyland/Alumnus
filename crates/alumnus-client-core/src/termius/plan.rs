@@ -39,6 +39,7 @@ pub fn plan(export: Export) -> Result<(Plan, Skipped), Error> {
         if password.is_some() || host.key.is_some() {
             credentials.push(Credential {
                 profile,
+                host_fingerprint: None,
                 password,
                 key: host.key,
             });

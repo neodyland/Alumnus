@@ -21,7 +21,7 @@ mod tests;
 
 pub const MAX_FILE_BYTES: usize = 16 * 1024 * 1024;
 const FORMAT: &str = "alumnus-backup";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const KDF_ALGORITHM: &str = "argon2id";
 const KDF_MEMORY_KIB: u32 = 64 * 1024;
 const KDF_ITERATIONS: u32 = 3;
@@ -103,6 +103,8 @@ pub struct Key {
 #[serde(deny_unknown_fields)]
 pub struct Credential {
     pub profile: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_fingerprint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub username: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -246,6 +248,7 @@ pub fn plan(backup: Backup, secrets: Option<Secrets>) -> Result<Plan, Error> {
             let key = credential.key.and_then(|key| indexes.get(&key).copied());
             (credential.password.is_some() || key.is_some()).then_some(host_import::Credential {
                 profile: *ids.get(&credential.profile)?,
+                host_fingerprint: credential.host_fingerprint,
                 password: credential.password,
                 key,
             })
@@ -294,7 +297,8 @@ pub fn encode(
     };
     let file = File {
         format: FORMAT.to_owned(),
-        version: VERSION,
+        // Older readers reject new encrypted fields as an incorrect passphrase.
+        version: if secrets.is_some() { VERSION } else { 1 },
         created_at: rfc3339(created_at),
         library: library.to_owned(),
         documents: export.documents.clone(),
@@ -315,7 +319,7 @@ pub fn parse(bytes: &[u8]) -> Result<Backup, Error> {
     if header.format != FORMAT {
         return Err(Error::Format);
     }
-    if header.version != VERSION {
+    if !(1..=VERSION).contains(&header.version) {
         return Err(Error::Version);
     }
     let file: File = serde_json::from_slice(bytes).map_err(|_| Error::Format)?;

@@ -58,7 +58,7 @@ enum Identity {
     },
     Group(Vec<String>),
     Snippet {
-        package: Option<String>,
+        package: Option<Uuid>,
         name: String,
     },
     Package(String),
@@ -113,13 +113,6 @@ fn identities<'a>(
             _ => None,
         })
         .collect();
-    let packages: HashMap<Uuid, &str> = documents
-        .iter()
-        .filter_map(|document| match document {
-            Document::SnippetPackage { id, name } => Some((*id, name.trim())),
-            _ => None,
-        })
-        .collect();
     documents.iter().filter_map(move |document| {
         let identity = match document {
             Document::Profile { id, .. } => {
@@ -138,10 +131,7 @@ fn identities<'a>(
             Document::Snippet {
                 name, package_id, ..
             } if !name.trim().is_empty() => Identity::Snippet {
-                package: match package_id {
-                    Some(id) => Some(packages.get(id)?.to_string()),
-                    None => None,
-                },
+                package: *package_id,
                 name: name.trim().to_owned(),
             },
             Document::SnippetPackage { name, .. } => Identity::Package(name.trim().to_owned()),
@@ -200,7 +190,18 @@ pub fn reconcile_with_usernames(
     let mut reconciled = Reconciled::default();
     let mut replaced: HashMap<Uuid, &Document> = HashMap::new();
     let mut claimed = HashSet::new();
-    for (identity, document) in identities(imported, &HashMap::new()) {
+    let mut packages = HashMap::new();
+    for (mut identity, document) in identities(imported, &HashMap::new()) {
+        if let Identity::Snippet {
+            package: Some(id), ..
+        } = &mut identity
+        {
+            // A newly added package cannot have existing snippets.
+            let Some(destination) = packages.get(id) else {
+                continue;
+            };
+            *id = *destination;
+        }
         let Some(&found) = index.get(&identity) else {
             continue;
         };
@@ -211,7 +212,11 @@ pub fn reconcile_with_usernames(
             Document::SnippetPackage { .. } => duplicates.packages += 1,
             _ => duplicates.snippets += 1,
         }
-        if mode == Mode::Replace && claimed.insert(found.key()) {
+        let first = claimed.insert(found.key());
+        if first && matches!(document, Document::SnippetPackage { .. }) {
+            packages.insert(document.key().id, found.key().id);
+        }
+        if mode == Mode::Replace && first {
             replaced.insert(document.key().id, found);
             reconciled.remap.insert(document.key().id, found.key().id);
         }

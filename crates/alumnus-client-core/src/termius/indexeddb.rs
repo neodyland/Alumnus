@@ -1,5 +1,7 @@
 use std::collections::HashMap;
 
+use super::Error;
+
 const DATABASE_NAME: u8 = 201;
 const OBJECT_STORE_META: u8 = 50;
 const OBJECT_STORE_DATA: u64 = 1;
@@ -47,7 +49,8 @@ pub(super) struct Store {
 pub(super) fn stores(
     entries: &HashMap<Vec<u8>, Vec<u8>>,
     names: &[&str],
-) -> HashMap<String, Store> {
+    budget: &mut usize,
+) -> Result<HashMap<String, Store>, Error> {
     let databases: HashMap<u64, &str> = entries
         .iter()
         .filter_map(|(key, value)| {
@@ -98,12 +101,12 @@ pub(super) fn stores(
         let target = result
             .get_mut(databases[&database])
             .expect("every database has a store");
-        match record(value) {
+        match record(value, budget)? {
             Some(value) => target.rows.push(value),
             None => target.unreadable += 1,
         }
     }
-    result
+    Ok(result)
 }
 
 /// Chromium's KeyPrefix: one byte of field widths, then little-endian database, object store,
@@ -170,15 +173,24 @@ fn varint(bytes: &[u8], at: &mut usize) -> Option<u64> {
 
 /// An object store value: Chromium's record version, then Blink's envelope around V8's
 /// serialization.
-fn record(value: &[u8]) -> Option<Value> {
+fn record(value: &[u8], budget: &mut usize) -> Result<Option<Value>, Error> {
     let mut at = 0;
-    varint(value, &mut at)?;
-    envelope(&value[at..], true)
+    if varint(value, &mut at).is_none() {
+        return Ok(None);
+    }
+    let bytes = &value[at..];
+    let Some(raw) = bytes.strip_prefix(&[0xff, 0x11, 0x02]) else {
+        return Ok(envelope(bytes));
+    };
+    match super::decompress(raw, budget) {
+        Ok(inflated) => Ok(envelope(&inflated)),
+        Err(Error::Format) => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
-fn envelope(bytes: &[u8], may_decompress: bool) -> Option<Value> {
+fn envelope(bytes: &[u8]) -> Option<Value> {
     const REQUIRES_PROCESSING: u64 = 0x11;
-    const COMPRESSED_WITH_SNAPPY: u8 = 2;
     const FIRST_VERSION_WITH_TRAILER: u64 = 21;
     const TRAILER_TAG: u8 = 0xfe;
     const TRAILER_SIZE: usize = 13;
@@ -188,13 +200,7 @@ fn envelope(bytes: &[u8], may_decompress: bool) -> Option<Value> {
     let mut at = 1;
     let version = varint(bytes, &mut at)?;
     if version == REQUIRES_PROCESSING {
-        if !may_decompress || bytes.get(at) != Some(&COMPRESSED_WITH_SNAPPY) {
-            return None;
-        }
-        let inflated = snap::raw::Decoder::new()
-            .decompress_vec(&bytes[at + 1..])
-            .ok()?;
-        return envelope(&inflated, false);
+        return None;
     }
     if version >= FIRST_VERSION_WITH_TRAILER {
         if bytes.get(at) != Some(&TRAILER_TAG) {
@@ -423,7 +429,10 @@ mod tests {
     #[test]
     fn v8_objects_decode_with_and_without_trailer() {
         for version in [20, 21] {
-            assert_eq!(record(&wrap(&sample(), version)), Some(expected()));
+            assert_eq!(
+                record(&wrap(&sample(), version), &mut 0).unwrap(),
+                Some(expected())
+            );
         }
     }
 
@@ -432,13 +441,32 @@ mod tests {
         let inner = wrap(&sample(), 21);
         let mut value = vec![0x01, 0xff, 0x11, 0x02];
         value.extend(snap::raw::Encoder::new().compress_vec(&inner[1..]).unwrap());
-        assert_eq!(record(&value), Some(expected()));
+        let mut remaining = 2 * (inner.len() - 1) - 1;
+        assert_eq!(record(&value, &mut remaining).unwrap(), Some(expected()));
+        assert_eq!(remaining, inner.len() - 2);
+        assert!(matches!(
+            record(&value, &mut remaining),
+            Err(Error::TooLarge)
+        ));
+    }
+
+    #[test]
+    fn oversized_snappy_header_fails_before_decoding_the_body() {
+        let truncated = [1, 0xff, 0x11, 2, 0x81, 0x80, 0x80, 0x80, 1];
+        let mut budget = super::super::MAX_TOTAL_BYTES;
+        assert!(matches!(
+            record(&truncated, &mut budget),
+            Err(Error::TooLarge)
+        ));
     }
 
     #[test]
     fn unknown_tags_and_count_mismatches_are_rejected() {
-        assert_eq!(record(&wrap(&[b'R', 0x00], 21)), None);
-        assert_eq!(record(&wrap(&[b'o', b'{', 0x01], 21)), None);
+        assert_eq!(record(&wrap(&[b'R', 0x00], 21), &mut 0).unwrap(), None);
+        assert_eq!(
+            record(&wrap(&[b'o', b'{', 0x01], 21), &mut 0).unwrap(),
+            None
+        );
     }
 
     fn utf16(text: &str) -> Vec<u8> {
@@ -473,7 +501,7 @@ mod tests {
         entries.insert(vec![0, 3, 1, 1, 3, 2], vec![0x01, 0x00]);
         entries.insert(vec![0, 3, 1, 2, 3, 1], wrap(&sample(), 21));
         entries.insert(vec![0, 4, 1, 1, 3, 1], wrap(&sample(), 21));
-        let stores = stores(&entries, &["hosts", "keys"]);
+        let stores = stores(&entries, &["hosts", "keys"], &mut 0).unwrap();
         assert_eq!(stores.len(), 1);
         assert_eq!(stores["hosts"].rows, vec![expected()]);
         assert_eq!(stores["hosts"].unreadable, 1);

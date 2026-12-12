@@ -41,7 +41,7 @@ impl Plan {
         existing: &[Document],
         scope: &str,
         team: bool,
-    ) -> (Vec<CredentialWrite>, usize) {
+    ) -> PreparedCredentials {
         let groups: Vec<_> = existing
             .iter()
             .chain(&reconciled.changes.added)
@@ -59,7 +59,7 @@ impl Plan {
                 (*profile, credential)
             })
             .collect();
-        let mut writes = Vec::new();
+        let mut prepared = PreparedCredentials::default();
         let added = reconciled
             .changes
             .added
@@ -76,9 +76,10 @@ impl Plan {
             let Document::Profile { username, .. } = document else {
                 continue;
             };
+            let has_login = !username.trim().is_empty();
             let private_username = if team {
                 let imported = std::mem::replace(username, shared_username.to_owned());
-                (!imported.is_empty()).then_some(imported)
+                has_login.then_some(imported)
             } else {
                 None
             };
@@ -86,18 +87,41 @@ impl Plan {
                 continue;
             };
             let credential = credentials.remove(&id);
-            if private_username.is_some() || credential.is_some() {
-                writes.push(CredentialWrite {
+            let password = credential.and_then(|value| value.password.as_ref());
+            if !has_login && password.is_some() {
+                prepared.skipped_passwords += 1;
+            }
+            let password = password.filter(|_| has_login).cloned();
+            let key = credential.and_then(|value| value.key);
+            if private_username.is_some() || password.is_some() || key.is_some() {
+                prepared.writes.push(CredentialWrite {
                     profile: id,
                     association: credentials::profile_id(scope, id, &target),
                     target,
                     username: private_username,
-                    password: credential.and_then(|value| value.password.clone()),
-                    key: credential.and_then(|value| value.key),
+                    host_fingerprint: credential.and_then(|value| value.host_fingerprint.clone()),
+                    password,
+                    key,
                 });
             }
         }
-        (writes, credentials.len())
+        prepared.unassociated = credentials.len();
+        prepared
+    }
+}
+
+#[derive(Default)]
+pub struct PreparedCredentials {
+    pub writes: Vec<CredentialWrite>,
+    pub unassociated: usize,
+    pub skipped_passwords: usize,
+}
+
+impl PreparedCredentials {
+    pub fn skip_linked(&mut self, linked: impl Fn(&str) -> bool) -> usize {
+        let count = self.writes.len();
+        self.writes.retain(|write| !linked(&write.association));
+        count - self.writes.len()
     }
 }
 
@@ -106,12 +130,50 @@ pub struct CredentialWrite {
     pub association: String,
     pub target: Target,
     pub username: Option<String>,
+    pub host_fingerprint: Option<String>,
     pub password: Option<Zeroizing<String>>,
     /// Index into the import plan's keys.
     pub key: Option<usize>,
 }
 
 impl CredentialWrite {
+    /// A profile has a single pin for both the password and the signing key.
+    /// Never move one secret to the other secret's server when merging.
+    pub fn merge(
+        &self,
+        mut saved: credentials::ProfileCredentials,
+        key: Option<Uuid>,
+    ) -> Option<credentials::ProfileCredentials> {
+        if self
+            .username
+            .as_deref()
+            .is_some_and(|name| name != saved.username.as_deref().unwrap_or(&self.target.username))
+        {
+            saved.password = None;
+            saved.key = None;
+        }
+        if (self.password.is_some() || key.is_some())
+            && let Some(pin) = &self.host_fingerprint
+        {
+            let keeps_secret = (self.password.is_none() && saved.password.is_some())
+                || (key.is_none() && saved.key.is_some());
+            if saved.host_fingerprint.as_ref() != Some(pin)
+                && (keeps_secret || saved.host_fingerprint.is_some())
+            {
+                return None;
+            }
+            saved.host_fingerprint = Some(pin.clone());
+        }
+        if let Some(username) = &self.username {
+            saved.username = Some(username.clone());
+        }
+        if let Some(password) = &self.password {
+            saved.password = Some(password.clone());
+        }
+        saved.key = key.or(saved.key);
+        Some(saved)
+    }
+
     pub fn matches_destination(&self, documents: &[Document]) -> bool {
         documents
             .iter()
@@ -158,6 +220,7 @@ impl Key {
 
 pub struct Credential {
     pub profile: Uuid,
+    pub host_fingerprint: Option<String>,
     pub password: Option<Zeroizing<String>>,
     /// Index into [`Plan::keys`].
     pub key: Option<usize>,

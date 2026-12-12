@@ -315,6 +315,7 @@ async fn appearance_and_terminal_settings_survive_reopening() {
         bright_bold: false,
         clear_snippet_inputs_on_success: false,
         emulation: crate::ssh::TerminalType::Vt100,
+        colorterm: crate::ssh::ColorTerm::Bit24,
         font_size: 17,
         theme: TerminalTheme::Midnight,
         keyword_highlighting: KeywordHighlighting {
@@ -400,10 +401,11 @@ fn saved_font_and_motion_preferences_gain_the_terminal_defaults() {
 }
 
 #[test]
-fn older_terminal_preferences_clear_snippet_inputs_after_success_by_default() {
+fn older_terminal_preferences_gain_defaults_for_new_settings() {
     let saved: TerminalPreferences =
         serde_json::from_value(serde_json::json!({"autoreconnect": false})).unwrap();
     assert!(saved.clear_snippet_inputs_on_success);
+    assert_eq!(saved.colorterm, crate::ssh::ColorTerm::Disabled);
 }
 
 #[tokio::test]

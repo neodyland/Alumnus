@@ -101,6 +101,28 @@ impl TerminalType {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ColorTerm {
+    TrueColor,
+    #[serde(rename = "24bit")]
+    Bit24,
+    #[default]
+    Disabled,
+}
+
+impl ColorTerm {
+    pub const ALL: [Self; 3] = [Self::Disabled, Self::TrueColor, Self::Bit24];
+
+    pub fn as_str(self) -> Option<&'static str> {
+        match self {
+            Self::TrueColor => Some("truecolor"),
+            Self::Bit24 => Some("24bit"),
+            Self::Disabled => None,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct PtyOptions {
     pub size: TerminalSize,

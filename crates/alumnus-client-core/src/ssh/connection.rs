@@ -426,7 +426,7 @@ pub(super) async fn run(
         }
         let rejected_environment = time::timeout(
             Duration::from_secs(15),
-            request_environment(&mut channel, pty.environment, events),
+            request_environment(&mut channel, pty.environment, preferences.colorterm, events),
         )
         .await
         .map_err(|_| Error::Timeout)??;
@@ -696,8 +696,17 @@ pub(super) async fn channel_reply(
 pub(super) async fn request_environment(
     channel: &mut Channel<client::Msg>,
     environment: Vec<EnvironmentVariable>,
+    colorterm: ColorTerm,
     events: &mpsc::Sender<Event>,
 ) -> Result<Vec<String>, Error> {
+    if let Some(value) = colorterm.as_str()
+        && !environment
+            .iter()
+            .any(|variable| variable.name == "COLORTERM")
+    {
+        // Many servers restrict AcceptEnv. Only explicit host settings require a reply.
+        channel.set_env(false, "COLORTERM", value).await?;
+    }
     let mut names = Vec::with_capacity(environment.len());
     for EnvironmentVariable { name, value } in environment {
         channel.set_env(true, name.clone(), value).await?;

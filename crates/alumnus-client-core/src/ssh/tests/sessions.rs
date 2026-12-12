@@ -323,47 +323,75 @@ pub(super) async fn platform_probes_require_permission_and_an_unknown_platform()
 }
 
 #[tokio::test]
-pub(super) async fn requests_the_selected_terminal_type_for_the_pty() {
-    let terminal_type = TerminalType::Vt100;
-    let (target, server) = start_configured_server(
-        None,
-        None,
-        terminal_type,
-        TEST_IDENTIFICATION,
-        Preferred::DEFAULT,
-    )
-    .await;
-    let store = Store::connect(SqliteConnectOptions::new().in_memory(true))
-        .await
-        .unwrap();
-    let (_commands, mut events, cancel) = Sessions::default().spawn_route_with_pty(
-        store,
-        Vec::new(),
-        target,
-        PtyOptions {
-            size: SIZE,
-            backspace: BackspaceMode::Default,
+pub(super) async fn requests_the_selected_terminal_type_and_respects_colorterm_overrides() {
+    for (selected, explicit, expected) in [
+        (ColorTerm::Disabled, None, None),
+        (ColorTerm::TrueColor, None, Some("truecolor")),
+        (ColorTerm::Bit24, None, Some("24bit")),
+        (ColorTerm::TrueColor, Some("custom"), Some("custom")),
+        (ColorTerm::Disabled, Some("24bit"), Some("24bit")),
+    ] {
+        let terminal_type = TerminalType::Vt100;
+        let (target, server) = start_configured_server(
+            None,
+            None,
             terminal_type,
-            agent_forwarding_id: None,
-            mosh: None,
-            sftp: false,
-            forwarding: None,
-            key_export: None,
-            environment: Vec::new(),
-        },
-    );
-    let Event::ConfirmHost { answer, .. } = next(&mut events).await else {
-        panic!("expected host key verification");
-    };
-    answer.send(true).unwrap();
-    let Event::Authenticate { answer, .. } = next(&mut events).await else {
-        panic!("expected password authentication");
-    };
-    assert!(answer.send(password("test-password")).is_ok());
-    assert!(matches!(next(&mut events).await, Event::Connected { .. }));
-    drop(cancel);
-    assert!(matches!(next(&mut events).await, Event::Closed(Ok(None))));
-    let _ = remote_end(server).await;
+            TEST_IDENTIFICATION,
+            Preferred::DEFAULT,
+        )
+        .await;
+        let store = Store::connect(SqliteConnectOptions::new().in_memory(true))
+            .await
+            .unwrap();
+        let mut preferences = store.appearance().await.unwrap();
+        preferences.terminal.colorterm = selected;
+        store.set_appearance(&preferences).await.unwrap();
+        let (_commands, mut events, cancel) = Sessions::default().spawn_route_with_pty(
+            store,
+            Vec::new(),
+            target,
+            PtyOptions {
+                size: SIZE,
+                backspace: BackspaceMode::Default,
+                terminal_type,
+                agent_forwarding_id: None,
+                mosh: None,
+                sftp: false,
+                forwarding: None,
+                key_export: None,
+                environment: explicit
+                    .into_iter()
+                    .map(|value| EnvironmentVariable {
+                        name: "COLORTERM".into(),
+                        value: value.into(),
+                    })
+                    .collect(),
+            },
+        );
+        let Event::ConfirmHost { answer, .. } = next(&mut events).await else {
+            panic!("expected host key verification");
+        };
+        answer.send(true).unwrap();
+        let Event::Authenticate { answer, .. } = next(&mut events).await else {
+            panic!("expected password authentication");
+        };
+        assert!(answer.send(password("test-password")).is_ok());
+        // The fixture echoes each COLORTERM request before rejecting it.
+        if let Some(value) = expected {
+            assert!(
+                matches!(next(&mut events).await, Event::Output(bytes) if bytes == value.as_bytes())
+            );
+        }
+        assert!(matches!(next(&mut events).await, Event::Connected { .. }));
+        if explicit.is_some() {
+            assert!(
+                matches!(next(&mut events).await, Event::EnvironmentRejected(names) if names == ["COLORTERM"])
+            );
+        }
+        drop(cancel);
+        assert!(matches!(next(&mut events).await, Event::Closed(Ok(None))));
+        let _ = remote_end(server).await;
+    }
 }
 
 #[tokio::test]

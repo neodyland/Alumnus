@@ -90,6 +90,10 @@ impl server::Handler for EchoServer {
         session: &mut server::Session,
     ) -> Result<(), Self::Error> {
         match (name, value) {
+            ("COLORTERM", _) => {
+                session.data(channel, value.as_bytes().to_vec())?;
+                session.channel_failure(channel)
+            }
             ("APP_ENV", "fixture with spaces ") => session.channel_success(channel),
             ("DENIED_ENV", "") => session.channel_failure(channel),
             _ => panic!("unexpected environment request"),

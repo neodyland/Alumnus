@@ -464,11 +464,61 @@ impl Appearance {
             })
     }
 
+    fn terminal_choice<T: Copy + Eq + 'static, const N: usize>(
+        &self,
+        id: &'static str,
+        label: String,
+        options: [T; N],
+        field: fn(&mut TerminalPreferences) -> &mut T,
+        display: impl Fn(T) -> SharedString,
+        cx: &Context<Self>,
+    ) -> Div {
+        let mut settings = self.preferences.terminal;
+        let selected = *field(&mut settings);
+        let choices = options.map(|value| (value, display(value)));
+        let target = cx.entity().downgrade();
+        setting_row(label.clone()).child(
+            Button::new(id)
+                .ghost()
+                .h(px(ui::BUTTON_HEIGHT))
+                .accessibility_label(label)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(display(selected))
+                        .child(ui::icon(IconName::ChevronDown, 13.)),
+                )
+                .disabled(self.store.is_none() || self.pending)
+                .dropdown_menu(move |menu, _, _| {
+                    choices
+                        .iter()
+                        .fold(menu.min_w(px(148.)), |menu, (option, name)| {
+                            let option = *option;
+                            let target = target.clone();
+                            menu.item(
+                                PopupMenuItem::new(name.clone())
+                                    .checked(option == selected)
+                                    .on_click(move |_, window, cx| {
+                                        let _ = target.update(cx, |this, cx| {
+                                            let mut next = this.preferences.clone();
+                                            let current = field(&mut next.terminal);
+                                            if *current != option {
+                                                *current = option;
+                                                this.save(next, Setting::Terminal, window, cx);
+                                            }
+                                        });
+                                    }),
+                            )
+                        })
+                }),
+        )
+    }
+
     pub(super) fn terminal_settings(&self, cx: &Context<Self>) -> Div {
         let settings = self.preferences.terminal;
         let disabled = self.store.is_none() || self.pending;
-        let target = cx.entity().downgrade();
-        let emulation = self.messages.format(&tr!("terminal_emulation_type"));
         ui::section(self.messages.format(&tr!("terminal_settings")))
             .gap_1()
             .children(
@@ -521,41 +571,35 @@ impl Appearance {
                     )
                 }),
             )
+            .child(self.terminal_choice(
+                "terminal-emulation-type",
+                self.messages.format(&tr!("terminal_emulation_type")),
+                TerminalType::ALL,
+                |prefs| &mut prefs.emulation,
+                |value| value.as_str().into(),
+                cx,
+            ))
+            .child(self.terminal_choice(
+                "terminal-colorterm",
+                self.messages.format(&tr!("terminal_colorterm")),
+                ColorTerm::ALL,
+                |prefs| &mut prefs.colorterm,
+                |value| {
+                    match value.as_str() {
+                        Some(value) => value.into(),
+                        None => self
+                            .messages
+                            .format(&tr!("terminal_colorterm_disabled"))
+                            .into(),
+                    }
+                },
+                cx,
+            ))
             .child(
-                setting_row(emulation.clone()).child(
-                    Button::new("terminal-emulation-type")
-                        .ghost()
-                        .h(px(ui::BUTTON_HEIGHT))
-                        .accessibility_label(emulation)
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .child(settings.emulation.as_str())
-                                .child(ui::icon(IconName::ChevronDown, 13.)),
-                        )
-                        .disabled(disabled)
-                        .dropdown_menu(move |menu, _, _| {
-                            TerminalType::ALL.into_iter().fold(
-                                menu.min_w(px(148.)),
-                                |menu, terminal_type| {
-                                    let target = target.clone();
-                                    menu.item(
-                                        PopupMenuItem::new(terminal_type.as_str())
-                                            .checked(terminal_type == settings.emulation)
-                                            .on_click(move |_, window, cx| {
-                                                let _ = target.update(cx, |this, cx| {
-                                                    let mut next = this.preferences.clone();
-                                                    next.terminal.emulation = terminal_type;
-                                                    this.save(next, Setting::Terminal, window, cx);
-                                                });
-                                            }),
-                                    )
-                                },
-                            )
-                        }),
-                ),
+                div()
+                    .text_size(px(ui::TEXT_SM))
+                    .text_color(MUTED.rgb())
+                    .child(self.messages.format(&tr!("terminal_colorterm_description"))),
             )
             .when(self.error == Some(Setting::Terminal), |section| {
                 section.child(

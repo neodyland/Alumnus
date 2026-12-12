@@ -31,7 +31,12 @@ Everything starts local on SQLite and your OS credential store. When you want mu
 
 ---
 
-## Terminal mouse controls
+## Terminal controls
+
+In **Settings → General → Terminal settings**, set **SSH color support (COLORTERM)** to
+`truecolor` or `24bit` to advertise RGB color support on new SSH connections. The default
+is **Don't send**. A host or group environment variable takes precedence. If the server
+ignores this request, check its SSH environment policy or set `COLORTERM` in the remote shell.
 
 Applications such as `htop` receive clicks, drags, and wheel events when they enable mouse tracking.
 Hold Shift to select text or scroll through terminal history. With right-click paste enabled,

@@ -332,6 +332,11 @@ impl ImportPage {
         self.messages.format(&message)
     }
 
+    fn start_review(&mut self, source: Source, window: &mut Window, cx: &mut Context<Self>) {
+        self.export.update(cx, |panel, cx| panel.reset(window, cx));
+        self.stage = Stage::Review(source);
+    }
+
     fn choose_file(&mut self, format: Format, window: &Window, cx: &mut Context<Self>) {
         if self.reading.is_some() || self.saving {
             return;
@@ -371,10 +376,10 @@ impl ImportPage {
                 },
                 _ => None,
             };
-            let _ = page.update_in(cx, |page, _, cx| {
+            let _ = page.update_in(cx, |page, window, cx| {
                 page.reading = None;
                 match result {
-                    Some(Ok(Some(source))) => page.stage = Stage::Review(source),
+                    Some(Ok(Some(source))) => page.start_review(source, window, cx),
                     Some(Ok(None)) => {}
                     error => {
                         page.error = Some(match error {
@@ -421,7 +426,7 @@ impl ImportPage {
                         page.key_needed = false;
                         page.key_input
                             .update(cx, |input, cx| input.set_value("", window, cx));
-                        page.stage = Stage::Review(source);
+                        page.start_review(source, window, cx);
                     }
                     Err(TermiusFailure::NeedKey) => page.key_needed = true,
                     Err(TermiusFailure::WrongKey) => {
@@ -853,6 +858,12 @@ impl ImportPage {
     fn skipped(&self, source: &Source) -> Vec<String> {
         let mut lines = Vec::new();
         let preview = source.preview();
+        if matches!(source.origin, Origin::Backup(_)) {
+            let count = alumnus_client_core::backup::excluded_proxy_logins(preview.documents());
+            if count != 0 {
+                lines.push(self.text(tr!("backup_proxy_logins_excluded", count = count)));
+            }
+        }
         if preview.skipped != 0 {
             lines.push(self.text(tr!("import_hosts_skipped", count = preview.skipped)));
         }

@@ -180,10 +180,10 @@ impl ImportPage {
                 ),
                 None => None,
             };
-            let _ = page.update(cx, |page, cx| {
+            let _ = page.update_in(cx, |page, window, cx| {
                 page.reading = None;
                 match result {
-                    Some(Ok(Opened::Ready(source))) => page.stage = Stage::Review(source),
+                    Some(Ok(Opened::Ready(source))) => page.start_review(source, window, cx),
                     Some(Ok(Opened::Locked(locked))) => page.backup = Some(locked),
                     Some(Err(error)) => page.error = Some(page.backup_error(&error)),
                     None => {}
@@ -230,15 +230,19 @@ impl ImportPage {
         });
         cx.spawn_in(window, async move |page, cx| {
             let result = job.await.unwrap_or(Err(backup::Error::Crypto));
-            let _ = page.update(cx, |page, cx| {
+            let _ = page.update_in(cx, |page, window, cx| {
                 page.reading = None;
                 match result {
                     Ok(plan) => {
                         page.backup = None;
-                        page.stage = Stage::Review(Source {
-                            origin: Origin::Backup(name),
-                            plan,
-                        });
+                        page.start_review(
+                            Source {
+                                origin: Origin::Backup(name),
+                                plan,
+                            },
+                            window,
+                            cx,
+                        );
                     }
                     Err(error) => page.error = Some(page.backup_error(&error)),
                 }

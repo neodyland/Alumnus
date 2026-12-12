@@ -5,11 +5,13 @@ use gpui::{
     ScrollEvent,
 };
 
+use tokio::sync::mpsc::{OwnedPermit, Sender};
+
 use super::Terminal;
 
 #[derive(Default)]
 pub(super) struct Mouse {
-    pressed: u8,
+    releases: [Option<OwnedPermit<Command>>; 3],
     last_cell: Option<Point<usize>>,
     wheel: f32,
 }
@@ -29,7 +31,21 @@ fn tracking(mode: TermMode, modifiers: Modifiers) -> bool {
 
 impl Mouse {
     pub(super) fn pressed(&self, button: MouseButton) -> bool {
-        button_code(button).is_some_and(|code| self.pressed & (1 << code) != 0)
+        button_code(button).is_some_and(|code| self.releases[usize::from(code)].is_some())
+    }
+
+    fn reserve_release(&self, code: u8, sender: &Sender<Command>) -> Option<OwnedPermit<Command>> {
+        if self.releases[usize::from(code)].is_some() {
+            return None;
+        }
+        // A burst of motion or keyboard input must not consume the release's queue slot.
+        sender.clone().try_reserve_owned().ok()
+    }
+
+    fn release(&mut self, code: u8, bytes: Vec<u8>) {
+        if let Some(permit) = self.releases[usize::from(code)].take() {
+            permit.send(Command::Input(bytes));
+        }
     }
 
     fn motion(
@@ -118,26 +134,26 @@ impl Terminal {
         let cell = self.viewport_cell(event.position).0;
         if self.viewport.contains(&event.position)
             && let Some(bytes) = report(*self.term.mode(), code, false, cell, event.modifiers)
+            && let Some(release) = self.mouse.reserve_release(code, &self.sender)
             && self.queue_input(Command::Input(bytes), cx)
         {
-            self.mouse.pressed |= 1 << code;
+            self.mouse.releases[usize::from(code)] = Some(release);
             self.mouse.last_cell = Some(cell);
         }
         cx.notify();
     }
 
-    pub(super) fn mouse_release(&mut self, event: &MouseUpEvent, cx: &mut Context<Self>) {
+    pub(super) fn mouse_release(&mut self, event: &MouseUpEvent) {
         let Some(code) = button_code(event.button) else {
             return;
         };
-        self.mouse.pressed &= !(1 << code);
         // Finish a forwarded press even if Shift was pressed or the pointer left the terminal.
         let cell = self.viewport_cell(event.position).0;
         if self.connected
             && self.term.mode().intersects(TermMode::MOUSE_MODE)
             && let Some(bytes) = report(*self.term.mode(), code, true, cell, event.modifiers)
         {
-            self.queue_input(Command::Input(bytes), cx);
+            self.mouse.release(code, bytes);
             self.mouse.last_cell = Some(cell);
         }
     }
@@ -247,13 +263,31 @@ mod tests {
         let left = Some(MouseButton::Left);
         let cell = Point::new(3, Column(4));
         assert_eq!(mouse.motion(TermMode::MOUSE_DRAG, left, cell), None);
-        mouse.pressed = 1;
+        let (sender, _receiver) = tokio::sync::mpsc::channel(2);
+        mouse.releases[0] = mouse.reserve_release(0, &sender);
         assert_eq!(mouse.motion(TermMode::MOUSE_REPORT_CLICK, left, cell), None);
         assert_eq!(mouse.motion(TermMode::MOUSE_DRAG, left, cell), Some(32));
         assert_eq!(mouse.motion(TermMode::MOUSE_DRAG, None, cell), None);
         assert_eq!(mouse.motion(TermMode::MOUSE_MOTION, None, cell), Some(35));
         mouse.last_cell = Some(cell);
         assert_eq!(mouse.motion(TermMode::MOUSE_MOTION, left, cell), None);
+    }
+
+    #[test]
+    fn release_follows_a_press_even_when_drag_events_fill_the_queue() {
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(3);
+        let mut mouse = Mouse::default();
+        mouse.releases[0] = mouse.reserve_release(0, &sender);
+        assert!(mouse.pressed(MouseButton::Left));
+        for event in [0, 32] {
+            sender.try_send(Command::Input(vec![event])).unwrap();
+        }
+        assert!(sender.try_send(Command::Input(vec![32])).is_err());
+        mouse.release(0, vec![3]);
+        assert!(!mouse.pressed(MouseButton::Left));
+        for expected in [0, 32, 3] {
+            assert!(matches!(receiver.try_recv(), Ok(Command::Input(data)) if data == [expected]));
+        }
     }
 
     #[test]

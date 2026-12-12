@@ -704,6 +704,9 @@ impl Hosts {
     ) {
         self.shell.tab_switcher = None;
         if id.is_some() {
+            if self.shell.active_tab.is_none() && self.shell.workspace == Workspace::ImportExport {
+                self.leave_export(window, cx);
+            }
             self.selection = None;
             self.flush_editor(cx);
         }

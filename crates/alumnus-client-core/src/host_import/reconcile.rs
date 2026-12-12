@@ -262,15 +262,23 @@ pub fn reconcile_with_usernames(
                 }
             }
             (
-                Document::Snippet { script, inputs, .. },
+                Document::Snippet {
+                    script,
+                    inputs,
+                    targets,
+                    ..
+                },
                 Document::Snippet {
                     script: existing_script,
                     inputs: existing_inputs,
+                    targets: existing_targets,
                     ..
                 },
             ) => {
                 existing_script.clone_from(script);
                 existing_inputs.clone_from(inputs);
+                // A replacement script must never inherit the old script's execution targets.
+                *existing_targets = targets.iter().copied().filter_map(remap).collect();
             }
             _ => continue,
         }

@@ -226,12 +226,19 @@ Reading a backup goes through these steps, in order:
      package ID or among other unpackaged snippets. Unnamed snippets are always added.
    - Forwarding rules never match, so they are always added.
 
-   In replace mode, an updated host keeps its current group when the imported host has none.
+   In replace mode, a snippet's execution targets are replaced along with its script and inputs.
+   Each target points to the matching destination host or the newly imported host. An empty
+   target list clears all previous targets.
+   An updated host keeps its current group when the imported host has none. Without replacement
+   credentials, a host in the same group retains its inherited login.
    If reusing a group would change the imported host's effective port, the import sets the port
    explicitly on the host.
    Returning to the review keeps the selected library. If it becomes unavailable, the user
    must select a writable library before continuing.
-7. **Secrets.** Keys are added to the destination device's Keychain under new ids. A key that is
+7. **Secrets.** Backups include proxy settings but omit proxy logins, even in encrypted exports.
+   Export results and import previews report the number of affected host and group settings.
+   Re-enter these logins before using the restored proxies.
+   Keys are added to the destination device's Keychain under new ids. A key that is
    already there is reused. Each credential is then saved for its host in the destination library,
    pointing at the new key id. Imported login names are saved on the device for Team Vault hosts.
    Passwords without a login name are skipped. In replace mode, hosts linked to an Identity

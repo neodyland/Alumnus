@@ -316,7 +316,7 @@ impl Render for Terminal {
                                 return;
                             };
                             if view.read(cx).mouse.pressed(event.button) {
-                                view.update(cx, |view, cx| view.mouse_release(event, cx));
+                                view.update(cx, |view, _| view.mouse_release(event));
                             } else if event.button == MouseButton::Left
                                 && view.read(cx).selection_scroll.last_drag_position.is_some()
                             {

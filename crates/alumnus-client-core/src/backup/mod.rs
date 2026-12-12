@@ -121,6 +121,18 @@ pub struct Export {
     pub not_exported: usize,
 }
 
+/// Proxy logins are stored separately by the original host or group ID.
+pub fn excluded_proxy_logins(documents: &[Document]) -> usize {
+    documents
+        .iter()
+        .filter(|document| {
+            document
+                .proxy()
+                .is_some_and(|proxy| proxy.requires_authentication)
+        })
+        .count()
+}
+
 /// Selects the records of `documents` that a backup carries. Credential and encrypted records
 /// stay behind, and group identities that point at credential records are cleared.
 pub fn export(documents: &[Document]) -> Export {

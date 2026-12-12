@@ -474,6 +474,9 @@ impl Hosts {
         if self.shell.workspace == Workspace::Snippets {
             self.close_snippet_editor(cx);
         }
+        if self.shell.workspace == Workspace::ImportExport {
+            self.leave_export(window, cx);
+        }
         if self.shell.workspace == Workspace::PortForwarding {
             self.close_forwarding(cx);
         }

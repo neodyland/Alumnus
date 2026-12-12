@@ -40,6 +40,7 @@ struct Summary {
     not_exported: usize,
     unreadable_secrets: usize,
     locked_keys: usize,
+    excluded_proxy_logins: usize,
 }
 
 struct Exported {
@@ -100,6 +101,11 @@ pub(super) struct ExportPanel {
 }
 
 impl Hosts {
+    pub(super) fn leave_export(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let export = self.import.read(cx).export.clone();
+        export.update(cx, |panel, cx| panel.reset(window, cx));
+    }
+
     fn can_export(&self, library: Library) -> bool {
         (library != Library::Local || self.library_store.database.is_some())
             && self.cloud.can_read(library)
@@ -236,6 +242,14 @@ impl ExportPanel {
         }
     }
 
+    pub(super) fn reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.generated = None;
+        self.done = None;
+        self.error = None;
+        self.clear_passphrases(window, cx);
+        cx.notify();
+    }
+
     fn generate_passphrase(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Ok(passphrase) = backup::generate_passphrase() else {
             self.error = Some(self.text(tr!("export_generate_failed")));
@@ -257,7 +271,6 @@ impl ExportPanel {
         let Some(passphrase) = &self.generated else {
             return div();
         };
-        let copy = passphrase.clone();
         div()
             .flex()
             .flex_col()
@@ -277,9 +290,13 @@ impl ExportPanel {
                             .ghost()
                             .icon(IconName::Copy)
                             .label(self.text(tr!("export_copy_passphrase")))
-                            .on_click(move |_, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(copy.to_string()))
-                            }),
+                            .on_click(cx.listener(|panel, _, _, cx| {
+                                if let Some(value) = &panel.generated {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        value.to_string(),
+                                    ));
+                                }
+                            })),
                     ),
             )
             .child(
@@ -417,6 +434,12 @@ impl ExportPanel {
             lines.push(self.text(tr!("export_session_passwords_excluded")));
         }
         let mut warnings = Vec::new();
+        if summary.excluded_proxy_logins != 0 {
+            warnings.push(self.text(tr!(
+                "backup_proxy_logins_excluded",
+                count = summary.excluded_proxy_logins
+            )));
+        }
         if summary.locked_keys != 0 {
             warnings.push(self.text(tr!(
                 "export_key_passphrase_needed",
@@ -464,6 +487,7 @@ async fn write(job: Job) -> Result<Summary, backup::Error> {
     let export = backup::export(&job.documents);
     let mut summary = Summary {
         not_exported: export.not_exported,
+        excluded_proxy_logins: backup::excluded_proxy_logins(&export.documents),
         ..Summary::default()
     };
     for document in &export.documents {

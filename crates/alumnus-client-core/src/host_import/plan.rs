@@ -68,18 +68,35 @@ impl Plan {
             .changes
             .added
             .iter_mut()
-            .map(|document| (document, ""));
-        let updated = reconciled.changes.updated.iter_mut().map(|update| {
-            let previous_username = match &update.expected {
-                Document::Profile { username, .. } => username.as_str(),
-                _ => "",
-            };
-            (&mut update.document, previous_username)
-        });
-        for (document, shared_username) in added.chain(updated) {
-            let Document::Profile { username, .. } = document else {
+            .map(|document| (document, None));
+        let updated = reconciled
+            .changes
+            .updated
+            .iter_mut()
+            .map(|update| (&mut update.document, Some(&update.expected)));
+        for (document, previous) in added.chain(updated) {
+            let Document::Profile {
+                id,
+                username,
+                group_id,
+                ..
+            } = document
+            else {
                 continue;
             };
+            let shared_username = match previous {
+                Some(Document::Profile { username, .. }) => username.as_str(),
+                _ => "",
+            };
+            // A login resolved through a group is a match, not a new host-level override.
+            if !team
+                && group_id.is_some()
+                && previous.and_then(Document::parent_group) == *group_id
+                && !credentials.contains_key(id)
+            {
+                shared_username.clone_into(username);
+                continue;
+            }
             let has_login = !username.trim().is_empty();
             let private_username = if team {
                 let imported = std::mem::replace(username, shared_username.to_owned());

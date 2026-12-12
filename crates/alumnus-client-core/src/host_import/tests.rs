@@ -485,6 +485,44 @@ mod reconciling {
     }
 
     #[test]
+    fn replacing_metadata_keeps_the_login_inherited_from_the_same_group() {
+        let mut existing = [
+            existing_group(5, "Prod", None),
+            existing_profile(1, "server.example", None, Some(5)),
+        ];
+        if let Document::Group { settings, .. } = &mut existing[0] {
+            settings.identity = Some(Uuid::from_u128(10));
+        }
+        if let Document::Profile { username, .. } = &mut existing[1] {
+            username.clear();
+        }
+        for (path, same_group) in [
+            (&[][..], true),
+            (&["Prod"][..], true),
+            (&["Staging"][..], false),
+        ] {
+            let mut plan = Plan::default();
+            import_host(&mut plan.preview, "server.example", "alice", path);
+            let mut result = reconcile_with_usernames(
+                plan.preview.documents(),
+                &existing,
+                Mode::Replace,
+                &[(existing[1].key().id, "alice".into())].into(),
+            );
+            let prepared = plan.prepare_credentials(&mut result, &existing, "local", false);
+            assert!(prepared.writes.is_empty());
+            let Document::Profile {
+                username, group_id, ..
+            } = &result.changes.updated[0].document
+            else {
+                unreachable!()
+            };
+            assert_eq!(*group_id == Some(Uuid::from_u128(5)), same_group);
+            assert_eq!(username, if same_group { "" } else { "alice" });
+        }
+    }
+
+    #[test]
     fn replaced_profiles_take_the_imported_endpoint_and_keep_their_settings_and_group() {
         let existing = [
             existing_group(5, "Prod", None),

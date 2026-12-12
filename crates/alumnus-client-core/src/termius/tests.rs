@@ -181,6 +181,29 @@ fn records() -> Records {
 }
 
 #[test]
+fn present_invalid_ports_never_route_credentials_to_the_default_port() {
+    for port in [
+        Value::String("2222".into()),
+        Value::Bool(false),
+        Value::Number(0.),
+        Value::Number(22.5),
+        Value::Number(65536.),
+    ] {
+        let mut data = records();
+        data.configs.rows[0] = object(vec![
+            ("local_id", Value::Number(10.0)),
+            ("identity", link(7.0)),
+            ("port", port),
+        ]);
+        let exported = reader().export(&data).unwrap();
+        assert_eq!(exported.skipped.unreadable, 1);
+        assert_eq!(exported.hosts.len(), 1);
+        assert_eq!(exported.hosts[0].port, 2222);
+        assert!(plan(exported).unwrap().0.credentials.is_empty());
+    }
+}
+
+#[test]
 fn export_resolves_references_and_plan_attaches_credentials() {
     let export = reader().export(&records()).unwrap();
     assert_eq!(

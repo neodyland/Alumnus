@@ -232,6 +232,7 @@ export_library = Library
 export_include_secrets = Include passwords and keys
 export_secrets_help = Saved passwords and keys are encrypted with this passphrase. Alumnus cannot recover it if you forget it.
 export_session_passwords_excluded = Passwords remembered only at the SSH sign-in prompt are excluded from this backup.
+backup_proxy_logins_excluded = Proxy logins excluded from this backup: {$count}. Re-enter them on the restored hosts or groups before connecting.
 export_passphrase = Passphrase
 export_passphrase_confirm = Confirm passphrase
 export_passphrase_required = Enter a passphrase to protect passwords and keys.

@@ -325,9 +325,13 @@ impl Reader {
                 }
                 None => Default::default(),
             };
-            let port = match config.get("port").and_then(Value::as_f64) {
-                None => DEFAULT_PORT,
-                Some(port) if (1.0..=65535.0).contains(&port) && port.fract() == 0.0 => port as u16,
+            let port = match config.get("port") {
+                None | Some(Value::Null | Value::Undefined) => DEFAULT_PORT,
+                Some(Value::Number(port))
+                    if (1.0..=65535.0).contains(port) && port.fract() == 0.0 =>
+                {
+                    *port as u16
+                }
                 Some(_) => {
                     self.skipped.unreadable += 1;
                     continue;

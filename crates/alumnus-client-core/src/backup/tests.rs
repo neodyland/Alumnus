@@ -91,6 +91,41 @@ fn export_leaves_out_credentials_and_clears_group_identities() {
 }
 
 #[test]
+fn excluded_proxy_logins_count_each_authenticated_host_or_group_once() {
+    use alumnus_sync_protocol::{ProxyKind, ProxySettings};
+
+    let mut documents = library();
+    let proxy = ProxySettings {
+        kind: ProxyKind::Socks5,
+        host: "proxy.example".into(),
+        port: 1080,
+        requires_authentication: true,
+    };
+    if let Document::Group { settings, .. } = &mut documents[0] {
+        settings.proxy = Some(proxy.clone());
+    }
+    assert_eq!(
+        super::excluded_proxy_logins(&export(&documents).documents),
+        1
+    );
+    for authenticated in [false, true] {
+        if let Document::Profile {
+            proxy: host_proxy, ..
+        } = &mut documents[1]
+        {
+            *host_proxy = Some(ProxySettings {
+                requires_authentication: authenticated,
+                ..proxy.clone()
+            });
+        }
+        assert_eq!(
+            super::excluded_proxy_logins(&export(&documents).documents),
+            1 + usize::from(authenticated)
+        );
+    }
+}
+
+#[test]
 fn a_backup_without_secrets_reads_back_its_documents() {
     let export = export(&library());
     let bytes = encode("Personal", SystemTime::UNIX_EPOCH + CREATED, &export, None).unwrap();
@@ -449,6 +484,50 @@ mod importing {
             [id(3), id(4), id(6)]
         );
         validate_import(&replaced.changes, &existing).unwrap();
+    }
+
+    #[test]
+    fn replacement_snippets_restore_only_their_own_remapped_targets() {
+        let mut existing = library();
+        existing.retain(|document| document.key().id != id(4));
+        if let Document::Snippet {
+            targets, script, ..
+        } = &mut existing[3]
+        {
+            *targets = vec![id(90)];
+            *script = "previous".into();
+        }
+        existing.push(profile(90, "production.example", None, None));
+        for empty in [false, true] {
+            let mut source = backup(None);
+            if empty && let Document::Snippet { targets, .. } = &mut source.documents[4] {
+                targets.clear();
+            }
+            let plan = plan(source, None).unwrap();
+            let result = reconcile(plan.preview.documents(), &existing, Mode::Replace);
+            let added = result
+                .changes
+                .added
+                .iter()
+                .find(|doc| name(doc) == "b.example")
+                .unwrap();
+            let expected = if empty {
+                vec![]
+            } else {
+                vec![id(3), added.key().id]
+            };
+            let updated = result
+                .changes
+                .updated
+                .iter()
+                .find(|update| update.document.key().id == id(6))
+                .unwrap();
+            assert!(
+                matches!(&updated.document, Document::Snippet { targets, script, .. }
+                if targets == &expected && script == "uptime")
+            );
+            validate_import(&result.changes, &existing).unwrap();
+        }
     }
 
     #[test]

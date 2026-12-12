@@ -1,4 +1,8 @@
-use alumnus_client_core::backup::{self, Backup};
+use alumnus_client_core::{
+    backup::{self, Backup},
+    host_import::Key,
+    keys,
+};
 use gpui::{Context, Div, PathPromptOptions, Window, div, prelude::*};
 use gpui_component::{
     Disableable as _,
@@ -21,6 +25,108 @@ enum Opened {
 }
 
 impl ImportPage {
+    pub(super) fn locked_key<'a>(&self, source: &'a Source) -> Option<(usize, &'a Key)> {
+        source
+            .plan
+            .keys
+            .iter()
+            .enumerate()
+            .skip(self.key_cursor)
+            .find(|(_, key)| key.requires_passphrase())
+    }
+
+    pub(super) fn clear_key_input(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.backup_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+    }
+
+    pub(super) fn key_prompt(&self, index: usize, key: &Key, cx: &Context<Self>) -> Div {
+        let label = if key.label.trim().is_empty() {
+            self.text(tr!("import_backup_key_label"))
+        } else {
+            key.label.clone()
+        };
+        let busy = self.saving || self.reading.is_some();
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(Self::muted(
+                self.text(tr!("import_key_locked", label = label.as_str())),
+            ))
+            .child(ui::field(
+                self.text(tr!("key_passphrase")),
+                &self.backup_input,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .gap_3()
+                    .child(
+                        Button::new("import-unlock-key")
+                            .primary()
+                            .label(self.text(tr!("import_key_unlock")))
+                            .loading(self.reading == Some(Reading::Backup))
+                            .disabled(busy)
+                            .on_click(cx.listener(move |page, _, window, cx| {
+                                page.unlock_key(index, window, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("import-skip-key")
+                            .ghost()
+                            .label(self.text(tr!("import_key_skip")))
+                            .disabled(busy)
+                            .on_click(cx.listener(move |page, _, window, cx| {
+                                page.clear_key_input(window, cx);
+                                page.error = None;
+                                page.key_cursor = index + 1;
+                                cx.notify();
+                            })),
+                    ),
+            )
+    }
+
+    fn unlock_key(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Stage::Review(source) = &self.stage else {
+            return;
+        };
+        if self.reading.is_some()
+            || self.saving
+            || self.locked_key(source).map(|(i, _)| i) != Some(index)
+        {
+            return;
+        }
+        let secret = source.plan.keys[index].private_key.clone();
+        let passphrase = Zeroizing::new(self.backup_input.read(cx).value().to_string());
+        self.clear_key_input(window, cx);
+        self.reading = Some(Reading::Backup);
+        self.error = None;
+        let job = self.runtime.spawn_blocking(move || {
+            let info = keys::describe(&secret, Some(passphrase.as_str())).ok()?;
+            Some((info.fingerprint, passphrase))
+        });
+        cx.spawn(async move |page, cx| {
+            let result = job.await;
+            let _ = page.update(cx, |page, cx| {
+                page.reading = None;
+                if let Stage::Review(source) = &mut page.stage {
+                    if let Ok(Some((fingerprint, passphrase))) = result {
+                        let key = &mut source.plan.keys[index];
+                        key.fingerprint = Some(fingerprint);
+                        key.passphrase = passphrase;
+                        page.key_cursor = index + 1;
+                    } else {
+                        page.error = Some(page.text(tr!("import_key_wrong")));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     fn backup_error(&self, error: &backup::Error) -> String {
         self.text(match error {
             backup::Error::FileTooLarge => tr!("import_backup_file_large"),
@@ -110,8 +216,7 @@ impl ImportPage {
         let Some(locked) = &self.backup else {
             return;
         };
-        self.backup_input
-            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.clear_key_input(window, cx);
         let name = locked.name.clone();
         let backup = locked.backup.clone();
         self.reading = Some(Reading::Backup);

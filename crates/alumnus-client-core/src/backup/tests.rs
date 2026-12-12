@@ -478,6 +478,104 @@ mod importing {
     }
 
     #[test]
+    fn restored_login_overrides_the_destination_group_identity() {
+        let mut source = backup(None);
+        let Document::Profile {
+            prefer_group_credentials,
+            username,
+            ..
+        } = &mut source.documents[0]
+        else {
+            unreachable!()
+        };
+        *prefer_group_credentials = true;
+        username.clear();
+        let secrets = Secrets {
+            keys: vec![],
+            credentials: vec![Credential {
+                profile: id(3),
+                host_fingerprint: None,
+                username: Some("alice".into()),
+                password: Some(Zeroizing::new("secret".into())),
+                key: None,
+            }],
+        };
+        let plan = plan(source, Some(secrets)).unwrap();
+        let mut existing = library();
+        if let Document::Group { settings, .. } = &mut existing[2] {
+            settings.identity = Some(id(77));
+        }
+        if let Document::Profile {
+            prefer_group_credentials,
+            username,
+            ..
+        } = &mut existing[0]
+        {
+            *prefer_group_credentials = true;
+            username.clear();
+        }
+        let mut added = reconcile(plan.preview.documents(), &existing[1..], Mode::Replace);
+        let restored = added
+            .changes
+            .added
+            .iter()
+            .find(|doc| name(doc) == "a.example")
+            .unwrap();
+        assert_eq!(restored.parent_group(), Some(id(2)));
+        assert!(!restored.prefers_group_credentials());
+        let prepared = plan.prepare_credentials(&mut added, &existing[1..], "local", false);
+        assert_eq!(prepared.writes[0].target.username, "alice");
+
+        let mut replaced = crate::host_import::reconcile_with_usernames(
+            plan.preview.documents(),
+            &existing,
+            Mode::Replace,
+            &[(id(3), "alice".into())].into(),
+        );
+        let prepared = plan.prepare_credentials(&mut replaced, &existing, "local", false);
+        let update = replaced
+            .changes
+            .updated
+            .iter()
+            .find(|update| update.expected.key().id == id(3))
+            .unwrap();
+        assert!(!update.document.prefers_group_credentials());
+        assert_eq!(prepared.writes[0].profile, id(3));
+        assert_eq!(prepared.writes[0].target.username, "alice");
+    }
+
+    #[test]
+    fn encrypted_pkcs8_can_be_restored_with_a_one_time_passphrase() {
+        let secret = "-----BEGIN ENCRYPTED PRIVATE KEY-----\nMIGjMF8GCSqGSIb3DQEFDTBSMDEGCSqGSIb3DQEFDDAkBBDe8PofCQ7/qXKAMmjr\nrUImAgIIADAMBggqhkiG9w0CCQUAMB0GCWCGSAFlAwQBKgQQlQlkb0YNr93fwn0a\nM1VJ9gRAE1TKqLpBD46YWyIS5CAmx99CvueRexOzueSG2jMyxaITs6re0DMsG+z6\n/GDHesVg3vvrfI0X4+tIrwwGTzeXQg==\n-----END ENCRYPTED PRIVATE KEY-----\n";
+        let mut imported = plan(
+            backup(None),
+            Some(Secrets {
+                keys: vec![Key {
+                    id: id(70),
+                    label: "encrypted".into(),
+                    secret: Zeroizing::new(secret.into()),
+                    passphrase: None,
+                }],
+                credentials: vec![],
+            }),
+        )
+        .unwrap();
+        let key = &mut imported.keys[0];
+        assert!(key.requires_passphrase());
+        assert!(key.update("fallback").is_none());
+        assert!(crate::keys::describe(secret, Some("incorrect")).is_err());
+        let passphrase = Zeroizing::new("fixture-passphrase".to_owned());
+        let info = crate::keys::describe(secret, Some(&passphrase)).unwrap();
+        key.fingerprint = Some(info.fingerprint.clone());
+        key.passphrase = passphrase;
+        let update = key.update("fallback").unwrap();
+        let (entry, material) = crate::keychain::prepare_update(id(80), update, None).unwrap();
+        assert_eq!(entry.fingerprint, info.fingerprint);
+        assert!(!entry.passphrase_saved);
+        assert!(material.passphrase.is_none());
+    }
+
+    #[test]
     fn opened_secrets_follow_the_fresh_profile_ids() {
         let secrets = Secrets {
             keys: vec![Key {

@@ -179,6 +179,9 @@ backups with secrets must reproduce this canonical form exactly.
 
   Only keys that an exported host uses are included. Keys held in Windows Hello cannot be exported,
   so they are counted as unreadable and left out.
+  If an encrypted PKCS#8 key has no saved passphrase, the export reports it. During restore,
+  the user can enter the key's passphrase for this import or skip that key. Alumnus does not
+  save a passphrase supplied at this step.
 - **`credentials[]`** give the saved sign-in of one exported host:
   - `profile` is the `id` of a `profile` document in this backup.
   - `username` is the SSH login override from the device or an Identity, when present.
@@ -216,7 +219,8 @@ Reading a backup goes through these steps, in order:
 6. **Review and apply.** From here the backup goes through the same review as every other import.
    The user picks a destination library and chooses either Add or "Update duplicates in place", and
    is warned about duplicates:
-   - Hosts match on address, effective SSH port, and username.
+   - Hosts match on address, effective SSH port, and login name. Matching includes linked and
+     inherited Identities as well as Team Vault usernames saved on the device.
    - Groups match on their path of names from the top level.
    - Packages match by name. Named snippets match by name within the selected destination
      package ID or among other unpackaged snippets. Unnamed snippets are always added.
@@ -225,11 +229,14 @@ Reading a backup goes through these steps, in order:
    In replace mode, an updated host keeps its current group when the imported host has none.
    If reusing a group would change the imported host's effective port, the import sets the port
    explicitly on the host.
+   Returning to the review keeps the selected library. If it becomes unavailable, the user
+   must select a writable library before continuing.
 7. **Secrets.** Keys are added to the destination device's Keychain under new ids. A key that is
    already there is reused. Each credential is then saved for its host in the destination library,
    pointing at the new key id. Imported login names are saved on the device for Team Vault hosts.
    Passwords without a login name are skipped. In replace mode, hosts linked to an Identity
-   keep that link and skip the incoming profile credentials. A restored credential retains
+   keep that link and skip the incoming profile credentials. Restoring explicit credentials
+   clears the preference for a destination group's Identity. A restored credential retains
    its original host key pin even when the destination trusts a different key. If merging
    credentials would change an existing pin, Alumnus skips that credential and reports it.
 

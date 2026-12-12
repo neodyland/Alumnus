@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     path::Path,
 };
 
@@ -13,7 +13,7 @@ const BLOCK_TRAILER: usize = 5;
 
 /// Live user keys and values of a LevelDB directory: the newest sequence number of each key
 /// wins, and keys whose newest entry is a deletion are dropped.
-pub(super) fn read(dir: &Path, budget: &mut usize) -> Result<HashMap<Vec<u8>, Vec<u8>>, Error> {
+pub(super) fn read(dir: &Path, budget: &mut usize) -> Result<BTreeMap<Vec<u8>, Vec<u8>>, Error> {
     let current = current_manifest(dir)?;
     let manifest = dir.join(&current);
     let bytes = read_file(&manifest, *budget)?;

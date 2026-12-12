@@ -39,6 +39,7 @@ struct Summary {
     credentials: usize,
     not_exported: usize,
     unreadable_secrets: usize,
+    locked_keys: usize,
 }
 
 struct Exported {
@@ -416,6 +417,12 @@ impl ExportPanel {
             lines.push(self.text(tr!("export_session_passwords_excluded")));
         }
         let mut warnings = Vec::new();
+        if summary.locked_keys != 0 {
+            warnings.push(self.text(tr!(
+                "export_key_passphrase_needed",
+                count = summary.locked_keys
+            )));
+        }
         if summary.not_exported != 0 {
             warnings.push(self.text(tr!("export_not_exported", count = summary.not_exported)));
         }
@@ -472,6 +479,16 @@ async fn write(job: Job) -> Result<Summary, backup::Error> {
         Some(source) => {
             let (secrets, unreadable) = read_secrets(source.profiles, source.keys).await;
             summary.keys = secrets.keys.len();
+            summary.locked_keys = secrets
+                .keys
+                .iter()
+                .filter(|key| {
+                    key.passphrase
+                        .as_ref()
+                        .is_none_or(|passphrase| passphrase.is_empty())
+                        && alumnus_client_core::keys::encrypted_pem(&key.secret)
+                })
+                .count();
             summary.credentials = secrets.credentials.len();
             summary.unreadable_secrets = unreadable;
             Some((secrets, source.passphrase))

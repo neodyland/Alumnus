@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use super::Error;
 
@@ -17,6 +17,7 @@ pub(super) enum Value {
     String(String),
     Date(f64),
     Array(Vec<Value>),
+    SparseArray(u64, Vec<(String, Value)>),
     Object(Vec<(String, Value)>),
 }
 
@@ -45,9 +46,9 @@ pub(super) struct Store {
     pub(super) unreadable: usize,
 }
 
-/// Reads the object store of each named database whose store has the database's own name.
+/// Iterate in key order because the first matching import wins in Replace mode.
 pub(super) fn stores(
-    entries: &HashMap<Vec<u8>, Vec<u8>>,
+    entries: &BTreeMap<Vec<u8>, Vec<u8>>,
     names: &[&str],
     budget: &mut usize,
 ) -> Result<HashMap<String, Store>, Error> {
@@ -307,7 +308,15 @@ impl V8<'_> {
                 for _ in 0..length {
                     items.push(self.value(depth + 1)?);
                 }
-                self.array_properties(b'$', &mut items, depth)?;
+                for (key, value) in self.array_properties(b'$', length, depth)? {
+                    if let Some(slot) = key
+                        .parse::<usize>()
+                        .ok()
+                        .and_then(|index| items.get_mut(index))
+                    {
+                        *slot = value;
+                    }
+                }
                 Value::Array(items)
             }
             b'a' => {
@@ -315,9 +324,8 @@ impl V8<'_> {
                 if length > MAX_SPARSE_LENGTH {
                     return None;
                 }
-                let mut items = vec![Value::Undefined; length as usize];
-                self.array_properties(b'@', &mut items, depth)?;
-                Value::Array(items)
+                // Holes have no serialized cost, so never allocate a slot for each one.
+                Value::SparseArray(length, self.array_properties(b'@', length, depth)?)
             }
             _ => return None,
         })
@@ -340,20 +348,15 @@ impl V8<'_> {
         Some(fields)
     }
 
-    fn array_properties(&mut self, end: u8, items: &mut [Value], depth: usize) -> Option<()> {
+    fn array_properties(
+        &mut self,
+        end: u8,
+        length: u64,
+        depth: usize,
+    ) -> Option<Vec<(String, Value)>> {
         let properties = self.properties(end, depth)?;
         (self.varint()? == properties.len() as u64).then_some(())?;
-        self.varint()?;
-        for (key, value) in properties {
-            if let Some(slot) = key
-                .parse::<usize>()
-                .ok()
-                .and_then(|index| items.get_mut(index))
-            {
-                *slot = value;
-            }
-        }
-        Some(())
+        (self.varint()? == length).then_some(properties)
     }
 }
 
@@ -419,11 +422,24 @@ mod tests {
             ),
             (
                 "gap".into(),
-                Value::Array(vec![Value::Undefined, Value::Undefined, Value::Bool(false)]),
+                Value::SparseArray(3, vec![("2".into(), Value::Bool(false))]),
             ),
             ("seen".into(), Value::Date(1.0)),
             ("note".into(), Value::Undefined),
         ])
+    }
+
+    #[test]
+    fn large_sparse_arrays_store_only_present_elements() {
+        let sparse = [b'a', 0x80, 0x80, 4, b'@', 0, 0x80, 0x80, 4];
+        let mut data = vec![b'A', 2];
+        data.extend(sparse);
+        data.extend(sparse);
+        data.extend([b'$', 0, 2]);
+        assert_eq!(
+            record(&wrap(&data, 21), &mut 0).unwrap(),
+            Some(Value::Array(vec![Value::SparseArray(65536, vec![]); 2]))
+        );
     }
 
     #[test]
@@ -477,7 +493,7 @@ mod tests {
 
     #[test]
     fn stores_resolve_database_and_store_names() {
-        let mut entries = HashMap::new();
+        let mut entries = BTreeMap::new();
         let mut name_key = vec![0, 0, 0, 0, DATABASE_NAME];
         name_key.extend(utf16("file__0"));
         name_key.extend(utf16("hosts"));
@@ -497,13 +513,17 @@ mod tests {
                 .flat_map(u16::to_be_bytes)
                 .collect(),
         );
+        entries.insert(vec![0, 3, 1, 1, 3, 3], wrap(&one_byte("second"), 21));
         entries.insert(vec![0, 3, 1, 1, 3, 1], wrap(&sample(), 21));
         entries.insert(vec![0, 3, 1, 1, 3, 2], vec![0x01, 0x00]);
         entries.insert(vec![0, 3, 1, 2, 3, 1], wrap(&sample(), 21));
         entries.insert(vec![0, 4, 1, 1, 3, 1], wrap(&sample(), 21));
         let stores = stores(&entries, &["hosts", "keys"], &mut 0).unwrap();
         assert_eq!(stores.len(), 1);
-        assert_eq!(stores["hosts"].rows, vec![expected()]);
+        assert_eq!(
+            stores["hosts"].rows,
+            vec![expected(), Value::String("second".into())]
+        );
         assert_eq!(stores["hosts"].unreadable, 1);
     }
 }

@@ -189,21 +189,30 @@ impl Backup {
 /// References to records outside the backup are dropped, and so are invalid records.
 pub fn plan(backup: Backup, secrets: Option<Secrets>) -> Result<Plan, Error> {
     let Secrets { keys, credentials } = secrets.unwrap_or_default();
-    let usernames: HashMap<_, _> = credentials
+    let by_profile: HashMap<_, _> = credentials
         .iter()
-        .filter_map(|credential| Some((credential.profile, credential.username.as_ref()?)))
+        .map(|credential| (credential.profile, credential))
         .collect();
     let mut skipped = 0;
     let mut ids = HashMap::new();
     let mut documents = Vec::new();
     for mut document in backup.documents {
-        if let Document::Profile { id, username, .. } = &mut document
-            && let Some(imported) = usernames.get(id)
+        if let Document::Profile {
+            id,
+            username,
+            prefer_group_credentials,
+            ..
+        } = &mut document
+            && let Some(credential) = by_profile.get(id)
         {
-            if !imported.is_empty() && !valid_text(imported, 255) {
-                return Err(Error::Format);
+            // The original group Identity is absent even when a destination group has the same name.
+            *prefer_group_credentials = false;
+            if let Some(imported) = &credential.username {
+                if !imported.is_empty() && !valid_text(imported, 255) {
+                    return Err(Error::Format);
+                }
+                username.clone_from(imported);
             }
-            username.clone_from(imported);
         }
         if matches!(
             document,

@@ -23,7 +23,10 @@ use mf2::{Message, native::NativeI18n};
 use tokio::runtime::Handle;
 use uuid::Uuid;
 
-use super::{Hosts, Library, Scope, Workspace, cloud_panel::ReplicaView, host_export::ExportPanel};
+use super::{
+    Hosts, Library, Scope, Workspace, cloud_panel::ReplicaView, host_export::ExportPanel,
+    tabs::RecentHost,
+};
 use crate::{
     tr,
     ui::{
@@ -73,6 +76,18 @@ enum Stage {
     },
 }
 
+fn import_destination(
+    suggested: Library,
+    reviewing: Option<Library>,
+    writable: impl Fn(Library) -> bool,
+) -> (Library, bool) {
+    match reviewing {
+        Some(selected) => (selected, !writable(selected)),
+        None if writable(suggested) => (suggested, false),
+        None => (Library::Local, false),
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Reading {
     File,
@@ -103,14 +118,14 @@ struct Written {
 }
 
 #[derive(Default)]
-struct TeamLogins {
+struct ImportLogins {
     profiles: Vec<(Uuid, String, Option<String>)>,
     usernames: HashMap<Uuid, String>,
     loading: Option<gpui::Task<()>>,
     failed: bool,
 }
 
-impl TeamLogins {
+impl ImportLogins {
     fn blocks_import(&self, mode: Mode) -> bool {
         self.loading.is_some() || (self.failed && mode == Mode::Replace)
     }
@@ -129,7 +144,7 @@ impl Matched {
         mode: Mode,
         library: Library,
         hosts: &Hosts,
-        logins: &TeamLogins,
+        logins: &ImportLogins,
         cx: &App,
     ) -> Self {
         let documents = source.preview().documents();
@@ -163,7 +178,8 @@ pub(super) struct ImportPage {
     scroll: ScrollHandle,
     storage: StorageSelect<Library>,
     destination: Library,
-    logins: TeamLogins,
+    destination_required: bool,
+    logins: ImportLogins,
     stage: Stage,
     reading: Option<Reading>,
     key_needed: bool,
@@ -171,6 +187,7 @@ pub(super) struct ImportPage {
     key_input: Entity<InputState>,
     backup: Option<backup_source::Locked>,
     backup_input: Entity<InputState>,
+    key_cursor: usize,
     saving: bool,
     mode: Mode,
     error: Option<String>,
@@ -238,18 +255,24 @@ impl Hosts {
                 .vault_filter
                 .unwrap_or_else(|| self.cloud.default_library()),
         };
-        let destination = if self.cloud.can_write(destination) {
-            destination
-        } else {
+        let page = self.import.read(cx);
+        let reviewing = matches!(&page.stage, Stage::Review(source) if !source.preview().documents().is_empty())
+            .then_some(page.destination);
+        let (destination, unavailable) = import_destination(destination, reviewing, |library| {
+            self.cloud.can_write(library)
+        });
+        let options = self.writable_storage_options(if unavailable {
             Library::Local
-        };
-        let options = self.writable_storage_options(destination);
+        } else {
+            destination
+        });
         self.import.update(cx, |page, cx| {
             if matches!(page.stage, Stage::Done { .. }) {
                 page.stage = Stage::Choose;
             }
             page.destination = destination;
-            page.logins = TeamLogins::default();
+            page.destination_required = unavailable;
+            page.logins = ImportLogins::default();
             page.error = None;
             page.storage.refresh(options, destination, window, cx);
             cx.notify();
@@ -268,6 +291,7 @@ impl ImportPage {
     ) -> Self {
         let storage = StorageSelect::new(window, cx, |page: &mut Self, destination, _, cx| {
             page.destination = destination;
+            page.destination_required = false;
             page.error = None;
             cx.notify();
         });
@@ -287,7 +311,8 @@ impl ImportPage {
             scroll: ScrollHandle::new(),
             storage,
             destination: Library::Local,
-            logins: TeamLogins::default(),
+            destination_required: false,
+            logins: ImportLogins::default(),
             stage: Stage::Choose,
             reading: None,
             key_needed: false,
@@ -295,6 +320,7 @@ impl ImportPage {
             key_input,
             backup: None,
             backup_input,
+            key_cursor: 0,
             saving: false,
             mode: Mode::Add,
             error: None,
@@ -422,39 +448,58 @@ impl ImportPage {
     fn refresh_logins(&mut self, cx: &mut Context<Self>) {
         let library = self.destination;
         let Stage::Review(source) = &self.stage else {
-            self.logins = TeamLogins::default();
+            self.logins = ImportLogins::default();
             return;
         };
-        if !matches!(library, Library::Team(..)) || source.preview().hosts == 0 {
-            self.logins = TeamLogins::default();
+        if source.preview().hosts == 0 {
+            self.logins = ImportLogins::default();
             return;
         }
         let Some(owner) = self.hosts.upgrade() else {
             return;
         };
         let hosts = owner.read(cx);
-        let Some(scope) = hosts.credential_scope(library) else {
+        if self.destination_required || !hosts.cloud.can_write(library) {
+            self.logins = ImportLogins::default();
             return;
-        };
+        }
         let keychain = hosts.keychain.read(cx);
-        let profiles: Vec<_> = host_import::matching_associations(
+        let candidates = host_import::matching_profiles(
             source.preview().documents(),
             hosts.library_documents(library),
-            &scope,
-        )
-        .into_iter()
-        .map(|(id, association)| {
-            let username = keychain
-                .linked_username(&association)
-                .map(str::to_owned)
-                .or_else(|| hosts.draft_credentials(&association, cx)?.username);
-            (id, association, username)
-        })
-        .collect();
+        );
+        if !matches!(library, Library::Team(..)) {
+            let usernames = candidates
+                .filter_map(|(document, id, mut target)| {
+                    hosts.profile_session_credentials(
+                        RecentHost { library, id },
+                        document,
+                        &mut target,
+                        cx,
+                    )?;
+                    Some((id, target.username))
+                })
+                .collect();
+            self.logins = ImportLogins {
+                usernames,
+                ..Default::default()
+            };
+            return;
+        }
+        let profiles: Vec<_> = candidates
+            .filter_map(|(_, id, target)| {
+                let association = hosts.association(library, id, &target)?;
+                let username = keychain
+                    .linked_username(&association)
+                    .map(str::to_owned)
+                    .or_else(|| hosts.draft_credentials(&association, cx)?.username);
+                Some((id, association, username))
+            })
+            .collect();
         if self.logins.profiles == profiles {
             return;
         }
-        self.logins = TeamLogins::default();
+        self.logins = ImportLogins::default();
         if profiles.is_empty() {
             return;
         }
@@ -492,10 +537,18 @@ impl ImportPage {
         let Stage::Review(source) = &self.stage else {
             return;
         };
-        if self.saving || source.plan.is_empty() || self.logins.blocks_import(self.mode) {
+        if self.saving
+            || self.reading.is_some()
+            || self.locked_key(source).is_some()
+            || source.plan.is_empty()
+            || self.logins.blocks_import(self.mode)
+        {
             return;
         }
         let has_documents = !source.preview().documents().is_empty();
+        if has_documents && self.destination_required {
+            return;
+        }
         let library = self.destination;
         let mode = self.mode;
         let fallback_label = self.text(match source.origin {
@@ -528,22 +581,34 @@ impl ImportPage {
                     self.text(tr!("keychain"))
                 };
                 let mut matched = Matched::new(source, mode, library, hosts, &self.logins, cx);
-                let mut prepared = if has_documents {
+                let scope = if has_documents {
+                    Some(hosts.credential_scope(library)?)
+                } else {
+                    None
+                };
+                let mut prepared = if let Some(scope) = scope.as_deref() {
                     source.plan.prepare_credentials(
                         &mut matched.reconciled,
                         hosts.library_documents(library),
-                        &hosts.credential_scope(library)?,
+                        scope,
                         matches!(library, Library::Team(..)),
                     )
                 } else {
                     host_import::PreparedCredentials::default()
                 };
-                let linked = if mode == Mode::Replace {
+                let linked = if mode == Mode::Replace
+                    && let Some(scope) = scope.as_deref()
+                {
                     let keychain = hosts.keychain.read(cx);
-                    if !prepared.writes.is_empty() && keychain.private_sync_busy() {
+                    if source.preview().hosts != 0 && keychain.private_sync_busy() {
                         return None;
                     }
-                    prepared.skip_linked(|association| keychain.has_identity_link(association))
+                    prepared.skip_linked(
+                        &mut matched.reconciled,
+                        hosts.library_documents(library),
+                        scope,
+                        |association| keychain.has_identity_link(association),
+                    )
                 } else {
                     0
                 };
@@ -736,6 +801,7 @@ impl ImportPage {
                             failures,
                             destination,
                         };
+                        page.key_cursor = 0;
                     }
                     Err(error) => {
                         page.error = Some(match error {
@@ -1048,6 +1114,9 @@ impl ImportPage {
 
     /// The notice for records that already exist in the destination, if any do.
     fn duplicates(&self, source: &Source, cx: &App) -> Option<String> {
+        if self.destination_required && !source.preview().documents().is_empty() {
+            return None;
+        }
         let hosts = self.hosts.upgrade()?;
         let hosts = hosts.read(cx);
         if self.logins.loading.is_some() {
@@ -1109,6 +1178,8 @@ impl ImportPage {
         let preview = source.preview();
         let empty = source.plan.is_empty();
         let has_documents = !preview.documents().is_empty();
+        let locked = self.locked_key(source);
+        let busy = self.saving || self.reading.is_some();
         let name = match &source.origin {
             Origin::File(name) => name.clone(),
             Origin::Termius(_) => self.text(tr!("import_termius_title")),
@@ -1125,6 +1196,9 @@ impl ImportPage {
                 section.child(self.preview_records(preview))
             })
             .children(self.skipped(source).into_iter().map(Self::muted))
+            .when_some(locked, |section, (index, key)| {
+                section.child(self.key_prompt(index, key, cx))
+            })
             .when(empty, |section| {
                 section.child(Self::muted(self.text(tr!("import_hosts_empty"))))
             })
@@ -1143,6 +1217,13 @@ impl ImportPage {
                             .max_w(px(320.)),
                         )
                     })
+                    .when(has_documents && self.destination_required, |section| {
+                        section.child(
+                            div()
+                                .text_color(ERROR.rgb())
+                                .child(self.text(tr!("import_hosts_destination_unavailable"))),
+                        )
+                    })
                     .child(self.mode_choice(cx))
                     .when_some(self.duplicates(source, cx), |section, notice| {
                         section.child(div().text_color(WARNING.rgb()).child(notice))
@@ -1156,8 +1237,10 @@ impl ImportPage {
                         Button::new("host-import-back")
                             .ghost()
                             .label(self.text(tr!("import_hosts_another")))
-                            .disabled(self.saving)
-                            .on_click(cx.listener(|page, _, _, cx| {
+                            .disabled(busy)
+                            .on_click(cx.listener(|page, _, window, cx| {
+                                page.clear_key_input(window, cx);
+                                page.key_cursor = 0;
                                 page.stage = Stage::Choose;
                                 page.error = None;
                                 cx.notify();
@@ -1168,7 +1251,12 @@ impl ImportPage {
                             .primary()
                             .label(self.text(tr!("import_hosts_action")))
                             .loading(self.saving)
-                            .disabled(self.saving || empty || self.logins.blocks_import(self.mode))
+                            .disabled(
+                                busy || empty
+                                    || locked.is_some()
+                                    || (has_documents && self.destination_required)
+                                    || self.logins.blocks_import(self.mode),
+                            )
                             .on_click(cx.listener(|page, _, _, cx| page.submit(cx))),
                     ),
             )
@@ -1205,19 +1293,11 @@ fn key_updates(
         .iter()
         .zip(reused)
         .map(|(key, reused)| {
-            let remember = !key.passphrase.is_empty();
-            reused.is_none().then(|| KeyUpdate {
-                existing: None,
-                label: if key.label.trim().is_empty() {
-                    fallback_label.to_owned()
-                } else {
-                    key.label.trim().to_owned()
-                },
-                secret: Some(key.private_key.clone()),
-                passphrase: remember.then(|| key.passphrase.clone()),
-                remember_passphrase: remember,
-                comment: None,
-            })
+            if reused.is_none() {
+                key.update(fallback_label)
+            } else {
+                None
+            }
         })
         .collect()
 }
@@ -1328,5 +1408,29 @@ impl Render for ImportPage {
             .when_some(self.error.clone(), |page, error| {
                 page.child(div().text_color(ERROR.rgb()).child(error))
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn review_keeps_the_selected_library_or_requires_reselection() {
+        let default = Library::Cloud(Uuid::from_u128(1));
+        let team = Library::Team(Uuid::from_u128(1), Uuid::from_u128(2));
+        let writable = |library| library != team;
+        assert_eq!(
+            import_destination(default, Some(Library::Local), writable),
+            (Library::Local, false)
+        );
+        assert_eq!(
+            import_destination(default, Some(team), writable),
+            (team, true)
+        );
+        assert_eq!(
+            import_destination(team, None, writable),
+            (Library::Local, false)
+        );
     }
 }

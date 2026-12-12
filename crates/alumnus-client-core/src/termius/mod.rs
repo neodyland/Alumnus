@@ -383,7 +383,8 @@ impl Reader {
         }
         let mut index = HashMap::new();
         let mut groups = Vec::new();
-        let ids: Vec<u64> = labels.keys().copied().collect();
+        let mut ids: Vec<u64> = labels.keys().copied().collect();
+        ids.sort_unstable();
         for id in ids {
             self.group(id, &labels, &mut index, &mut groups, &mut HashSet::new());
         }

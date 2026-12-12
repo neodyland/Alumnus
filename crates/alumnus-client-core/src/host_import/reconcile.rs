@@ -3,10 +3,7 @@ use std::collections::{HashMap, HashSet};
 use alumnus_sync_protocol::Document;
 use uuid::Uuid;
 
-use crate::{
-    credentials::{profile_id, profile_target_in},
-    store::canonical_host,
-};
+use crate::{credentials::profile_target_in, ssh::Target, store::canonical_host};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Mode {
@@ -74,11 +71,10 @@ fn address(host: &str) -> String {
 }
 
 /// Only profiles at imported endpoints need a credential-store lookup.
-pub fn matching_associations(
+pub fn matching_profiles<'a>(
     imported: &[Document],
-    existing: &[Document],
-    scope: &str,
-) -> Vec<(Uuid, String)> {
+    existing: &'a [Document],
+) -> impl Iterator<Item = (&'a Document, Uuid, Target)> {
     let endpoints: HashSet<_> = imported
         .iter()
         .filter_map(|document| {
@@ -86,15 +82,12 @@ pub fn matching_associations(
             Some((address(&target.host), target.port))
         })
         .collect();
-    existing
-        .iter()
-        .filter_map(|document| {
-            let (id, target) = profile_target_in(document, existing)?;
-            endpoints
-                .contains(&(address(&target.host), target.port))
-                .then(|| (id, profile_id(scope, id, &target)))
-        })
-        .collect()
+    existing.iter().filter_map(move |document| {
+        let (id, target) = profile_target_in(document, existing)?;
+        endpoints
+            .contains(&(address(&target.host), target.port))
+            .then_some((document, id, target))
+    })
 }
 
 fn identities<'a>(

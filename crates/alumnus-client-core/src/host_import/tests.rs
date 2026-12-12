@@ -145,8 +145,8 @@ mod reconciling {
     use uuid::Uuid;
 
     use super::super::{
-        Credential, Duplicates, Host, Mode, Plan, Preview, Update, matching_associations,
-        reconcile, reconcile_with_usernames, validate_import,
+        Credential, Duplicates, Host, Mode, Plan, Preview, Update, matching_profiles, reconcile,
+        reconcile_with_usernames, validate_import,
     };
     use crate::credentials::{ProfileCredentials, profile_id, profile_target_in};
 
@@ -344,8 +344,29 @@ mod reconciling {
     }
 
     #[test]
+    fn skipping_linked_credentials_does_not_activate_an_overridden_identity() {
+        check_linked_replacement(true);
+    }
+
+    #[test]
     fn replace_keeps_linked_credentials_and_writes_other_profiles() {
-        let existing = [existing_profile(1, "linked.example", None, None)];
+        check_linked_replacement(false);
+    }
+
+    fn check_linked_replacement(prefer_group: bool) {
+        let mut existing = [
+            existing_profile(1, "linked.example", None, Some(10)),
+            existing_group(10, "group", None),
+        ];
+        if let Document::Profile {
+            username,
+            prefer_group_credentials,
+            ..
+        } = &mut existing[0]
+        {
+            username.clear();
+            *prefer_group_credentials = prefer_group;
+        }
         let imported = [
             existing_profile(2, "linked.example", None, None),
             existing_profile(3, "new.example", None, None),
@@ -362,11 +383,33 @@ mod reconciling {
                 .collect(),
             ..Default::default()
         };
-        let mut reconciled = reconcile(&imported, &existing, Mode::Replace);
-        let mut prepared = plan.prepare_credentials(&mut reconciled, &existing, "local", false);
         let (id, target) = profile_target_in(&existing[0], &existing).unwrap();
+        let mut reconciled = reconcile_with_usernames(
+            &imported,
+            &existing,
+            Mode::Replace,
+            &[(id, "alice".into())].into(),
+        );
+        let mut prepared = plan.prepare_credentials(&mut reconciled, &existing, "local", false);
         let linked = profile_id("local", id, &target);
-        assert_eq!(prepared.skip_linked(|association| association == linked), 1);
+        assert_eq!(
+            prepared.skip_linked(
+                &mut reconciled,
+                &existing,
+                "local",
+                |association| association == linked
+            ),
+            1
+        );
+        assert!(
+            matches!(&reconciled.changes.updated[0].document, Document::Profile { username, .. } if username.is_empty())
+        );
+        assert_eq!(
+            reconciled.changes.updated[0]
+                .document
+                .prefers_group_credentials(),
+            prefer_group
+        );
         assert_eq!(prepared.writes.len(), 1);
         assert_eq!(prepared.writes[0].profile, imported[1].key().id);
     }
@@ -421,7 +464,9 @@ mod reconciling {
         let existing = std::slice::from_ref(shared);
         let incoming = [existing_profile(2, "server.example", None, None)];
         assert_eq!(
-            matching_associations(&incoming, existing, "team"),
+            matching_profiles(&incoming, existing)
+                .map(|(_, id, target)| (id, profile_id("team", id, &target)))
+                .collect::<Vec<_>>(),
             [(id, writes[0].association.clone())]
         );
         let mut repeated = reconcile_with_usernames(

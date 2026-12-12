@@ -1,11 +1,15 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use alumnus_sync_protocol::Document;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use super::{Preview, Reconciled};
-use crate::{credentials, keychain::KeyEntry, ssh::Target};
+use crate::{
+    credentials,
+    keychain::{KeyEntry, KeyUpdate},
+    ssh::Target,
+};
 
 /// What an import turns into: records ready for one library write, the keys to add to the
 /// keychain first, and the credentials to attach to the new profiles after.
@@ -93,6 +97,14 @@ impl Plan {
             }
             let password = password.filter(|_| has_login).cloned();
             let key = credential.and_then(|value| value.key);
+            if (password.is_some() || key.is_some())
+                && let Document::Profile {
+                    prefer_group_credentials,
+                    ..
+                } = document
+            {
+                *prefer_group_credentials = false;
+            }
             if private_username.is_some() || password.is_some() || key.is_some() {
                 prepared.writes.push(CredentialWrite {
                     profile: id,
@@ -118,9 +130,32 @@ pub struct PreparedCredentials {
 }
 
 impl PreparedCredentials {
-    pub fn skip_linked(&mut self, linked: impl Fn(&str) -> bool) -> usize {
+    pub fn skip_linked(
+        &mut self,
+        reconciled: &mut Reconciled,
+        existing: &[Document],
+        scope: &str,
+        linked: impl Fn(&str) -> bool,
+    ) -> usize {
+        // Matching uses the effective login, but the link still belongs to the original association.
+        let mut preserved = HashSet::new();
+        for update in &mut reconciled.changes.updated {
+            if let Some((id, target)) = credentials::profile_target_in(&update.expected, existing)
+                && linked(&credentials::profile_id(scope, id, &target))
+                && let Document::Profile {
+                    username,
+                    prefer_group_credentials,
+                    ..
+                } = &mut update.document
+            {
+                *username = target.username;
+                *prefer_group_credentials = update.expected.prefers_group_credentials();
+                preserved.insert(id);
+            }
+        }
         let count = self.writes.len();
-        self.writes.retain(|write| !linked(&write.association));
+        self.writes
+            .retain(|write| !preserved.contains(&write.profile) && !linked(&write.association));
         count - self.writes.len()
     }
 }
@@ -192,11 +227,38 @@ pub struct Key {
     pub label: String,
     pub private_key: Zeroizing<String>,
     pub passphrase: Zeroizing<String>,
+    remember_passphrase: bool,
     /// SHA-256 fingerprint of the public key, when the key can be parsed.
     pub fingerprint: Option<String>,
 }
 
 impl Key {
+    pub fn update(&self, fallback_label: &str) -> Option<KeyUpdate> {
+        if self.requires_passphrase() {
+            return None;
+        }
+        let label = self.label.trim();
+        Some(KeyUpdate {
+            existing: None,
+            label: if label.is_empty() {
+                fallback_label
+            } else {
+                label
+            }
+            .to_owned(),
+            secret: Some(self.private_key.clone()),
+            passphrase: (!self.passphrase.is_empty()).then(|| self.passphrase.clone()),
+            remember_passphrase: self.remember_passphrase,
+            comment: None,
+        })
+    }
+
+    pub fn requires_passphrase(&self) -> bool {
+        self.passphrase.is_empty()
+            && self.fingerprint.is_none()
+            && crate::keys::encrypted_pem(&self.private_key)
+    }
+
     pub(crate) fn new(
         label: String,
         private_key: Zeroizing<String>,
@@ -212,6 +274,7 @@ impl Key {
         Self {
             label,
             private_key,
+            remember_passphrase: !passphrase.is_empty(),
             passphrase,
             fingerprint,
         }

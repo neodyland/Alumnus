@@ -26,6 +26,7 @@ use super::{
     appearance::TerminalAppearance,
     encoding::TerminalCodec,
     keys::encode_key,
+    mouse::Mouse,
     render::{index_color, rgb_channels},
 };
 
@@ -137,6 +138,7 @@ pub struct Terminal {
     pub(super) grid: GridSize,
     pub(super) viewport: Bounds<Pixels>,
     pub(super) column_width: Pixels,
+    pub(super) mouse: Mouse,
     pub(super) scroll_pixels: f32,
     pub(super) selection_scroll: AutoScroll,
     pub(super) selection_scroll_pixels: f32,
@@ -189,6 +191,7 @@ impl Terminal {
             grid,
             viewport: Bounds::default(),
             column_width: px(8.),
+            mouse: Mouse::default(),
             scroll_pixels: 0.,
             selection_scroll: AutoScroll::default(),
             selection_scroll_pixels: 0.,
@@ -227,6 +230,7 @@ impl Terminal {
                 self.parser.advance(&mut self.term, self.codec.finish());
             }
             self.pending_resize = None;
+            self.mouse = Mouse::default();
             self.input_issue = None;
             self.editing_input = false;
             self.history_prompt = None;
@@ -241,6 +245,9 @@ impl Terminal {
         self.update_scrollback(cx);
         self.parser
             .advance(&mut self.term, self.codec.decode(bytes));
+        if !self.term.mode().intersects(TermMode::MOUSE_MODE) {
+            self.mouse = Mouse::default();
+        }
         if self.term.mode().contains(TermMode::ALT_SCREEN)
             || self
                 .history_prompt
@@ -388,11 +395,8 @@ impl Terminal {
                 Some(written) => Command::InputWithReceipt { bytes, written },
                 None => Command::Input(bytes),
             };
-            let sent = self.sender.try_send(command);
-            self.input_sent |= sent.is_ok();
-            if sent.is_ok()
-                && let Some(editing) = editing
-            {
+            let sent = self.queue_input(command, cx);
+            if sent && let Some(editing) = editing {
                 if !editing {
                     if matches!(text, "\r" | "\n")
                         && let Some(command) = self
@@ -408,12 +412,21 @@ impl Terminal {
                 }
                 self.editing_input = editing && !self.term.mode().contains(TermMode::ALT_SCREEN);
             }
-            self.input_issue =
-                matches!(sent, Err(mpsc::error::TrySendError::Full(_))).then_some(InputIssue::Busy);
             cx.notify();
-            return sent.is_ok();
+            return sent;
         }
         false
+    }
+
+    pub(super) fn queue_input(&mut self, command: Command, cx: &mut Context<Self>) -> bool {
+        let sent = self.sender.try_send(command);
+        self.input_sent |= sent.is_ok();
+        let busy = matches!(sent, Err(mpsc::error::TrySendError::Full(_)));
+        if busy != self.input_issue.is_some() {
+            cx.notify();
+        }
+        self.input_issue = busy.then_some(InputIssue::Busy);
+        sent.is_ok()
     }
 
     pub(crate) fn can_run_snippet(&self) -> bool {

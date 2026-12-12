@@ -31,6 +31,12 @@ Everything starts local on SQLite and your OS credential store. When you want mu
 
 ---
 
+## Terminal mouse controls
+
+Applications such as `htop` receive clicks, drags, and wheel events when they enable mouse tracking.
+Hold Shift to select text or scroll through terminal history. With right-click paste enabled,
+use Shift + right-click to paste while tracking is active.
+
 ## Quick Start
 
 ### Install a release

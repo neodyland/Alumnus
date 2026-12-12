@@ -8,6 +8,7 @@ mod keys;
 pub(crate) mod local;
 mod local_pty;
 pub(crate) mod mosh;
+mod mouse;
 mod render;
 pub(crate) mod serial;
 

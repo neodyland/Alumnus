@@ -245,7 +245,7 @@ checksum = "57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014"
 
 [[package]]
 name = "alumnus-client-core"
-version = "0.1.0-beta.2"
+version = "0.1.0-beta.3"
 dependencies = [
  "alumnus-sync-protocol",
  "argon2",
@@ -287,7 +287,7 @@ dependencies = [
 
 [[package]]
 name = "alumnus-desktop"
-version = "0.1.0-beta.2"
+version = "0.1.0-beta.3"
 dependencies = [
  "alacritty_terminal",
  "alumnus-client-core",
@@ -328,7 +328,7 @@ dependencies = [
 
 [[package]]
 name = "alumnus-server"
-version = "0.1.0-beta.2"
+version = "0.1.0-beta.3"
 dependencies = [
  "alumnus-client-core",
  "alumnus-sync-protocol",
@@ -359,7 +359,7 @@ dependencies = [
 
 [[package]]
 name = "alumnus-sync-protocol"
-version = "0.1.0-beta.2"
+version = "0.1.0-beta.3"
 dependencies = [
  "serde",
  "serde_json",

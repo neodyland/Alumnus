@@ -20,7 +20,7 @@ axum = { workspace = true, features = ["http1", "query", "tokio"] }
 base64.workspace = true
 crypto_secretbox = { version = "0.1", default-features = false, features = ["alloc", "salsa20"] }
 csv = "1"
-encoding_rs = "0.8"
+encoding_rs.workspace = true
 keyring.workspace = true
 openidconnect = { version = "4", default-features = false }
 rand.workspace = true
@@ -66,4 +66,4 @@ rustix = { version = "1", features = ["fs"] }
 [target."cfg(windows)".dependencies]
 ciborium = { version = "0.2", optional = true }
 p256 = { version = "0.14", default-features = false, features = ["ecdsa"], optional = true }
-windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Networking_WindowsWebServices", "Win32_Storage_FileSystem", "Win32_System_LibraryLoader"] }
+windows-sys = { workspace = true, features = ["Win32_Networking_WindowsWebServices", "Win32_Storage_FileSystem", "Win32_System_LibraryLoader"] }

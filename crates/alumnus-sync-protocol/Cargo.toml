@@ -10,7 +10,7 @@ rust-version.workspace = true
 [dependencies]
 serde.workspace = true
 thiserror.workspace = true
-url = "2"
+url.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]

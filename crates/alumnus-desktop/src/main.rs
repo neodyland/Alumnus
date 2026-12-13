@@ -147,11 +147,6 @@ fn run() -> Result<(), Box<dyn Error>> {
                     cx.new(|cx| hosts::Hosts::new(handle, ssh, data_dir, messages, window, cx));
                 cx.new(|cx| Root::new(view, window, cx))
             });
-            if let Err(error) = opened {
-                launch_error.replace(Some(error.to_string()));
-                cx.quit();
-                return;
-            }
             cx.on_window_closed(move |cx, _| {
                 if cx.windows().is_empty() {
                     // AppKit may terminate the process without returning from Application::run.
@@ -169,7 +164,14 @@ fn run() -> Result<(), Box<dyn Error>> {
                 }
             })
             .detach();
-            cx.activate(true);
+            cx.spawn(async move |cx| match opened.await {
+                Ok(_) => cx.update(|cx| cx.activate(true)),
+                Err(error) => {
+                    launch_error.replace(Some(error.to_string()));
+                    cx.update(|cx| cx.quit());
+                }
+            })
+            .detach();
         });
 
     stop_background_runtime(&backend);

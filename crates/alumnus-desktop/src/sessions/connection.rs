@@ -7,7 +7,9 @@ use std::{
 
 use alumnus_client_core::{
     cloud::TeamCredentialAccess,
-    ssh::{self, Authentication, Command, Event, MethodKind, Target},
+    ssh::{
+        self, Authentication, Command, Event, MethodKind, Target, compatibility::LegacyRsaHostKey,
+    },
     store::{HostKey, Store},
 };
 use alumnus_sync_protocol::{
@@ -358,6 +360,14 @@ impl Session {
             .map_or(&self.target, |hop| &hop.target)
     }
 
+    pub(super) fn legacy_rsa_host_key(
+        &self,
+        profile: Option<&(String, Uuid)>,
+        target: &Target,
+    ) -> Option<LegacyRsaHostKey> {
+        profile.map(|(scope, id)| LegacyRsaHostKey::new(scope, *id, target, self.cloud_connection))
+    }
+
     pub fn activate(&mut self, active: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.active = active;
         if active {
@@ -562,10 +572,14 @@ impl Session {
                 self.store.clone(),
                 self.jumps
                     .iter()
-                    .map(|hop| hop.target.clone())
-                    .chain(std::iter::once(self.target.clone()))
+                    .map(|hop| (&hop.target, hop.profile.as_ref()))
+                    .chain(std::iter::once((&self.target, self.profile.as_ref())))
                     .zip(proxies)
-                    .map(|(target, proxy)| ssh::RouteHop { target, proxy })
+                    .map(|((target, profile), proxy)| ssh::RouteHop {
+                        target: target.clone(),
+                        proxy,
+                        legacy_rsa_host_key: self.legacy_rsa_host_key(profile, target),
+                    })
                     .collect(),
                 ssh::PtyOptions {
                     size: START_SIZE,

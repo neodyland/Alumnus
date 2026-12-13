@@ -218,6 +218,12 @@ impl Keychain {
         self.vault.clone()
     }
 
+    pub fn add_imported(&mut self, entries: Vec<KeyEntry>, cx: &mut Context<Self>) {
+        self.entries.extend(entries);
+        storage::sort(&mut self.entries);
+        cx.notify();
+    }
+
     pub fn add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.edit(Mode::Import, window, cx);
     }

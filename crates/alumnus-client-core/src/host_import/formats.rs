@@ -205,7 +205,8 @@ impl RegistrySession {
                 ..Default::default()
             },
             &[],
-        )
+        )?;
+        Ok(())
     }
 }
 

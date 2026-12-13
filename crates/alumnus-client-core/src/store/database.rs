@@ -113,10 +113,12 @@ impl Default for ShortcutPreferences {
 pub struct TerminalPreferences {
     pub autoreconnect: bool,
     pub copy_on_selection: bool,
+    pub allow_osc52_copy: bool,
     pub bell_sound: bool,
     pub bright_bold: bool,
     pub clear_snippet_inputs_on_success: bool,
     pub emulation: crate::ssh::TerminalType,
+    pub colorterm: crate::ssh::ColorTerm,
     pub font_size: u8,
     pub theme: TerminalTheme,
     pub keyword_highlighting: KeywordHighlighting,
@@ -173,10 +175,12 @@ impl Default for TerminalPreferences {
         Self {
             autoreconnect: true,
             copy_on_selection: false,
+            allow_osc52_copy: false,
             bell_sound: false,
             bright_bold: true,
             clear_snippet_inputs_on_success: true,
             emulation: crate::ssh::TerminalType::default(),
+            colorterm: crate::ssh::ColorTerm::default(),
             font_size: 13,
             theme: TerminalTheme::default(),
             keyword_highlighting: KeywordHighlighting::default(),
@@ -234,7 +238,7 @@ impl Store {
         Ok(())
     }
 
-    pub(super) async fn read_cloud_preferences<'e>(
+    pub(crate) async fn read_cloud_preferences<'e>(
         executor: impl sqlx::SqliteExecutor<'e>,
     ) -> Result<CloudPreferences, StoreError> {
         let settings: Option<Json<CloudPreferences>> =
@@ -459,6 +463,10 @@ impl Store {
             .bind(id.to_string())
             .execute(&mut *tx)
             .await?;
+        sqlx::query("DELETE FROM ssh_legacy_rsa_host_keys WHERE connection = ?")
+            .bind(id.to_string())
+            .execute(&mut *tx)
+            .await?;
         let mut preferences = Self::read_cloud_preferences(&mut *tx).await?;
         preferences
             .connections
@@ -648,24 +656,28 @@ impl Store {
         self.save_local_record(document, None).await
     }
 
+    /// Adds and updates the records of an import in one transaction, failing with
+    /// [`StoreError::HostsChanged`] if an added key exists or an updated record or reused group changed.
     pub async fn import_local_hosts(
         &self,
-        documents: &[Document],
+        changes: &crate::host_import::Changes,
     ) -> Result<Vec<Document>, StoreError> {
-        crate::host_import::validate_import(documents)?;
         let mut tx = self.begin_write().await?;
-        for document in documents {
-            let key = document.key();
-            let exists: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM local_records WHERE kind = ? AND item_id = ?)",
-            )
-            .bind(key.kind.as_str())
-            .bind(key.id.to_string())
-            .fetch_one(&mut *tx)
-            .await?;
-            if exists {
-                return Err(StoreError::HostsChanged);
-            }
+        let stored = read_local_records(&mut *tx).await?;
+        if changes
+            .added
+            .iter()
+            .any(|document| stored.iter().any(|stored| stored.key() == document.key()))
+            || !changes.matches_existing(&stored)
+        {
+            return Err(StoreError::HostsChanged);
+        }
+        crate::host_import::validate_import(changes, &stored)?;
+        for document in changes
+            .added
+            .iter()
+            .chain(changes.updated.iter().map(|update| &update.document))
+        {
             upsert_local_in(&mut tx, document).await?;
         }
         let view = read_local_records(&mut *tx).await?;

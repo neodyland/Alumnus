@@ -198,6 +198,21 @@ impl Cloud {
             .is_some_and(|current| Arc::ptr_eq(current, replica))
     }
 
+    pub(in crate::hosts) fn can_read(&self, library: Library) -> bool {
+        match library {
+            Library::Local => true,
+            Library::Cloud(_) => self.can_write(library),
+            Library::Team(id, team) => self
+                .connection(id)
+                .filter(|connection| {
+                    !matches!(connection.status, Status::SignIn)
+                        && !connection.status.requires_upgrade()
+                })
+                .and_then(|connection| connection.active_team(team))
+                .is_some(),
+        }
+    }
+
     pub(in crate::hosts) fn can_write(&self, library: Library) -> bool {
         match library {
             Library::Local => true,

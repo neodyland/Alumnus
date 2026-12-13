@@ -124,10 +124,8 @@ sftp_selected =
 new_connection = New host
 new_host_options = New host options
 import_hosts_action = Import
-import_hosts_title = Add data to your vault
 import_hosts_description = Bring your SSH hosts and groups into Alumnus. Select a file format to start.
 import_hosts_help = Files up to 8 MiB
-import_hosts_later = Later
 import_hosts_choose_file = Choose a file to import
 import_hosts_reading = Reading file…
 import_hosts_read_failed = Could not read the file. Check that it matches the selected format.
@@ -143,8 +141,117 @@ import_hosts_destination_unavailable = This destination is unavailable. Check it
 import_hosts_save_failed = The import could not be saved. Please try again.
 import_hosts_vault_full = This vault has too little space. Select another destination or import a smaller file.
 import_hosts_done = Import complete
-import_hosts_finish = Done
 import_hosts_destination = Saved to {$destination}
+import_export = Import / Export
+import_page_description = Bring hosts, keys, and snippets from other apps into Alumnus, or back up a library to a file.
+import_files_title = From a file
+import_other_terminals = Other terminals
+import_more = Import more
+import_termius_title = Termius
+import_termius_description = Hosts, groups, SSH keys, saved passwords, and snippets from the Termius app on this computer. Your system may ask before Alumnus reads the Termius key.
+import_termius_trademark = Termius is a trademark of its respective owner. Alumnus is not affiliated with or endorsed by Termius.
+import_termius_action = Import from Termius
+import_termius_unlock = Read with this key
+import_termius_key = Termius local key
+import_termius_key_placeholder = Base64 or hexadecimal key
+import_termius_key_help = Alumnus could not read the Termius key from the system keychain. Open Keychain Access on macOS or Credential Manager on Windows, find the Termius entry named localKey, copy its password, and paste it below.
+import_termius_key_invalid = Paste a 32-byte key as base64 or as 64 hexadecimal characters.
+import_termius_key_wrong = This key does not unlock the Termius data.
+import_termius_not_found = Termius data was not found on this computer.
+import_termius_read_failed = Could not read the Termius data. Try again, or quit Termius first.
+import_termius_key_label = Termius key
+import_termius_counts = Hosts {$hosts} · Groups {$groups} · Keys {$keys} · Credentials {$credentials} · Snippets {$snippets}
+import_termius_shared = Shared team records not imported: {$count}
+import_termius_not_ssh = Non-SSH hosts skipped: {$count}
+import_termius_undecryptable = Records that could not be decrypted: {$count}
+import_termius_unreadable = Unreadable records skipped: {$count}
+import_termius_unresolved = SSH settings or credential links that could not be read: {$count}
+import_termius_keys_failed = Keys not added to the Keychain: {$count}
+import_termius_credentials_failed = Host credentials not saved: {$count}
+import_passwords_without_username = Passwords skipped because the host has no username: {$count}
+import_linked_credentials = Hosts that kept their linked Identity instead of importing credentials: {$count}
+import_pin_conflicts = Credentials skipped because the saved host key pin differs from the backup: {$count}
+import_mode = Records that already exist
+import_mode_add = Add
+import_mode_replace = Replace duplicates
+import_duplicate_hosts =
+  .input {$count :integer}
+  .match $count
+  one {{1 host}}
+  * {{{$count} hosts}}
+import_duplicate_groups =
+  .input {$count :integer}
+  .match $count
+  one {{1 group}}
+  * {{{$count} groups}}
+import_duplicate_keys =
+  .input {$count :integer}
+  .match $count
+  one {{1 key}}
+  * {{{$count} keys}}
+import_duplicate_snippets =
+  .input {$count :integer}
+  .match $count
+  one {{1 snippet}}
+  * {{{$count} snippets}}
+import_duplicate_packages =
+  .input {$count :integer}
+  .match $count
+  one {{1 snippet package}}
+  * {{{$count} snippet packages}}
+import_duplicates_add = Already in {$library}: {$records}. Adding creates duplicates.
+import_duplicates_replace =
+  .input {$count :integer}
+  .match $count
+  one {{1 existing record will be updated.}}
+  * {{{$count} existing records will be updated.}}
+import_result = Added {$added} · Updated {$updated}
+import_backup_title = Alumnus backup
+import_backup_description = Hosts, groups, snippets, and port forwarding rules from a backup made with Export below, with passwords and keys when the backup includes them.
+import_backup_action = Choose backup file
+import_backup_choose = Choose an Alumnus backup
+import_backup_locked = {$file} includes passwords and keys. Enter the passphrase it was exported with.
+import_backup_passphrase = Backup passphrase
+import_backup_unlock = Unlock backup
+import_backup_skip_secrets = Import without passwords and keys
+import_backup_wrong = The passphrase is wrong, or the backup was changed after export.
+import_backup_invalid = This file is not an Alumnus backup.
+import_backup_version = This backup was made by a newer version of Alumnus.
+import_backup_file_large = Choose a backup of 16 MiB or less.
+import_backup_read_failed = Could not read the backup file.
+import_backup_counts = Hosts {$hosts} · Groups {$groups} · Snippets {$snippets} · Port forwarding rules {$rules} · Keys {$keys} · Credentials {$credentials}
+import_backup_key_label = Imported key
+import_key_locked = Enter the private key passphrase for “{$label}” to restore it. Alumnus will use it once and will not save it.
+import_key_unlock = Unlock key
+import_key_skip = Skip this key
+import_key_wrong = This key could not be opened. Check its passphrase or skip the key.
+export_key_passphrase_needed = Encrypted keys that require their own passphrase during restore: {$count}
+export_title = Export
+export_description = Save one library to an Alumnus backup file. You can import the file again on this page.
+export_library = Library
+export_include_secrets = Include passwords and keys
+export_secrets_help = Saved passwords and keys are encrypted with this passphrase. Alumnus cannot recover it if you forget it.
+export_session_passwords_excluded = Passwords remembered only at the SSH sign-in prompt are excluded from this backup.
+backup_proxy_logins_excluded = Proxy logins excluded from this backup: {$count}. Re-enter them on the restored hosts or groups before connecting.
+export_passphrase = Passphrase
+export_passphrase_confirm = Confirm passphrase
+export_passphrase_required = Enter a passphrase to protect passwords and keys.
+export_passphrase_mismatch = The passphrases do not match.
+export_generate_passphrase = Generate passphrase
+export_generate_failed = A passphrase could not be generated. Please try again.
+export_copy_passphrase = Copy
+export_generated_help = Store this passphrase in your password manager. You need it to import passwords and keys from this backup.
+export_action = Export…
+export_unavailable = This library is unavailable. Select another library.
+export_failed = The backup could not be saved. Please try again.
+export_file_large = This library's backup would exceed the 16 MiB file limit.
+export_too_many_records = A backup can contain up to 1,024 records.
+export_done = Backup saved
+export_counts = Hosts {$hosts} · Groups {$groups} · Snippets {$snippets} · Port forwarding rules {$rules}
+export_secret_counts = Keys {$keys} · Credentials {$credentials}
+export_not_exported = Group identities and encrypted records not exported: {$count}
+export_secrets_failed = Passwords and keys that could not be read: {$count}
+export_path = Saved to {$path}
 edit_connection = Edit connection
 edit_host_details = Edit Host Details
 record_move_to = Move to
@@ -370,6 +477,8 @@ connection_opening_transport = Opening a TCP connection.
 connection_address_failed = The server address could not be resolved.
 connection_address_error = Address resolution failed. {$reason}
 connection_transport_error = TCP connection failed. {$reason}
+connection_proxy_error = Proxy connection failed. {$reason}
+connection_ssh_error = SSH protocol error. {$reason}
 copy_connection_logs = Copy logs
 app_logs = Logs
 app_logs_search = Search logs…
@@ -940,10 +1049,16 @@ terminal_settings = Terminal settings
 terminal_autoreconnect = Autoreconnect
 autoreconnect_disabled = Autoreconnect is off.
 terminal_copy_on_selection = Select text to copy & right-click to paste
+terminal_allow_osc52_copy = Allow the focused terminal to copy text to the clipboard (OSC 52)
+terminal_link_title = Open this link in your browser?
+terminal_link_open = Open link
 terminal_clear_snippet_inputs_on_success = Clear snippet inputs after a successful send
 terminal_bell_sound = Bell sound
 terminal_bright_bold = Use bright colours for bold text
 terminal_emulation_type = Terminal emulation type
+terminal_colorterm = SSH color support (COLORTERM)
+terminal_colorterm_disabled = Don't send
+terminal_colorterm_description = Applies to new SSH connections. Host and group variables take priority. Some servers ignore COLORTERM.
 terminal_settings_save_failed = Couldn't save terminal settings.
 keepalive_interval = Keepalive Interval
 keepalive_interval_description = Send an SSH keepalive after this many idle seconds. Set to 0 to disable.
@@ -956,6 +1071,11 @@ terminal_scrollback_invalid = Enter a whole number between 0 and {$rows :integer
 post_quantum_key_exchange = Post-Quantum Key Exchange
 post_quantum_key_exchange_description = Prefer hybrid ML-KEM when the SSH server supports it. Turn off for legacy compatibility.
 ssh_settings_load_failed = Couldn't load the SSH connection settings.
+ssh_compatibility = SSH Compatibility
+open_ssh_compatibility = Open SSH Compatibility
+ssh_allow_legacy_rsa_host_key = Allow legacy ssh-rsa host keys
+ssh_legacy_rsa_host_key_description = Allows RSA/SHA-1 server signatures for this host on this device. Enable this only if you trust the server and it requires this older algorithm.
+ssh_compatibility_save_failed = Couldn't save the SSH compatibility setting.
 keyword_highlighting = Keyword highlighting
 keyword_error = Error
 keyword_warning = Warning

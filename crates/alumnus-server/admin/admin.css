@@ -77,6 +77,10 @@ aside {
   padding: 22px 14px;
 }
 
+nav { display: grid; gap: 4px; margin-bottom: 28px; }
+nav button { width: 100%; padding-inline: 9px; background: transparent; text-align: left; color: var(--muted); }
+nav button:hover { background: var(--divider); color: var(--text); }
+nav button[aria-current] { background: var(--selected); color: var(--text); box-shadow: inset 3px 0 var(--accent); }
 aside h2 { padding-inline: 6px; font-size: 14px; font-weight: 600; }
 dl { margin-top: 12px; }
 dl div { padding: 10px 6px; border-top: 1px solid var(--divider); }
@@ -90,9 +94,35 @@ dd[data-ready="false"] { color: var(--error); }
 h1 { font-size: 26px; font-weight: 600; line-height: 1.25; }
 h1 + p { color: var(--muted); margin-top: 10px; }
 .workspace form { margin-top: 20px; }
-.oidc-settings { margin-top: 28px; padding-top: 22px; border-top: 1px solid var(--divider); }
-.oidc-settings h2 { font-size: 20px; font-weight: 600; }
-.oidc-settings > p { color: var(--muted); margin-top: 6px; }
+.directory-header, .directory-line { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+#directory-description { color: var(--muted); margin-top: 10px; }
+#directory-search { margin-block: 20px 10px; }
+#directory-list { list-style: none; margin: 10px 0; padding: 0; }
+#directory-list li { border-bottom: 1px solid var(--border); }
+#directory-list details { padding: 0; border: none; }
+#directory-list summary { display: flex; align-items: center; gap: 10px; padding: 13px 0; }
+#directory-list summary::-webkit-details-marker { display: none; }
+#directory-list summary::before {
+  content: "";
+  flex: none;
+  width: 6px;
+  height: 6px;
+  margin-inline: 3px;
+  border-right: 1.5px solid var(--muted);
+  border-bottom: 1.5px solid var(--muted);
+  transform: rotate(-45deg);
+}
+#directory-list details[open] summary::before { transform: rotate(45deg); }
+.directory-name { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.directory-name small, .directory-count { color: var(--muted); font-size: 12px; font-weight: 400; }
+.directory-name small { display: block; margin-top: 2px; }
+.directory-members { list-style: none; padding: 0 14px; margin: 0 0 12px 22px; border-radius: var(--radius); background: var(--surface); }
+.directory-line { padding: 10px 0; }
+#directory-list .directory-line:last-child { border-bottom: none; }
+.directory-role { font-size: 13px; text-transform: capitalize; }
+.directory-empty { color: var(--muted); margin: 0 0 12px 22px; }
+.archived { color: #ffd391; margin-inline-start: 8px; font-size: 12px; font-weight: 500; }
+.user-list li > span { min-width: 0; overflow-wrap: anywhere; }
 .user-list { list-style: none; margin: 14px 0 0; padding: 0; }
 .user-list:empty { display: none; }
 .user-list li { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 7px 0; border-top: 1px solid var(--divider); }
@@ -154,6 +184,8 @@ summary:hover { color: var(--accent); }
   #console { grid-template-columns: 1fr; grid-template-rows: auto 1fr; }
   aside { border-right: 0; border-bottom: 1px solid var(--divider); padding: 12px 18px; }
   aside h2 { padding: 0; }
+  nav { display: flex; flex-wrap: wrap; margin-bottom: 12px; }
+  nav button { width: auto; font-size: 13px; }
   dl { display: flex; flex-wrap: wrap; gap: 8px 24px; margin-top: 8px; }
   dl div { padding: 0; border: 0; }
   .workspace { padding: 22px 18px 32px; }
@@ -161,6 +193,8 @@ summary:hover { color: var(--accent); }
 
 @media (max-width: 26rem) {
   .titlebar { gap: 8px; padding-inline: 10px; }
+  nav { display: grid; grid-template-columns: 1fr 1fr; }
+  nav button { width: 100%; }
 }
 .user-actions {
   display: flex;

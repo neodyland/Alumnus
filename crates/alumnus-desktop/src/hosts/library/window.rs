@@ -139,10 +139,24 @@ impl Hosts {
                     )
                 },
             )
-            .children(
-                active
-                    .filter(|tab| tab.panel_terminal(cx).is_some())
-                    .map(|_| self.terminal_panel_toggle_button(cx)),
+            .when_some(
+                active.and_then(|tab| tab.panel_terminal(cx)),
+                |bar, terminal| {
+                    let mut label = self.text(tr!("terminal_find"));
+                    if let Some(hint) = crate::shortcuts::Shortcut::Find.hint(cx) {
+                        label.push_str(&format!(" ({hint})"));
+                    }
+                    bar.child(
+                        ui::icon_button("find-in-terminal", IconName::Search, label)
+                            .ghost()
+                            .accessibility_label(self.text(tr!("terminal_find")))
+                            .on_click(move |_, window, cx| {
+                                terminal
+                                    .update(cx, |terminal, cx| terminal.open_search(window, cx));
+                            }),
+                    )
+                    .child(self.terminal_panel_toggle_button(cx))
+                },
             );
         if cfg!(target_os = "windows") {
             use WindowControlArea::{Close, Max, Min};

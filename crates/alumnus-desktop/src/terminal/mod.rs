@@ -11,6 +11,7 @@ mod local_pty;
 pub(crate) mod mosh;
 mod mouse;
 mod render;
+mod search;
 pub(crate) mod serial;
 
 pub use appearance::TerminalAppearance;

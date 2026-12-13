@@ -157,6 +157,7 @@ pub struct Terminal {
     pub(super) viewport: Bounds<Pixels>,
     pub(super) column_width: Pixels,
     pub(super) mouse: Mouse,
+    pub(super) search: super::search::Search,
     pub(super) scroll_pixels: f32,
     pub(super) selection_scroll: AutoScroll,
     pub(super) selection_scroll_pixels: f32,
@@ -222,6 +223,7 @@ impl Terminal {
             viewport: Bounds::default(),
             column_width: px(8.),
             mouse: Mouse::default(),
+            search: super::search::Search::new(messages),
             scroll_pixels: 0.,
             selection_scroll: AutoScroll::default(),
             selection_scroll_pixels: 0.,
@@ -264,6 +266,7 @@ impl Terminal {
         } else {
             if self.connected {
                 self.parser.advance(&mut self.term, self.codec.finish());
+                self.search.invalidate();
             }
             self.pending_resize = None;
             self.pending_focus = None;
@@ -281,6 +284,7 @@ impl Terminal {
 
     pub fn receive(&mut self, bytes: &[u8], response: &mut Vec<u8>, window: &Window, cx: &App) {
         self.update_options(cx);
+        self.search.invalidate();
         let previous_mode = *self.term.mode();
         self.keyboard
             .advance(self.codec.decode(bytes), |chunk, reply| {
@@ -393,6 +397,7 @@ impl Terminal {
             self.scrollback_limit = limit;
             self.allow_copy = preferences.allow_osc52_copy;
             if limit < self.term.history_size() {
+                self.search.invalidate();
                 self.term.selection = None;
                 self.selection_scroll.stop();
             }

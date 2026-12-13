@@ -22,7 +22,7 @@ use super::{
     emulator::*,
     highlighting::{self, HighlightKind},
 };
-use crate::shortcuts::{CopyTerminal, PasteTerminal};
+use crate::shortcuts::{CopyTerminal, FindTerminal, PasteTerminal};
 
 fn web_link(uri: &str) -> Option<url::Url> {
     if uri.len() > 4096 || uri.chars().any(char::is_control) {
@@ -93,6 +93,7 @@ impl Terminal {
         self.column_width = column_width;
         if self.grid != grid {
             self.term.resize(grid);
+            self.search.invalidate();
             self.grid = grid;
             if self.connected {
                 self.send_resize(cx);
@@ -218,11 +219,12 @@ impl Render for Terminal {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.observe_focus(window, cx);
         self.update_options(cx);
+        self.refresh_search(cx);
         let terminal = cx.entity();
         let focus = self.focus.clone();
         let input = terminal.clone();
         let colors = self.appearance.colors();
-        div()
+        let surface = div()
             .id("ssh-terminal")
             .flex()
             .flex_col()
@@ -232,6 +234,9 @@ impl Render for Terminal {
             .cursor_text()
             .track_focus(&self.focus)
             .key_context("AlumnusTerminal")
+            .on_action(cx.listener(|terminal, _: &FindTerminal, window, cx| {
+                terminal.open_search(window, cx);
+            }))
             .on_action(cx.listener(|terminal, _: &CopyTerminal, _, cx| {
                 terminal.copy(cx);
             }))
@@ -438,7 +443,15 @@ impl Render for Terminal {
                             InputIssue::Unmappable => self.unmappable_text.clone(),
                         }),
                 )
-            })
+            });
+        div()
+            .relative()
+            .size_full()
+            .min_h_0()
+            .min_w_0()
+            .capture_key_down(cx.listener(Self::search_key))
+            .child(surface)
+            .children(self.search_bar(cx))
     }
 }
 
@@ -535,6 +548,7 @@ impl Frame {
                 highlight_palette(preferences.keyword_highlighting, view.appearance.theme),
             )
         });
+        let mut hits = view.search.matches.highlights();
         for indexed in content.display_iter {
             let Some(pos) = point_to_viewport(content.display_offset, indexed.point) else {
                 continue;
@@ -551,6 +565,18 @@ impl Frame {
                 &colors,
             );
             let mut bg = color(cell.bg, content.colors, false, &colors);
+            let spacer =
+                flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER);
+            let text: String = if !spacer && !flags.contains(Flags::HIDDEN) && cell.c != ' ' {
+                std::iter::once(cell.c)
+                    .chain(cell.zerowidth().into_iter().flatten().copied())
+                    .collect()
+            } else {
+                String::new()
+            };
+            let hit = hits.as_mut().and_then(|hits| {
+                hits.cell(indexed.point, if spacer { 0 } else { text.len().max(1) })
+            });
             if flags.contains(Flags::INVERSE) {
                 std::mem::swap(&mut fg, &mut bg);
             }
@@ -558,6 +584,12 @@ impl Frame {
                 selection.contains_cell(&indexed, cursor.point, cursor.shape)
             }) {
                 bg = colors.selection;
+            } else if let Some(current) = hit {
+                (fg, bg) = if current {
+                    (0x201708, 0xffc857)
+                } else {
+                    (0xf5faff, 0x255d88)
+                };
             }
             let drawing_cursor = focused
                 && view.connected
@@ -566,15 +598,6 @@ impl Frame {
             if drawing_cursor {
                 (fg, bg) = (colors.background, colors.cursor);
             }
-            let spacer =
-                flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER);
-            let text = if !spacer && !flags.contains(Flags::HIDDEN) && cell.c != ' ' {
-                std::iter::once(cell.c)
-                    .chain(cell.zerowidth().into_iter().flatten().copied())
-                    .collect()
-            } else {
-                String::new()
-            };
             if let Some((line, _)) = &mut highlighting
                 && !spacer
                 && !line.is_input(indexed.point.line)
@@ -583,6 +606,7 @@ impl Frame {
                     line.text.push(' ');
                 } else {
                     if !drawing_cursor
+                        && hit.is_none()
                         && !flags.intersects(Flags::INVERSE | Flags::DIM)
                         && cell.fg == Color::Named(NamedColor::Foreground)
                     {

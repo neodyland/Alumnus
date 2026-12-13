@@ -389,7 +389,7 @@ impl Session {
         match &self.phase {
             Phase::Connected | Phase::Closed(_) => {
                 if let Some(terminal) = self.display_terminal() {
-                    let focus = terminal.read(cx).focus.clone();
+                    let focus = terminal.read(cx).preferred_focus(cx);
                     focus.focus(window, cx);
                 }
             }

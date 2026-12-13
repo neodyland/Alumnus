@@ -362,7 +362,7 @@ async fn lock_owned_vault(
         .bind(vault).bind(account).bind(OWNER).fetch_optional(&mut **tx).await?.ok_or(Error::Forbidden)
 }
 
-fn decode_role(role: i16) -> Result<VaultRole, Error> {
+pub(super) fn decode_role(role: i16) -> Result<VaultRole, Error> {
     match role {
         OWNER => Ok(VaultRole::Owner),
         EDITOR => Ok(VaultRole::Editor),

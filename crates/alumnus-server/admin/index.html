@@ -27,7 +27,13 @@
       <p id="unlock-status" class="feedback" role="status"></p>
     </section>
     <section id="console" hidden>
-      <aside aria-labelledby="status-heading">
+      <aside>
+        <nav aria-label="Administration">
+          <button type="button" data-page="oidc-users" aria-controls="directory">OIDC users</button>
+          <button type="button" data-page="teams" aria-controls="directory">Teams</button>
+          <button type="button" data-page="local-users" aria-controls="local-users">Local users</button>
+          <button type="button" data-page="oidc-settings" aria-controls="oidc-settings">OpenID Connect</button>
+        </nav>
         <h2 id="status-heading">Server status</h2>
         <dl>
           <div><dt>PostgreSQL</dt><dd id="database-status"></dd></div>
@@ -35,7 +41,18 @@
         </dl>
       </aside>
       <div class="workspace">
-      <section aria-labelledby="users-heading">
+      <section id="directory" aria-labelledby="directory-heading" hidden>
+        <div class="directory-header">
+          <h1 id="directory-heading"></h1>
+          <button type="button" class="secondary" id="refresh-directory">Refresh</button>
+        </div>
+        <p id="directory-description"></p>
+        <input id="directory-search" type="search" autocomplete="off" spellcheck="false">
+        <p id="directory-status" class="feedback" role="status"></p>
+        <ul id="directory-list"></ul>
+        <button type="button" class="secondary" id="directory-more" hidden>Show more</button>
+      </section>
+      <section id="local-users" aria-labelledby="users-heading" hidden>
         <h1 id="users-heading">Local users</h1>
         <p>Create accounts that can sign in with your sync server’s HTTPS URL.</p>
         <form id="create-user">
@@ -59,8 +76,8 @@
           </div>
         </form>
       </section>
-      <section class="oidc-settings" aria-labelledby="settings-heading">
-        <h2 id="settings-heading">OpenID Connect</h2>
+      <section id="oidc-settings" aria-labelledby="settings-heading" hidden>
+        <h1 id="settings-heading">OpenID Connect</h1>
         <p>Connect an external identity provider for browser sign-in.</p>
         <form id="settings">
           <label>OpenID Connect issuer

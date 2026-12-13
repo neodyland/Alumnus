@@ -24,6 +24,7 @@ Everything starts local on SQLite and your OS credential store. When you want mu
 | --- | --- |
 | Hosts & Groups | Nested groups with inherited defaults, OS detection badges, host chaining (up to 8 jump hosts), HTTP/SOCKS5 proxies, SSH agent forwarding, tags, and import from OpenSSH config, CSV, PuTTY, SecureCRT, and MobaXterm. |
 | Sessions | GPU-rendered SSH terminal, Mosh (direct UDP), local shell, serial console, and local, remote, or dynamic port forwarding bound to saved hosts. |
+| Terminal search | Search the active screen and scrollback with `Ctrl+Shift+F` (`Cmd+F` on macOS). Toggle case sensitivity or regular expressions, move between matches with `Enter` and `Shift+Enter`, and press `Esc` to close. |
 | Dual-Pane SFTP | Local-to-remote and remote-to-remote drag-and-drop transfers, live progress with cancellation, permissions editing, and local working-copy editing with atomic-save detection and one-click upload. |
 | Keychain & Passkeys | Generate or import Ed25519, ECDSA, and RSA keys, share Identities across hosts, manage Known Hosts, and authenticate with Windows Hello or FIDO2 WebAuthn hardware keys. |
 | Snippets | Save command snippets and packages in Local, Personal, or Team Vaults, run them against target hosts, and review shared commands before execution. |
@@ -182,6 +183,8 @@ docker compose up -d
 ```
 
 Open `http://127.0.0.1:8080/` on the server (or tunnel it with `ssh -L 8080:127.0.0.1:8080 user@server`) and unlock the admin console with `ALUMNUS_ADMIN_TOKEN` to create local users, disable or re-enable accounts, or configure OpenID Connect.
+
+**OIDC users** lists accounts that have used this sync server, identified by issuer and subject. It does not query the provider's user directory. Expand a user to see their teams and roles, or open **Teams** to inspect each team's membership, including archived teams and local members. Both views are read-only. Use **Refresh** to load recent changes.
 
 Publish the API behind an HTTPS reverse proxy, keeping `/` and `/admin/*` restricted to your management network on public hosts:
 

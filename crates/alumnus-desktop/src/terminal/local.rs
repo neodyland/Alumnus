@@ -159,7 +159,7 @@ impl LocalTerminal {
     }
 
     pub(crate) fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
-        self.terminal.read(cx).focus.clone().focus(window, cx);
+        self.terminal.read(cx).preferred_focus(cx).focus(window, cx);
     }
 
     pub(crate) fn is_serial(&self) -> bool {

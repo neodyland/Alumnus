@@ -1,4 +1,3 @@
-use alumnus_client_core::ssh::compatibility::LegacyRsaHostKey;
 use gpui::{Anchor, App, Div, FontWeight, Window, div, prelude::*, px};
 use gpui_component::{
     Disableable as _,
@@ -16,7 +15,7 @@ use crate::{
 
 impl Hosts {
     pub(super) fn close_editor(&mut self, cx: &mut Context<Self>) {
-        if self.proxy_saving() {
+        if self.proxy_saving() || self.compatibility_saving(cx) {
             return;
         }
         self.hide_editor(cx);
@@ -25,7 +24,7 @@ impl Hosts {
     }
 
     pub(super) fn hide_editor(&mut self, cx: &mut Context<Self>) {
-        if self.proxy_saving() {
+        if self.proxy_saving() || self.compatibility_saving(cx) {
             return;
         }
         self.flush_editor(cx);
@@ -34,7 +33,7 @@ impl Hosts {
         if let Some(editor) = &mut self.editor {
             editor.move_group_to = None;
             editor.backspace.menu = None;
-            editor.terminal.show_theme_picker = false;
+            editor.terminal.panel = None;
             editor.connection.proxy.close();
             editor.connection.environment.close();
             editor.connection.mosh.menu = None;
@@ -67,10 +66,11 @@ impl Hosts {
         {
             return self.chain_panel(panel, editor, chain, cx);
         }
-        if editor.terminal.show_theme_picker {
-            return self.terminal_theme_panel(
+        if let Some(option) = &editor.terminal.panel {
+            return self.terminal_option_panel(
                 panel,
                 editor,
+                option,
                 !writable || self.pending || self.delete.is_some() || self.moving_storage,
                 cx,
             );
@@ -399,44 +399,8 @@ impl Hosts {
                             .child(self.text(tr!("credentials"))),
                     )
                     .child(self.profile_credentials(editor, profile, writable, window, cx))
-                    .when(editor.original.is_some(), |body| {
-                        body.child(self.ssh_compatibility_button(editor, cx))
-                    })
                     .child(self.terminal_options(editor, writable, window, cx)),
             )
-    }
-
-    fn ssh_compatibility_button(&self, editor: &Editor, cx: &Context<Self>) -> Button {
-        let setting = (|| {
-            let store = self.library_store.database.clone()?;
-            let scope = self.credential_scope(editor.library)?;
-            let (id, target) =
-                self.effective_profile_target(editor.library, editor.original.as_ref()?)?;
-            let (_, _, draft) = self.editor_profile_target(cx)?;
-            if !target.matches_endpoint(&draft.host, draft.port) {
-                return None;
-            }
-            let preference =
-                LegacyRsaHostKey::new(&scope, id, &target, editor.library.connection());
-            Some((store, target, preference))
-        })();
-        Button::new("host-ssh-compatibility")
-            .label(self.text(tr!("ssh_compatibility")))
-            .h(px(ui::FIELD_HEIGHT))
-            .disabled(setting.is_none() || self.moving_storage)
-            .on_click(cx.listener(move |hosts, _, window, cx| {
-                if let Some((store, target, preference)) = &setting {
-                    ui::ssh_compatibility::open(
-                        store.clone(),
-                        hosts.runtime.clone(),
-                        hosts.messages.clone(),
-                        preference.clone(),
-                        target,
-                        window,
-                        cx,
-                    );
-                }
-            }))
     }
 
     pub(super) fn connect_from_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {

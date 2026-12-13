@@ -748,10 +748,16 @@ impl Hosts {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.snippets.remove_pending_run(id);
         let Some(index) = self.shell.tabs.iter().position(|tab| tab.id == id) else {
             return;
         };
+        if self.shell.tabs[index]
+            .session()
+            .is_some_and(|session| session.read(cx).compatibility_saving(cx))
+        {
+            return;
+        }
+        self.snippets.remove_pending_run(id);
         if let Some(session) = self.shell.tabs.remove(index).session() {
             session.update(cx, |session, cx| {
                 session.cancel_startup_prompt(window, cx);

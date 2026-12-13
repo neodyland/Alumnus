@@ -5,6 +5,7 @@ use gpui::{
     Animation, AnimationExt as _, ClipboardItem, FontWeight, Role, Window, div, prelude::*, px,
 };
 use gpui_component::{
+    Disableable as _,
     animation::ease_out_cubic,
     button::{Button, ButtonVariants as _},
     link::Link,
@@ -66,6 +67,7 @@ impl Session {
             .offers_legacy_rsa_host_key()
             .then(|| self.legacy_rsa_host_key(active_profile, self.active_target()))
             .flatten();
+        let saving = self.compatibility_saving(cx);
         let content = div()
             .flex()
             .flex_col()
@@ -83,11 +85,14 @@ impl Session {
             )
             .child(self.failure_log_card(logs))
             .children(compatibility.map(|preference| {
+                if let Some(settings) = &self.compatibility {
+                    return settings.view();
+                }
                 Button::new("open-failed-host-ssh-compatibility")
                     .label(self.text(tr!("open_ssh_compatibility")))
                     .h(px(ui::FIELD_HEIGHT))
                     .on_click(cx.listener(move |session, _, window, cx| {
-                        ui::ssh_compatibility::open(
+                        session.compatibility = Some(ui::ssh_compatibility::editor(
                             session.store.clone(),
                             session.runtime.clone(),
                             session.messages.clone(),
@@ -95,8 +100,10 @@ impl Session {
                             session.active_target(),
                             window,
                             cx,
-                        );
+                        ));
+                        cx.notify();
                     }))
+                    .into_any_element()
             }))
             .child(
                 div()
@@ -105,10 +112,11 @@ impl Session {
                     .items_center()
                     .gap_2()
                     .mt(px(24.))
-                    .child(self.close_button(cx))
+                    .child(self.close_button(cx).disabled(saving))
                     .when(self.profile.is_some() && !self.is_key_export(), |actions| {
                         actions.child(
                             Button::new("edit-failed-host")
+                                .disabled(saving)
                                 .label(self.text(tr!("edit_failed_host")))
                                 .h(px(crate::ui::FIELD_HEIGHT))
                                 .font_weight(FontWeight::SEMIBOLD)
@@ -120,6 +128,7 @@ impl Session {
                     .child(div().flex_1())
                     .child(
                         Button::new("restart-failed-connection")
+                            .disabled(saving)
                             .label(self.text(tr!("start_connection_over")))
                             .primary()
                             .h(px(crate::ui::FIELD_HEIGHT))

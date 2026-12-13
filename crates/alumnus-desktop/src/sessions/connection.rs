@@ -94,6 +94,7 @@ pub struct Session {
     pub(super) cancellation: Option<DropGuard>,
     pub(super) task: Option<Task<()>>,
     pub(super) copy_feedback: Option<Task<()>>,
+    pub(super) compatibility: Option<crate::ui::ssh_compatibility::Editor>,
     pub(super) active: bool,
     pub(super) pending_password: Option<(String, Zeroizing<String>)>,
     pub(super) notice: Option<String>,
@@ -331,6 +332,7 @@ impl Session {
             cancellation: None,
             task: None,
             copy_feedback: None,
+            compatibility: None,
             active: true,
             pending_password: None,
             notice: None,
@@ -491,7 +493,17 @@ impl Session {
         cx.notify();
     }
 
+    pub(crate) fn compatibility_saving(&self, cx: &gpui::App) -> bool {
+        self.compatibility
+            .as_ref()
+            .is_some_and(|settings| settings.saving(cx))
+    }
+
     pub(super) fn connect(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.compatibility_saving(cx) {
+            return;
+        }
+        self.compatibility = None;
         if !self.prepare_team_credentials(window, cx) {
             self.connect_ready(window, cx);
         }

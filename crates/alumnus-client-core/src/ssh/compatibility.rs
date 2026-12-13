@@ -32,6 +32,10 @@ impl LegacyRsaHostKey {
         }
     }
 
+    pub fn preference_id(&self) -> &str {
+        &self.id
+    }
+
     pub(super) fn matches_target(&self, target: &Target) -> bool {
         target.matches_endpoint(&self.host, self.port)
     }

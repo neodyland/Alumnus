@@ -126,7 +126,7 @@ impl Hosts {
                             self.text(tr!("toggle_host_details")),
                         )
                         .ghost()
-                        .disabled(self.moving_storage)
+                        .disabled(self.moving_storage || self.compatibility_saving(cx))
                         .on_click(cx.listener(|this, _, window, cx| {
                             if this.show_details {
                                 this.hide_editor(cx);

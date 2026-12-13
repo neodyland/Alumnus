@@ -1,59 +1,84 @@
-use std::rc::Rc;
+use std::{collections::HashMap, rc::Rc};
 
 use alumnus_client_core::{
     ssh::{Target, compatibility::LegacyRsaHostKey},
     store::Store,
 };
-use gpui::{App, Window, div, prelude::*, px};
-use gpui_component::{Disableable as _, WindowExt as _, switch::Switch};
+use gpui::{
+    AnyElement, App, Entity, Global, Subscription, WeakEntity, Window, div, prelude::*, px,
+};
+use gpui_component::{
+    Disableable as _, WindowExt as _, button::Button, notification::Notification, switch::Switch,
+    tooltip::Tooltip,
+};
 use mf2::native::NativeI18n;
 use tokio::runtime::Handle;
 
-use super::{
-    ERROR, MUTED,
-    confirmation_dialog::{dialog_frame, dialog_heading},
-};
+use super::{ERROR, MUTED, TEXT_SM};
 use crate::tr;
 
-pub(crate) fn open(
+#[derive(Default)]
+struct OpenSettings(HashMap<String, WeakEntity<Setting>>);
+
+impl Global for OpenSettings {}
+
+pub(crate) struct Editor {
+    setting: Entity<Setting>,
+    _observation: Subscription,
+}
+
+impl Editor {
+    pub(crate) fn saving(&self, cx: &App) -> bool {
+        let setting = self.setting.read(cx);
+        setting.allowed.is_some() && setting.busy
+    }
+
+    pub(crate) fn view(&self) -> AnyElement {
+        self.setting.clone().into_any_element()
+    }
+}
+
+pub(crate) fn editor<T: 'static>(
     store: Store,
     runtime: Handle,
     messages: Rc<NativeI18n>,
     preference: LegacyRsaHostKey,
     target: &Target,
-    window: &mut Window,
-    cx: &mut App,
-) {
-    if window.has_active_dialog(cx) {
-        return;
-    }
-    let endpoint = alumnus_sync_protocol::host_port(&target.host, target.port);
-    let editor = cx.new(|cx| {
-        let mut editor = Editor {
+    window: &Window,
+    cx: &mut Context<T>,
+) -> Editor {
+    let settings = &mut cx.default_global::<OpenSettings>().0;
+    settings.retain(|_, weak| weak.upgrade().is_some());
+    let setting = if let Some(existing) = settings
+        .get(preference.preference_id())
+        .and_then(WeakEntity::upgrade)
+    {
+        existing
+    } else {
+        let id = preference.preference_id().to_owned();
+        let setting = cx.new(|_| Setting {
             store,
             runtime,
             messages,
             preference,
-            endpoint,
+            endpoint: alumnus_sync_protocol::host_port(&target.host, target.port),
             allowed: None,
             busy: false,
             error: None,
-        };
-        editor.request(None, cx);
-        editor
-    });
-    window.open_dialog(cx, move |dialog, window, _| {
-        let cancel = editor.clone();
-        let editor = editor.clone();
-        dialog_frame(dialog)
-            .w((window.viewport_size().width - px(40.)).min(px(500.)))
-            .on_ok(|_, _, _| false)
-            .on_cancel(move |_, _, cx| !cancel.read(cx).saving())
-            .content(move |content, _, _| content.gap_0().child(editor.clone()))
-    });
+        });
+        cx.default_global::<OpenSettings>()
+            .0
+            .insert(id, setting.downgrade());
+        setting.update(cx, |setting, cx| setting.request(None, window, cx));
+        setting
+    };
+    Editor {
+        _observation: cx.observe(&setting, |_, _, cx| cx.notify()),
+        setting,
+    }
 }
 
-struct Editor {
+struct Setting {
     store: Store,
     runtime: Handle,
     messages: Rc<NativeI18n>,
@@ -64,12 +89,8 @@ struct Editor {
     error: Option<String>,
 }
 
-impl Editor {
-    fn saving(&self) -> bool {
-        self.allowed.is_some() && self.busy
-    }
-
-    fn request(&mut self, allowed: Option<bool>, cx: &mut Context<Self>) {
+impl Setting {
+    fn request(&mut self, allowed: Option<bool>, window: &Window, cx: &mut Context<Self>) {
         self.busy = true;
         self.error = None;
         let store = self.store.clone();
@@ -82,20 +103,34 @@ impl Editor {
                 preference.is_allowed(&store).await
             }
         });
-        cx.spawn(async move |editor, cx| {
+        // A tab or inspector can disappear before the database finishes the write.
+        let setting = cx.entity();
+        cx.spawn_in(window, async move |_, cx| {
             let result = job.await;
-            let _ = editor.update(cx, |editor, cx| {
+            let _ = setting.update_in(cx, |editor, window, cx| {
                 editor.busy = false;
-                if let Ok(Ok(allowed)) = result {
-                    editor.allowed = Some(allowed);
+                if let Ok(Ok(value)) = result {
+                    editor.allowed = Some(value);
+                    if allowed.is_some() {
+                        window.remove_notification1::<Setting>(
+                            editor.preference.preference_id().to_owned(),
+                            cx,
+                        );
+                    }
+                } else if allowed.is_some() {
+                    window.push_notification(
+                        Notification::error(
+                            editor
+                                .messages
+                                .format(&tr!("ssh_compatibility_save_failed")),
+                        )
+                        .id1::<Setting>(editor.preference.preference_id().to_owned())
+                        .title(editor.endpoint.clone())
+                        .autohide(false),
+                        cx,
+                    );
                 } else {
-                    editor.error = Some(if allowed.is_some() {
-                        editor
-                            .messages
-                            .format(&tr!("ssh_compatibility_save_failed"))
-                    } else {
-                        editor.messages.format(&tr!("ssh_settings_load_failed"))
-                    });
+                    editor.error = Some(editor.messages.format(&tr!("ssh_settings_load_failed")));
                 }
                 cx.notify();
             });
@@ -105,54 +140,56 @@ impl Editor {
     }
 }
 
-impl Render for Editor {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+impl Render for Setting {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let label = self.messages.format(&tr!("ssh_allow_legacy_rsa_host_key"));
-        div()
-            .child(dialog_heading(
-                self.messages.format(&tr!("ssh_compatibility")),
-                self.messages.format(&tr!("close")),
-                None,
-                self.saving(),
-                window,
-            ))
+        let endpoint = self.endpoint.clone();
+        super::section_surface()
+            .child(
+                div()
+                    .id("ssh-compatibility-endpoint")
+                    .whitespace_normal()
+                    .tooltip(move |window, cx| Tooltip::new(endpoint.clone()).build(window, cx))
+                    .text_size(px(TEXT_SM))
+                    .text_color(MUTED.rgb())
+                    .child(self.endpoint.clone()),
+            )
             .child(
                 div()
                     .flex()
-                    .flex_col()
+                    .items_center()
                     .gap_3()
-                    .p_5()
-                    .child(self.endpoint.clone())
+                    .child(div().flex_1().min_w_0().child(label.clone()))
                     .child(
-                        div().text_color(MUTED.rgb()).child(
-                            self.messages
-                                .format(&tr!("ssh_legacy_rsa_host_key_description")),
-                        ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_3()
-                            .child(label.clone())
-                            .child(
-                                Switch::new("ssh-allow-legacy-rsa-host-key")
-                                    .accessibility_label(label)
-                                    .checked(self.allowed.unwrap_or_default())
-                                    .disabled(self.busy || self.allowed.is_none())
-                                    .on_change(cx.listener(|this, &enabled: &bool, _, cx| {
-                                        if !this.busy && this.allowed.is_some() {
-                                            this.request(Some(enabled), cx);
-                                        }
-                                    })),
-                            ),
-                    )
-                    .children(
-                        self.error
-                            .as_ref()
-                            .map(|error| div().text_color(ERROR.rgb()).child(error.clone())),
+                        Switch::new("ssh-allow-legacy-rsa-host-key")
+                            .accessibility_label(label)
+                            .checked(self.allowed.unwrap_or_default())
+                            .disabled(self.busy || self.allowed.is_none())
+                            .on_change(cx.listener(|this, &enabled: &bool, window, cx| {
+                                if !this.busy && this.allowed.is_some() {
+                                    this.request(Some(enabled), window, cx);
+                                }
+                            })),
                     ),
             )
+            .child(
+                div().text_size(px(TEXT_SM)).text_color(MUTED.rgb()).child(
+                    self.messages
+                        .format(&tr!("ssh_legacy_rsa_host_key_description")),
+                ),
+            )
+            .when_some(self.error.clone(), |panel, error| {
+                panel
+                    .child(div().text_color(ERROR.rgb()).child(error))
+                    .when(self.allowed.is_none(), |panel| {
+                        panel.child(
+                            Button::new("retry-ssh-compatibility")
+                                .label(self.messages.format(&tr!("retry")))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.request(None, window, cx)
+                                })),
+                        )
+                    })
+            })
     }
 }

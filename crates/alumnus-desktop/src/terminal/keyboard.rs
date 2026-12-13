@@ -1,5 +1,5 @@
 use alacritty_terminal::vte::{Params, Parser, Perform};
-use gpui::{Keystroke, Modifiers};
+use gpui::{KeyDownEvent, Keystroke, Modifiers};
 
 use super::keys::{functional_key, modifier_number};
 
@@ -101,7 +101,7 @@ pub(super) struct Keyboard {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Action {
+enum Action {
     Press,
     Repeat,
     Release,
@@ -198,7 +198,20 @@ impl Keyboard {
         result
     }
 
-    pub(super) fn encode(&mut self, key: &Keystroke, action: Action, caps: bool) -> Option<String> {
+    pub(super) fn encode_down(&mut self, event: &KeyDownEvent, caps: bool) -> Option<String> {
+        // Only a negotiated Kitty sequence can take precedence over platform text input.
+        if event.prefer_character_input && self.modes.flags() == 0 {
+            return None;
+        }
+        let action = if event.is_held {
+            Action::Repeat
+        } else {
+            Action::Press
+        };
+        self.encode(&event.keystroke, action, caps)
+    }
+
+    fn encode(&mut self, key: &Keystroke, action: Action, caps: bool) -> Option<String> {
         let flags = self.modes.flags();
         let symbol = key.key.as_str();
         let mods = key.modifiers;
@@ -437,6 +450,34 @@ mod tests {
             assert_eq!(kb.encode(&key, Action::Press, false).as_deref(), bytes);
             assert!(kb.encode(&key, Action::Release, false).is_none());
         }
+    }
+
+    #[test]
+    fn preferred_character_input_yields_to_kitty_only_for_encoded_keys() {
+        let mut kb = Keyboard::default();
+        let mut event = KeyDownEvent {
+            keystroke: Keystroke::parse("shift-a").unwrap(),
+            is_held: false,
+            prefer_character_input: true,
+        };
+        event.keystroke.key_char = Some("A".into());
+        assert!(kb.encode_down(&event, false).is_none());
+        output(&mut kb, b"\x1b[>4;2m\x1b[>3u");
+        assert!(kb.encode_down(&event, false).is_none());
+        output(&mut kb, b"\x1b[>31u");
+        assert_eq!(kb.encode_down(&event, false).unwrap(), "\x1b[97:65;2;65u");
+        kb.remember_press(&event.keystroke);
+        event.is_held = true;
+        assert_eq!(kb.encode_down(&event, false).unwrap(), "\x1b[97:65;2:2;65u");
+        kb.remember_press(&event.keystroke);
+        assert_eq!(
+            kb.release(&event.keystroke, false).unwrap(),
+            "\x1b[97:65;2:3u"
+        );
+        assert!(kb.release(&event.keystroke, false).is_none());
+        output(&mut kb, b"\x1b[<2u");
+        event.is_held = false;
+        assert!(kb.encode_down(&event, false).is_none());
     }
 
     #[test]

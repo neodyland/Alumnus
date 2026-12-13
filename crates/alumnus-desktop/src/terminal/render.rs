@@ -21,7 +21,6 @@ use super::{
     appearance::{TerminalAppearance, TerminalColors},
     emulator::*,
     highlighting::{self, HighlightKind},
-    keyboard::Action,
 };
 use crate::shortcuts::{CopyTerminal, PasteTerminal};
 
@@ -240,21 +239,13 @@ impl Render for Terminal {
                 terminal.paste(window, cx);
             }))
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
-                let action = if event.is_held {
-                    Action::Repeat
-                } else {
-                    Action::Press
-                };
-                if this.focus.is_focused(window)
-                    && !event.prefer_character_input
-                    && this.key(&event.keystroke, action, window.capslock().on, cx)
-                {
+                if this.focus.is_focused(window) && this.key_down(event, window.capslock().on, cx) {
                     cx.stop_propagation();
                 }
             }))
             .on_key_up(cx.listener(|this, event: &gpui::KeyUpEvent, window, cx| {
                 if this.focus.is_focused(window)
-                    && this.key(&event.keystroke, Action::Release, window.capslock().on, cx)
+                    && this.key_up(&event.keystroke, window.capslock().on, cx)
                 {
                     cx.stop_propagation();
                 }

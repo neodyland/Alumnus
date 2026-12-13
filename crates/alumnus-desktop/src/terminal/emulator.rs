@@ -25,7 +25,7 @@ use tokio::sync::{mpsc, oneshot};
 use super::{
     appearance::TerminalAppearance,
     encoding::TerminalCodec,
-    keyboard::{Action, Keyboard},
+    keyboard::Keyboard,
     keys::encode_key,
     mouse::Mouse,
     render::{index_color, rgb_channels},
@@ -590,15 +590,26 @@ impl Terminal {
         }
     }
 
-    pub(super) fn key(
+    pub(super) fn key_up(&mut self, key: &Keystroke, caps: bool, cx: &mut Context<Self>) -> bool {
+        if self.connected
+            && let Some(text) = self.keyboard.release(key, caps)
+        {
+            self.queue_input(Command::Input(text.into_bytes()), cx);
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn key_down(
         &mut self,
-        key: &Keystroke,
-        action: Action,
+        event: &gpui::KeyDownEvent,
         caps: bool,
         cx: &mut Context<Self>,
     ) -> bool {
+        let key = &event.keystroke;
         let modifiers = key.modifiers;
-        if modifiers.shift
+        if !event.prefer_character_input
+            && modifiers.shift
             && !modifiers.control
             && !modifiers.alt
             && !self.term.mode().contains(TermMode::ALT_SCREEN)
@@ -609,9 +620,6 @@ impl Terminal {
                 _ => None,
             };
             if let Some(scroll) = scroll {
-                if action == Action::Release {
-                    return true;
-                }
                 self.term.scroll_display(scroll);
                 cx.notify();
                 return true;
@@ -620,14 +628,10 @@ impl Terminal {
         if !self.marked.is_empty() || !self.connected {
             return false;
         }
-        if action == Action::Release {
-            if let Some(text) = self.keyboard.release(key, caps) {
-                self.queue_input(Command::Input(text.into_bytes()), cx);
-                return true;
-            }
+        let encoded = self.keyboard.encode_down(event, caps);
+        if event.prefer_character_input && encoded.is_none() {
             return false;
         }
-        let encoded = self.keyboard.encode(key, action, caps);
         let enhanced = encoded.is_some();
         if let Some(text) = encoded.or_else(|| encode_key(key, *self.term.mode(), self.backspace)) {
             let symbol = key.key.as_str();

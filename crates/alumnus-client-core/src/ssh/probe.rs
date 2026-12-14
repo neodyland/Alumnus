@@ -6,6 +6,8 @@ use super::{Error, RemotePlatform, proxy};
 pub enum Outcome {
     Reached(Option<RemotePlatform>),
     Unreachable,
+    /// A jump host on the route was unreachable, so the destination itself was never tried.
+    JumpHostUnreachable,
     NeedsSignIn,
     NeedsVerification,
     Failed,
@@ -22,6 +24,14 @@ impl Outcome {
                 Self::NeedsSignIn
             }
             _ => Self::Failed,
+        }
+    }
+
+    /// This outcome for a probe that stopped while connecting through a jump host.
+    pub fn on_jump_host(self) -> Self {
+        match self {
+            Self::Unreachable => Self::JumpHostUnreachable,
+            outcome => outcome,
         }
     }
 }
@@ -134,5 +144,27 @@ mod tests {
         for (error, expected) in cases {
             assert_eq!(Outcome::from_error(&error), expected, "{error:?}");
         }
+    }
+
+    #[test]
+    fn only_an_unreachable_jump_host_changes_the_outcome() {
+        let outcomes = [
+            Outcome::Unreachable,
+            Outcome::NeedsSignIn,
+            Outcome::NeedsVerification,
+            Outcome::Failed,
+            Outcome::Reached(None),
+        ]
+        .map(Outcome::on_jump_host);
+        assert_eq!(
+            outcomes,
+            [
+                Outcome::JumpHostUnreachable,
+                Outcome::NeedsSignIn,
+                Outcome::NeedsVerification,
+                Outcome::Failed,
+                Outcome::Reached(None),
+            ]
+        );
     }
 }

@@ -106,11 +106,24 @@ impl Session {
             return Some(Outcome::Reached(*platform));
         }
         match &self.phase {
-            Phase::Closed(Err(error)) => Some(Outcome::from_error(error)),
+            Phase::Closed(Err(error)) => Some(self.probe_route_outcome(Outcome::from_error(error))),
             Phase::Closed(Ok(_)) => Some(Outcome::Failed),
             Phase::Username(_) | Phase::Credential(_) => Some(Outcome::NeedsSignIn),
             Phase::Choose(_) if self.auth_work.is_none() => Some(Outcome::NeedsSignIn),
             _ => None,
+        }
+    }
+
+    /// The outcome of a probe that ran out of time.
+    pub(crate) fn probe_timeout_outcome(&self) -> ssh::probe::Outcome {
+        self.probe_route_outcome(ssh::probe::Outcome::Unreachable)
+    }
+
+    fn probe_route_outcome(&self, outcome: ssh::probe::Outcome) -> ssh::probe::Outcome {
+        if self.active_hop < self.jumps.len() {
+            outcome.on_jump_host()
+        } else {
+            outcome
         }
     }
 

@@ -53,9 +53,12 @@ impl ProbeHost {
     fn group(&self) -> Option<Group> {
         match self.status {
             Status::Done(Outcome::Unreachable) => Some(Group::Unreachable),
-            Status::Done(Outcome::NeedsSignIn | Outcome::NeedsVerification | Outcome::Failed) => {
-                Some(Group::Attention)
-            }
+            Status::Done(
+                Outcome::JumpHostUnreachable
+                | Outcome::NeedsSignIn
+                | Outcome::NeedsVerification
+                | Outcome::Failed,
+            ) => Some(Group::Attention),
             _ => None,
         }
     }
@@ -202,6 +205,7 @@ mod tests {
             Outcome::Failed,
             Outcome::Reached(None),
             Outcome::Unreachable,
+            Outcome::JumpHostUnreachable,
         ]);
         assert!(run.is_finished());
         assert_eq!(run.detected(), 1);
@@ -220,6 +224,7 @@ mod tests {
                 (Some(Group::Attention), false),
                 (None, false),
                 (Some(Group::Unreachable), true),
+                (Some(Group::Attention), false),
             ]
         );
         assert_eq!(run.checked(), 2);

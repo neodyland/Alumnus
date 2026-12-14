@@ -1200,6 +1200,7 @@ probe_waiting = Waiting
 probe_running = Probing…
 probe_reached_unknown = Connected, OS unknown
 probe_unreachable = Unreachable
+probe_jump_host_unreachable = Jump host unreachable
 probe_needs_sign_in = Needs sign-in
 probe_needs_verification = Needs host key verification
 probe_failed = Failed
@@ -1214,7 +1215,7 @@ probe_detected_summary =
 probe_unreachable_heading = Unreachable
 probe_unreachable_detail = The name did not resolve, or the connection was refused or timed out.
 probe_attention_heading = Needs attention
-probe_attention_detail = These hosts need sign-in or host key verification, or failed for another reason.
+probe_attention_detail = These hosts need sign-in or host key verification, could not be reached through their jump host, or failed for another reason.
 probe_nothing_to_delete = No hosts need attention.
 probe_delete =
   .input {$count :integer}

@@ -143,10 +143,14 @@ impl ProbeDialog {
             }
         });
         let clock = cx.background_executor().clone();
+        let timed_out = session.downgrade();
         let timeout = cx.spawn_in(window, async move |dialog, cx| {
             clock.timer(HOST_TIMEOUT).await;
             let _ = dialog.update_in(cx, |dialog, window, cx| {
-                dialog.finish(index, Outcome::Unreachable, window, cx);
+                let outcome = timed_out
+                    .read_with(cx, |session, _| session.probe_timeout_outcome())
+                    .unwrap_or(Outcome::Unreachable);
+                dialog.finish(index, outcome, window, cx);
             });
         });
         self.probes.insert(
@@ -245,6 +249,9 @@ impl ProbeDialog {
             }
             Status::Done(Outcome::Reached(None)) => self.text(tr!("probe_reached_unknown")),
             Status::Done(Outcome::Unreachable) => self.text(tr!("probe_unreachable")),
+            Status::Done(Outcome::JumpHostUnreachable) => {
+                self.text(tr!("probe_jump_host_unreachable"))
+            }
             Status::Done(Outcome::NeedsSignIn) => self.text(tr!("probe_needs_sign_in")),
             Status::Done(Outcome::NeedsVerification) => self.text(tr!("probe_needs_verification")),
             Status::Done(Outcome::Failed) => self.text(tr!("probe_failed")),

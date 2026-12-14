@@ -192,6 +192,7 @@ pub enum TerminalTheme {
     Graphite,
     Midnight,
     Forest,
+    Hacker,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]

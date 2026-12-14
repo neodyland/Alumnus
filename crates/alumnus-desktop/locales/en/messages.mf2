@@ -975,6 +975,7 @@ theme_light = Alumnus Light
 theme_graphite = Graphite
 theme_midnight = Midnight
 theme_forest = Forest
+theme_hacker = Hacker
 settings = Settings
 settings_general = General
 settings_shortcuts = Shortcuts

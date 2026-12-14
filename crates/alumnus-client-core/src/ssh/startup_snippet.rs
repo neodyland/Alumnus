@@ -4,7 +4,7 @@ use crate::credentials;
 
 use super::Target;
 
-const STARTUP_SNIPPET_APPROVAL: &str = "Alumnus SSH startup snippet";
+pub(crate) const STARTUP_SNIPPET_APPROVAL: &str = "Alumnus SSH startup snippet";
 
 #[derive(Clone)]
 pub struct Approval {

@@ -159,17 +159,24 @@ pub(crate) enum SshSecret {
 }
 
 impl SshSecret {
-    pub(crate) fn remove(category: i64, id: &str) -> keyring::Result<()> {
-        match category {
-            0 => forget(PROFILE_CREDENTIALS, id),
-            1 => forget(SSH_PASSWORD, id),
-            2 => crate::ssh::agent_forwarding::set_enabled(id, false),
-            3 => crate::ssh::startup_snippet::forget(id),
-            _ => Err(keyring::Error::Invalid(
-                "category".into(),
-                "Invalid SSH secret category".into(),
-            )),
-        }
+    pub(crate) fn remove(
+        secrets: &dyn SecretStore,
+        category: i64,
+        id: &str,
+    ) -> keyring::Result<()> {
+        let category = match category {
+            0 => PROFILE_CREDENTIALS,
+            1 => SSH_PASSWORD,
+            2 => crate::ssh::agent_forwarding::PREFERENCE,
+            3 => crate::ssh::startup_snippet::STARTUP_SNIPPET_APPROVAL,
+            _ => {
+                return Err(keyring::Error::Invalid(
+                    "category".into(),
+                    "Invalid SSH secret category".into(),
+                ));
+            }
+        };
+        secrets.remove(category, id)
     }
 }
 

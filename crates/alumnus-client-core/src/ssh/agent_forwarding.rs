@@ -26,7 +26,7 @@ use crate::{credentials, store::canonical_host};
 
 use super::{AgentForwardingIssue, Error, Event, HostVerifier, Target, channel_reply};
 
-const PREFERENCE: &str = "Alumnus SSH agent forwarding";
+pub(crate) const PREFERENCE: &str = "Alumnus SSH agent forwarding";
 const ENABLED: &str = "enabled";
 const MAX_FRAME_SIZE: usize = 256 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);

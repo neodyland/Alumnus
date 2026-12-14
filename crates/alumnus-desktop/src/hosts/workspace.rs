@@ -219,6 +219,7 @@ impl Hosts {
         ];
         let load = runtime.spawn(async move {
             let store = Store::open(&database).await?;
+            alumnus_client_core::credentials::use_local_secrets(&store);
             let records = store.local_documents().await?;
             let settings = store.cloud_preferences().await?;
             let history = store.shell_history().await?;

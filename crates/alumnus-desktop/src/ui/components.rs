@@ -23,6 +23,7 @@ pub const FIELD_HEIGHT: f32 = 36.;
 pub const FIELD_INSET: f32 = 10.;
 pub const FIELD_ICON_GAP: f32 = 6.;
 pub const BUTTON_HEIGHT: f32 = 30.;
+pub const TAB_BAR_HEIGHT: f32 = 50.;
 pub const TOOLBAR_HEIGHT: f32 = 58.;
 pub const CONTROL_RADIUS: f32 = 9.;
 pub const SECTION_RADIUS: f32 = 12.;

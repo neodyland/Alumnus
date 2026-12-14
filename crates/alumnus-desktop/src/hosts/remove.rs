@@ -1,4 +1,4 @@
-use std::{rc::Rc, sync::Arc};
+use std::{collections::HashSet, rc::Rc, sync::Arc};
 
 use alumnus_client_core::credentials::{RecordRemoval, RemovalOutcome};
 use alumnus_sync_protocol::EntityKind;
@@ -40,19 +40,7 @@ impl RemoveRequest {
     }
 
     fn can_confirm(&self, hosts: &Hosts) -> bool {
-        hosts.delete == Some(self.target)
-            && !hosts.pending
-            && !hosts.proxy_saving()
-            && !hosts.autosave.busy()
-            && !hosts.credential_writes.busy()
-            && !hosts.cloud.signing_in()
-            && hosts.library_store.database.is_some()
-            && hosts.cloud.can_write(self.library)
-            && (self.library == Library::Local
-                || self
-                    .replica
-                    .as_ref()
-                    .is_some_and(|replica| hosts.cloud.is_current(self.library, replica)))
+        hosts.delete == Some(self.target) && hosts.can_remove(self.library, self.replica.as_ref())
     }
 
     fn preview(&self, hosts: &Hosts) -> RemovePreview {
@@ -141,7 +129,52 @@ impl RemoveRequest {
     }
 }
 
+type RemovalFinished =
+    Box<dyn FnOnce(&mut Hosts, Option<HashSet<EntityKey>>, &mut Window, &mut Context<Hosts>)>;
+
 impl Hosts {
+    fn can_remove(&self, library: Library, replica: Option<&Arc<Replica>>) -> bool {
+        !self.pending
+            && !self.proxy_saving()
+            && !self.autosave.busy()
+            && !self.credential_writes.busy()
+            && !self.cloud.signing_in()
+            && self.library_store.database.is_some()
+            && self.cloud.can_write(library)
+            && (library == Library::Local
+                || replica.is_some_and(|replica| self.cloud.is_current(library, replica)))
+    }
+
+    /// For callers that already confirmed the removal. `finished` receives `None` when it failed.
+    pub(super) fn remove_hosts(
+        &mut self,
+        library: Library,
+        ids: &HashSet<Uuid>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        finished: RemovalFinished,
+    ) -> bool {
+        let replica = self.cloud.replica(library).cloned();
+        if self.delete.is_some() || !self.can_remove(library, replica.as_ref()) {
+            return false;
+        }
+        let records: Vec<_> = self
+            .library_documents(library)
+            .iter()
+            .filter(|document| matches!(document, Document::Profile { id, .. } if ids.contains(id)))
+            .cloned()
+            .collect();
+        !records.is_empty()
+            && self.execute_removal(
+                library,
+                RecordRemoval::Selection(records),
+                replica,
+                window,
+                cx,
+                finished,
+            )
+    }
+
     pub(super) fn request_delete(
         &mut self,
         library: Library,
@@ -220,15 +253,32 @@ impl Hosts {
         if !request.can_confirm(self) {
             return false;
         }
-        let Some(store) = self.library_store.database.clone() else {
-            return false;
-        };
         let records = request.displayed_record(self).map_or_else(
             || request.records.clone(),
             |record| RecordRemoval::Single(Box::new(record.clone())),
         );
-        let library = request.library;
-        let replica = request.replica.clone();
+        self.execute_removal(
+            request.library,
+            records,
+            request.replica.clone(),
+            window,
+            cx,
+            Box::new(|_, _, _, _| {}),
+        )
+    }
+
+    fn execute_removal(
+        &mut self,
+        library: Library,
+        records: RecordRemoval,
+        replica: Option<Arc<Replica>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        finished: RemovalFinished,
+    ) -> bool {
+        let Some(store) = self.library_store.database.clone() else {
+            return false;
+        };
         let batch = matches!(records, RecordRemoval::Selection(_));
         let scope = self.credential_scope(library);
         let linked_logins = records
@@ -264,7 +314,7 @@ impl Hosts {
             let _ = session.update_in(cx, |hosts, window, cx| {
                 hosts.pending = false;
                 hosts.removing_records = false;
-                match result {
+                let removed = match result {
                     Ok(Ok(RemovalOutcome {
                         documents,
                         issues,
@@ -284,7 +334,7 @@ impl Hosts {
                                     id: host.id,
                                 })
                         });
-                        for key in removed {
+                        for key in removed.iter().copied() {
                             hosts.snippet_removed(library, key);
                             hosts.forwarding_removed(library, key, cx);
                             hosts.close_removed_editor(library, key, window, cx);
@@ -295,6 +345,7 @@ impl Hosts {
                         if !credentials_cleaned {
                             hosts.error = Some(hosts.text(tr!("host_credentials_remove_failed")));
                         }
+                        Some(removed)
                     }
                     Ok(Err(error)) if error.is_conflict() => {
                         hosts.error = Some(if batch {
@@ -303,13 +354,16 @@ impl Hosts {
                             hosts.text(tr!("conflicts"))
                         });
                         hosts.cancel_deferred_close();
+                        None
                     }
                     _ => {
                         hosts.error = Some(hosts.text(tr!("delete_failed")));
                         hosts.cancel_deferred_close();
+                        None
                     }
-                }
+                };
                 hosts.finish_library_write(library != Library::Local, cx);
+                finished(hosts, removed, window, cx);
             });
         })
         .detach();

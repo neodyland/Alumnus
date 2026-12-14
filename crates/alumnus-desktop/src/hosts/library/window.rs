@@ -164,7 +164,7 @@ impl Hosts {
                 .flex()
                 .items_center()
                 .flex_shrink_0()
-                .h(px(50.))
+                .h(px(ui::TAB_BAR_HEIGHT))
                 .pl(px(9.))
                 .bg(CHROME.rgb())
                 .border_b_1()
@@ -214,7 +214,7 @@ impl Hosts {
         } else {
             let weak = cx.entity().downgrade();
             TitleBar::new()
-                .h(px(50.))
+                .h(px(ui::TAB_BAR_HEIGHT))
                 .bg(CHROME.rgb())
                 .pl(px(if cfg!(target_os = "macos") { 80. } else { 9. }))
                 .on_close_window(move |_, window, cx| {
@@ -386,9 +386,10 @@ impl Render for Hosts {
             };
         let terminal_tools = self.terminal_tools_panel(window, cx);
         let snippet_tools_open = terminal_tools.is_some()
-            && self
-                .active_tab()
-                .is_some_and(|tab| tab.terminal_panel.auxiliary_open(window));
+            && self.active_tab().is_some_and(|tab| {
+                tab.terminal_panel
+                    .auxiliary_open(self.terminal_panel_open(window))
+            });
         let tab = self.active_tab();
         let no_tab = tab.is_none();
         let body = match (tab.map(|tab| &tab.pane), self.shell.workspace) {

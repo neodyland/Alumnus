@@ -25,20 +25,14 @@ use crate::{
 
 #[derive(Default)]
 pub(in crate::hosts) struct TerminalPanel {
-    visible: Option<bool>,
     tool: Option<TerminalTools>,
     motion: PanelMotion,
     copy_feedback: Option<Task<()>>,
 }
 
 impl TerminalPanel {
-    fn is_open(&self, window: &Window) -> bool {
-        self.visible
-            .unwrap_or(window.viewport_size().width >= px(960.))
-    }
-
-    pub(in crate::hosts) fn auxiliary_open(&self, window: &Window) -> bool {
-        self.tool.is_some() && self.is_open(window)
+    pub(in crate::hosts) fn auxiliary_open(&self, open: bool) -> bool {
+        self.tool.is_some() && open
     }
 }
 
@@ -46,6 +40,9 @@ pub(super) struct SnippetRail {
     search: Entity<InputState>,
     search_open: bool,
     scroll: ScrollHandle,
+    /// Whether the terminal panel is open, shared by every tab. Until the user toggles it, it
+    /// follows the window width.
+    panel_visible: Option<bool>,
     expanded: HashSet<(Library, Uuid)>,
     collapsed_in_search: HashSet<(Library, Uuid)>,
     _search_updates: Subscription,
@@ -66,10 +63,16 @@ impl SnippetRail {
             search,
             search_open: false,
             scroll: ScrollHandle::new(),
+            panel_visible: None,
             expanded: HashSet::new(),
             collapsed_in_search: HashSet::new(),
             _search_updates,
         }
+    }
+
+    fn panel_open(&self, window: &Window) -> bool {
+        self.panel_visible
+            .unwrap_or(window.viewport_size().width >= px(960.))
     }
 
     pub(super) fn forget_package(&mut self, key: (Library, Uuid)) {
@@ -98,6 +101,10 @@ impl SnippetRail {
 }
 
 impl Hosts {
+    pub(in crate::hosts) fn terminal_panel_open(&self, window: &Window) -> bool {
+        self.snippets.rail.panel_open(window)
+    }
+
     pub(in crate::hosts) fn terminal_panel_toggle_button(&self, cx: &Context<Self>) -> Button {
         ui::icon_button(
             "toggle-terminal-panel",
@@ -113,11 +120,11 @@ impl Hosts {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(tab) = self
+        if self
             .active_tab()
-            .filter(|tab| tab.panel_terminal(cx).is_some())
+            .is_some_and(|tab| tab.panel_terminal(cx).is_some())
         {
-            self.set_terminal_panel_open(!tab.terminal_panel.is_open(window), window, cx);
+            self.set_terminal_panel_open(!self.snippets.rail.panel_open(window), window, cx);
         }
     }
 
@@ -158,8 +165,8 @@ impl Hosts {
         let terminal = tab.panel_terminal(cx)?;
         let tab_id = tab.id;
         let session = tab.session().cloned();
+        let open = self.snippets.rail.panel_open(window);
         let panel = self.active_terminal_panel()?;
-        let open = panel.is_open(window);
         let tool = panel.tool;
         let copied = panel.copy_feedback.is_some();
         let offset = panel.motion.offset(open, window, cx)?;
@@ -303,9 +310,7 @@ impl Hosts {
     }
 
     fn set_terminal_panel_open(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(panel) = self.active_terminal_panel() {
-            panel.visible = Some(open);
-        }
+        self.snippets.rail.panel_visible = Some(open);
         if !open && let Some(terminal) = self.active_tab().and_then(|tab| tab.panel_terminal(cx)) {
             terminal.read(cx).focus.clone().focus(window, cx);
         }

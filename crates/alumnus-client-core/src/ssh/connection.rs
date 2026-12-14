@@ -45,6 +45,7 @@ impl Sessions {
                 sftp: false,
                 forwarding: None,
                 key_export: None,
+                probe: false,
             },
         )
     }
@@ -387,6 +388,14 @@ pub(super) async fn run(
             return Ok(mosh::Bootstrap::ShellExited(None));
         }
         let session = sessions.last().expect("the route includes the destination");
+        if pty.probe {
+            let platform = platform::detect(session).await.or(hint);
+            if let Some(platform) = platform {
+                store.remember_platform(&target.host, target.port, platform);
+            }
+            deliver(events, Event::Probed { platform }).await?;
+            return Ok(mosh::Bootstrap::ShellExited(None));
+        }
         let mut channel = session.channel_open_session().await?;
         if let Some(export) = pty.key_export {
             deliver(events, Event::KeyExportStarted).await?;

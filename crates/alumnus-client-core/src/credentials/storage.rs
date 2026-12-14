@@ -46,6 +46,44 @@ impl ProfileCredentials {
             .await
     }
 
+    /// Makes `key` the profile's sign-in key and keeps the rest of its saved credentials.
+    pub async fn save_key_for_connection(
+        store: &crate::store::Store,
+        connection: Option<Uuid>,
+        id: String,
+        key: Uuid,
+        host_fingerprint: Option<String>,
+    ) -> Result<(), crate::store::StoreError> {
+        store
+            .write_ssh_secret(
+                connection,
+                crate::credentials::SshSecret::Profile,
+                id,
+                move |id| {
+                    let Ok(_guard) = PROFILE_WRITES.lock() else {
+                        return false;
+                    };
+                    Self::load(id).is_ok_and(|current| {
+                        current
+                            .unwrap_or_default()
+                            .with_key(key, host_fingerprint)
+                            .is_none_or(|value| value.write(id))
+                    })
+                },
+            )
+            .await
+    }
+
+    /// These credentials with `key` as the sign-in key, or `None` when it already is. A
+    /// pinned host fingerprint stays; an unpinned record is pinned to `host_fingerprint`.
+    pub(super) fn with_key(self, key: Uuid, host_fingerprint: Option<String>) -> Option<Self> {
+        (self.key != Some(key)).then(|| Self {
+            key: Some(key),
+            host_fingerprint: self.host_fingerprint.or(host_fingerprint),
+            ..self
+        })
+    }
+
     pub fn load(id: &str) -> Result<Option<Self>, CredentialError> {
         let Some(raw) = get_optional(PROFILE_CREDENTIALS, id)? else {
             return Ok(None);
@@ -121,17 +159,24 @@ pub(crate) enum SshSecret {
 }
 
 impl SshSecret {
-    pub(crate) fn remove(category: i64, id: &str) -> keyring::Result<()> {
-        match category {
-            0 => forget(PROFILE_CREDENTIALS, id),
-            1 => forget(SSH_PASSWORD, id),
-            2 => crate::ssh::agent_forwarding::set_enabled(id, false),
-            3 => crate::ssh::startup_snippet::forget(id),
-            _ => Err(keyring::Error::Invalid(
-                "category".into(),
-                "Invalid SSH secret category".into(),
-            )),
-        }
+    pub(crate) fn remove(
+        secrets: &dyn SecretStore,
+        category: i64,
+        id: &str,
+    ) -> keyring::Result<()> {
+        let category = match category {
+            0 => PROFILE_CREDENTIALS,
+            1 => SSH_PASSWORD,
+            2 => crate::ssh::agent_forwarding::PREFERENCE,
+            3 => crate::ssh::startup_snippet::STARTUP_SNIPPET_APPROVAL,
+            _ => {
+                return Err(keyring::Error::Invalid(
+                    "category".into(),
+                    "Invalid SSH secret category".into(),
+                ));
+            }
+        };
+        secrets.remove(category, id)
     }
 }
 
@@ -176,18 +221,21 @@ pub fn get_optional(category: &str, id: &str) -> keyring::Result<Option<Zeroizin
 }
 
 pub fn get(category: &str, id: &str) -> keyring::Result<Zeroizing<String>> {
-    entry(category, id)?.get_password().map(Zeroizing::new)
+    let mut value = SystemSecretStore.read(category, id)?;
+    String::from_utf8(std::mem::take(&mut *value))
+        .map(Zeroizing::new)
+        .map_err(|error| {
+            drop(Zeroizing::new(error.into_bytes()));
+            keyring::Error::Invalid("secret".into(), "The saved secret is not text".into())
+        })
 }
 
 pub fn set(category: &str, id: &str, value: &str) -> keyring::Result<()> {
-    entry(category, id)?.set_password(value)
+    SystemSecretStore.write(category, id, value.as_bytes())
 }
 
 pub fn forget(category: &str, id: &str) -> keyring::Result<()> {
-    match entry(category, id)?.delete_credential() {
-        Err(keyring::Error::NoEntry) => Ok(()),
-        result => result,
-    }
+    SystemSecretStore.remove(category, id)
 }
 
 static DEVICE_PROFILE: std::sync::OnceLock<Uuid> = std::sync::OnceLock::new();
@@ -209,9 +257,27 @@ pub trait SecretStore: Send + Sync {
     fn remove(&self, category: &str, id: &str) -> keyring::Result<()>;
 }
 
+/// The secrets of this process, kept by [`use_local_secrets`].
 pub struct SystemSecretStore;
 
 impl SecretStore for SystemSecretStore {
+    fn read(&self, category: &str, id: &str) -> keyring::Result<Zeroizing<Vec<u8>>> {
+        super::local_secrets::installed()?.read(category, id)
+    }
+
+    fn write(&self, category: &str, id: &str, value: &[u8]) -> keyring::Result<()> {
+        super::local_secrets::installed()?.write(category, id, value)
+    }
+
+    fn remove(&self, category: &str, id: &str) -> keyring::Result<()> {
+        super::local_secrets::installed()?.remove(category, id)
+    }
+}
+
+/// The OS keychain, which holds the master key and the items written before it existed.
+pub(super) struct SystemKeychain;
+
+impl SecretStore for SystemKeychain {
     fn read(&self, category: &str, id: &str) -> keyring::Result<Zeroizing<Vec<u8>>> {
         entry(category, id)?.get_secret().map(Zeroizing::new)
     }
@@ -221,7 +287,10 @@ impl SecretStore for SystemSecretStore {
     }
 
     fn remove(&self, category: &str, id: &str) -> keyring::Result<()> {
-        forget(category, id)
+        match entry(category, id)?.delete_credential() {
+            Err(keyring::Error::NoEntry) => Ok(()),
+            result => result,
+        }
     }
 }
 
@@ -253,4 +322,43 @@ pub(super) fn remove_passwords(ids: impl Iterator<Item = String>) -> bool {
         clean &= forget(SSH_PASSWORD, &id).is_ok();
     }
     clean
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_chosen_key_replaces_only_the_saved_key() {
+        let old = Uuid::from_u128(1);
+        let chosen = Uuid::from_u128(2);
+        let saved = ProfileCredentials {
+            username: Some("deploy".into()),
+            password: Some(Zeroizing::new("hunter2".into())),
+            key: Some(old),
+            host_fingerprint: Some("pinned".into()),
+        };
+        let updated = saved.clone().with_key(chosen, Some("current".into()));
+        assert!(
+            updated
+                == Some(ProfileCredentials {
+                    key: Some(chosen),
+                    ..saved.clone()
+                })
+        );
+        assert!(updated.unwrap().with_key(chosen, None).is_none());
+    }
+
+    #[test]
+    fn a_first_saved_key_pins_the_host() {
+        let chosen = Uuid::from_u128(2);
+        assert!(
+            ProfileCredentials::default().with_key(chosen, Some("current".into()))
+                == Some(ProfileCredentials {
+                    key: Some(chosen),
+                    host_fingerprint: Some("current".into()),
+                    ..ProfileCredentials::default()
+                })
+        );
+    }
 }

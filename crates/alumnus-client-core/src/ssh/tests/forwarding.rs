@@ -142,6 +142,7 @@ async fn exchange(mode: ForwardingMode) {
             mosh: None,
             sftp: false,
             key_export: None,
+            probe: false,
             forwarding: Some(Forwarding {
                 mode,
                 listen,

@@ -99,6 +99,7 @@ async fn export_reports_the_authenticated_destination_result() {
                     public_key: public_key.clone(),
                     script: DEFAULT_SCRIPT.into(),
                 }),
+                probe: false,
             },
         );
         let Event::ConfirmHost { key, answer } = next(&mut events).await else {

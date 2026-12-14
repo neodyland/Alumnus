@@ -74,18 +74,37 @@ pub(crate) fn seal_framed(
     Ok(result)
 }
 
+fn open<'a>(
+    key: &[u8],
+    nonce: &[u8],
+    aad: impl AsRef<[u8]>,
+    encrypted: &'a mut [u8],
+) -> Result<&'a mut [u8], Error> {
+    Ok(
+        LessSafeKey::new(UnboundKey::new(&AES_256_GCM, key)?).open_in_place(
+            Nonce::try_assume_unique_for_key(nonce)?,
+            Aad::from(aad),
+            encrypted,
+        )?,
+    )
+}
+
+pub(crate) fn open_framed<'a>(
+    key: &[u8],
+    aad: impl AsRef<[u8]>,
+    framed: &'a mut [u8],
+) -> Result<&'a mut [u8], Error> {
+    let (nonce, encrypted) = framed.split_at_mut_checked(12).ok_or(Error::Crypto)?;
+    open(key, nonce, aad, encrypted)
+}
+
 pub(crate) fn decode<T: DeserializeOwned>(
     key: &[u8],
     nonce: &[u8],
     aad: impl AsRef<[u8]>,
     encrypted: &mut [u8],
 ) -> Result<T, Error> {
-    let plaintext = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, key)?).open_in_place(
-        Nonce::try_assume_unique_for_key(nonce)?,
-        Aad::from(aad),
-        encrypted,
-    )?;
-    serde_json::from_slice(plaintext).map_err(Error::Json)
+    serde_json::from_slice(open(key, nonce, aad, encrypted)?).map_err(Error::Json)
 }
 
 pub(crate) fn decode_framed<T: DeserializeOwned>(
@@ -93,6 +112,5 @@ pub(crate) fn decode_framed<T: DeserializeOwned>(
     aad: impl AsRef<[u8]>,
     framed: &mut [u8],
 ) -> Result<T, Error> {
-    let (nonce, encrypted) = framed.split_at_mut_checked(12).ok_or(Error::Crypto)?;
-    decode(key, nonce, aad, encrypted)
+    serde_json::from_slice(open_framed(key, aad, framed)?).map_err(Error::Json)
 }

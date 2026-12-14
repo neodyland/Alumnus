@@ -40,6 +40,7 @@ mod known_hosts;
 mod library;
 mod membership_move;
 mod mosh;
+mod probe;
 mod profile_search;
 mod proxy;
 mod remove;

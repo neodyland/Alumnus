@@ -193,6 +193,8 @@ pub enum TerminalTheme {
     Midnight,
     Forest,
     Hacker,
+    Kankitsu,
+    Shimokitazawa,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]

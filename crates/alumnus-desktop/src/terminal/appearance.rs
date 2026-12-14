@@ -47,13 +47,15 @@ const LIGHT: [u32; 16] = [
     0xab2945, 0x1b684e, 0x805700, 0x305eab, 0x7f4592, 0x2f6e71, 0x282f3e,
 ];
 
-pub(crate) const THEMES: [TerminalTheme; 6] = [
+pub(crate) const THEMES: [TerminalTheme; 8] = [
     TerminalTheme::Dark,
     TerminalTheme::Light,
     TerminalTheme::Graphite,
     TerminalTheme::Midnight,
     TerminalTheme::Forest,
     TerminalTheme::Hacker,
+    TerminalTheme::Kankitsu,
+    TerminalTheme::Shimokitazawa,
 ];
 
 fn colors(theme: TerminalTheme) -> TerminalColors {
@@ -64,6 +66,8 @@ fn colors(theme: TerminalTheme) -> TerminalColors {
         TerminalTheme::Midnight => (0x0e1c33, 0xe3edfb, 0x81bdff, 0x25456b, 0x81bdff),
         TerminalTheme::Forest => (0x19231f, 0xe2ede5, 0x9fdbc2, 0x386454, 0x91c69a),
         TerminalTheme::Hacker => (0x000000, 0x00ff41, 0x00ff41, 0x0f5323, 0x00ff41),
+        TerminalTheme::Kankitsu => (0x2d1800, 0xff7700, 0xffa347, 0x6c3500, 0xffb000),
+        TerminalTheme::Shimokitazawa => (0x3e343f, 0xc9bfb6, 0xa1736b, 0x664d51, 0x979f9b),
     };
     let mut ansi = if theme == TerminalTheme::Light {
         LIGHT
@@ -88,6 +92,8 @@ pub(crate) fn theme_label(theme: TerminalTheme, messages: &NativeI18n) -> String
         TerminalTheme::Midnight => messages.format(&tr!("theme_midnight")),
         TerminalTheme::Forest => messages.format(&tr!("theme_forest")),
         TerminalTheme::Hacker => messages.format(&tr!("theme_hacker")),
+        TerminalTheme::Kankitsu => messages.format(&tr!("theme_kankitsu")),
+        TerminalTheme::Shimokitazawa => messages.format(&tr!("theme_shimokitazawa")),
     }
 }
 

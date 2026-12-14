@@ -134,6 +134,7 @@ pub struct PtyOptions {
     pub sftp: bool,
     pub forwarding: Option<Forwarding>,
     pub key_export: Option<key_export::KeyExport>,
+    pub probe: bool,
 }
 
 pub enum Command {
@@ -190,6 +191,9 @@ pub enum Event {
         host_fingerprint: String,
     },
     PlatformDetected,
+    Probed {
+        platform: Option<RemotePlatform>,
+    },
     Output(Vec<u8>),
     Closed(Result<Option<u32>, Error>),
 }

@@ -350,3 +350,29 @@ fn rejects_invalid_connection_fields() {
         Err(InvalidField::Port)
     );
 }
+
+#[test]
+fn profiles_carry_every_terminal_theme_by_its_wire_name() {
+    for (theme, name) in [
+        (TerminalTheme::Hacker, "hacker"),
+        (TerminalTheme::Kankitsu, "kankitsu"),
+        (TerminalTheme::Shimokitazawa, "shimokitazawa"),
+    ] {
+        let json = serde_json::json!({
+            "kind": "profile",
+            "id": Uuid::nil(),
+            "name": "Web",
+            "host": "example.test",
+            "username": "deploy",
+            "group_id": null,
+            "terminal": { "theme": name },
+        });
+        let profile: Document = serde_json::from_value(json.clone()).unwrap();
+        assert!(profile.validate().is_ok());
+        let Document::Profile { terminal, .. } = &profile else {
+            panic!("a profile document");
+        };
+        assert_eq!(terminal.theme, Some(theme));
+        assert_eq!(serde_json::to_value(&profile).unwrap(), json);
+    }
+}

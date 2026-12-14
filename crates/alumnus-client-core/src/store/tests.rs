@@ -302,6 +302,81 @@ async fn cloud_accounts_keep_their_own_settings_across_sign_in_and_sign_out() {
 }
 
 #[tokio::test]
+async fn removing_a_cloud_connection_deletes_its_saved_and_legacy_secrets() {
+    use crate::credentials::{
+        SshSecret,
+        local_secrets::tests::{FakeKeychain, local_secrets},
+    };
+
+    let store = store().await;
+    let connection = store
+        .save_cloud_connection(CloudSettings {
+            server: "https://work.example/".into(),
+            identity: None,
+            display_name: None,
+            account: Some(crate::Account {
+                issuer: "password".into(),
+                subject: "alice".into(),
+            }),
+            teams: Vec::new(),
+        })
+        .await
+        .unwrap();
+    let mut tx = store.begin_write().await.unwrap();
+    for (category, id) in [
+        (SshSecret::Profile, "profile"),
+        (SshSecret::SessionPassword, "password"),
+        (SshSecret::AgentForwarding, "agent"),
+        (SshSecret::StartupSnippet, "startup"),
+    ] {
+        Store::track_cloud_secret(&mut tx, connection.id, category, id)
+            .await
+            .unwrap();
+    }
+    tx.commit().await.unwrap();
+    let scope = crate::credentials::identifier(&["https://work.example/", "password", "alice"]);
+    let keychain = FakeKeychain::with(&[
+        ("Alumnus SSH startup snippet", "startup", b"legacy approval"),
+        ("Alumnus private vault", &scope, b"legacy vault key"),
+    ]);
+    let secrets = local_secrets(&store, keychain.clone()).await;
+    let writer = secrets.clone();
+    tokio::task::spawn_blocking(move || {
+        for (category, id) in [
+            ("Alumnus SSH profile", "profile"),
+            ("Alumnus SSH password", "password"),
+            ("Alumnus SSH agent forwarding", "agent"),
+            ("Alumnus SSH password", "unrelated"),
+        ] {
+            writer.write(category, id, b"saved").unwrap();
+        }
+    })
+    .await
+    .unwrap();
+
+    store
+        .remove_cloud_connection_with_secrets(connection.id, secrets)
+        .await
+        .unwrap();
+
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT category, id FROM local_secrets ORDER BY category, id")
+            .fetch_all(&store.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        rows,
+        vec![("Alumnus SSH password".to_owned(), "unrelated".to_owned())]
+    );
+    let mut items: Vec<_> = keychain.items.lock().unwrap().keys().cloned().collect();
+    items.sort();
+    assert_eq!(
+        items,
+        vec![("Alumnus secrets".to_owned(), "master-key".to_owned())]
+    );
+}
+
+#[tokio::test]
 async fn appearance_and_terminal_settings_survive_reopening() {
     use alumnus_sync_protocol::{InterfaceColor, InterfacePalette, InterfacePaletteBase};
 

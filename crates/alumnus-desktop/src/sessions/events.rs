@@ -66,6 +66,11 @@ impl Session {
                 return;
             }
             Event::ConfirmHost { key, answer } => {
+                // Core reports a changed key as an error, so only a new key reaches this answer.
+                if let Some(trust) = self.probe_host_key_answer() {
+                    let _ = answer.send(trust);
+                    return;
+                }
                 self.progress.advance(Stage::Verify);
                 Phase::Verify(key, answer)
             }
@@ -84,6 +89,7 @@ impl Session {
                 }
                 if !more_required {
                     self.pin_after_connect = None;
+                    self.pending_key = None;
                     if self.last_method == Some(MethodKind::Password) {
                         self.pending_password = None;
                     }
@@ -262,6 +268,12 @@ impl Session {
             }
             Event::PlatformDetected => {
                 cx.emit(SessionEvent::PlatformDetected);
+                return;
+            }
+            Event::Probed { platform } => {
+                if let SessionMode::Probe { reached, .. } = &mut self.mode {
+                    *reached = Some(platform);
+                }
                 return;
             }
             Event::Output(_) => return,

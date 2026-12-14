@@ -427,7 +427,7 @@ impl Store {
         });
         tokio::task::spawn_blocking(move || {
             for (category, secret) in secrets {
-                crate::credentials::SshSecret::remove(category, &secret)
+                crate::credentials::SshSecret::remove(&*secret_store, category, &secret)
                     .map_err(|_| StoreError::Credentials)?;
             }
             if let Some(scope) = scope {

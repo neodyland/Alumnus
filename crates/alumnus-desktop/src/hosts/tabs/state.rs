@@ -372,6 +372,9 @@ impl Hosts {
                 ServiceSession::Sftp => session.use_sftp(),
                 ServiceSession::Forwarding(forwarding) => session.use_forwarding(forwarding),
                 ServiceSession::KeyExport(export) => session.use_key_export(export),
+                ServiceSession::Probe {
+                    trust_new_host_keys,
+                } => session.use_probe(trust_new_host_keys),
             }
             session
         }))
@@ -865,4 +868,5 @@ pub(in crate::hosts) enum ServiceSession {
     Sftp,
     Forwarding(Forwarding),
     KeyExport(alumnus_client_core::ssh::key_export::KeyExport),
+    Probe { trust_new_host_keys: bool },
 }

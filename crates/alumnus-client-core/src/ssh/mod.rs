@@ -33,6 +33,7 @@ mod forwarding;
 pub mod key_export;
 pub mod mosh;
 mod platform;
+pub mod probe;
 pub mod proxy;
 pub mod sftp;
 #[cfg(unix)]

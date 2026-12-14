@@ -580,6 +580,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_key_saved_with_a_legacy_wrapping_key_still_opens_and_deletes() {
+        use crate::credentials::local_secrets::tests::{FakeKeychain, local_secrets};
+
+        let store = Store::connect(sqlx::sqlite::SqliteConnectOptions::new().in_memory(true))
+            .await
+            .unwrap();
+        let keychain = FakeKeychain::with(&[]);
+        let before_update = Vault {
+            store: store.clone(),
+            secrets: keychain.clone(),
+        };
+        let secret = keys::generate(keys::KeyGeneration::Ed25519, None).unwrap();
+        let saved = before_update
+            .save(KeyUpdate {
+                existing: None,
+                label: "Deploy".into(),
+                secret: Some(secret.clone()),
+                passphrase: None,
+                remember_passphrase: false,
+                comment: None,
+            })
+            .await
+            .unwrap();
+        let wrapping: String = sqlx::query_scalar("SELECT wrapping_key FROM ssh_keys")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        assert!(keychain.item(SERVICE, &wrapping).is_some());
+
+        let vault = Vault {
+            store: store.clone(),
+            secrets: local_secrets(&store, keychain.clone()).await,
+        };
+        let (entry, material) = vault.named_material(saved.id).await.unwrap();
+        assert!(entry == saved);
+        assert!(*material.secret == *secret);
+        assert_eq!(keychain.item(SERVICE, &wrapping), None);
+        let migrated: Vec<(String, String)> =
+            sqlx::query_as("SELECT category, id FROM local_secrets")
+                .fetch_all(&store.pool)
+                .await
+                .unwrap();
+        assert_eq!(migrated, vec![(SERVICE.to_owned(), wrapping)]);
+
+        vault.delete(saved.id).await.unwrap();
+        let remaining: i64 = sqlx::query_scalar("SELECT count(*) FROM local_secrets")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(remaining, 0);
+    }
+
+    #[tokio::test]
     async fn encrypted_key_round_trips_and_metadata_changes_fail_authentication() {
         let store = Store::connect(sqlx::sqlite::SqliteConnectOptions::new().in_memory(true))
             .await

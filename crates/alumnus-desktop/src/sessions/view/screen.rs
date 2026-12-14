@@ -457,6 +457,41 @@ impl Session {
             .flex()
             .flex_col()
             .gap_2()
+            .when(choice.agent.is_some(), |list| {
+                list.child(
+                    Button::new("list-ssh-agent")
+                        .ghost()
+                        .label(self.text(tr!("ssh_agent_list")))
+                        .disabled(busy)
+                        .on_click(cx.listener(|this, _, _, cx| this.list_agent_keys(cx))),
+                )
+            })
+            .when_some(choice.agent_keys.as_ref(), |list, keys| {
+                list.children(
+                    keys.labels()
+                        .enumerate()
+                        .map(|(index, (label, fingerprint))| {
+                            let selected =
+                                matches!(choice.key, Some(KeyChoice::Agent(i)) if i == index);
+                            key_card(
+                                ("ssh-agent-key", index),
+                                format!("ssh-agent · {}", ui::visible_text(&label, false)),
+                                fingerprint.clone(),
+                                selected,
+                            )
+                            .tooltip(fingerprint)
+                            .disabled(busy)
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    if let Phase::Choose(choice) = &mut this.phase {
+                                        choice.key = Some(KeyChoice::Agent(index));
+                                        cx.notify();
+                                    }
+                                },
+                            ))
+                        }),
+                )
+            })
             .children(entries.iter().map(|key| {
                 let id = key.id;
                 let selected =

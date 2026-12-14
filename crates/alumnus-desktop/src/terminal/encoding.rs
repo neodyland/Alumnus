@@ -62,6 +62,10 @@ impl TerminalCodec {
         self.decode_chunk(bytes, false)
     }
 
+    pub(super) fn reset(&mut self) {
+        *self = Self::new(self.encoding);
+    }
+
     pub(super) fn finish(&mut self) -> &[u8] {
         self.decode_chunk(&[], true)
     }

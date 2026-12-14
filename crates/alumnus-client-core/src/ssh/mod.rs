@@ -27,6 +27,7 @@ use tokio_util::{
     task::TaskTracker,
 };
 use zeroize::Zeroizing;
+pub mod agent;
 pub mod agent_forwarding;
 pub mod compatibility;
 mod forwarding;

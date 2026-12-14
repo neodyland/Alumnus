@@ -34,6 +34,10 @@ Everything starts local on SQLite and your OS credential store. When you want mu
 
 ## Terminal controls
 
+In **Settings → General → Local Terminal Path**, enter an executable name on your
+`PATH` (such as `pwsh.exe`) or a full path without arguments. Press Enter to save.
+Clear the field to use the default shell. Changes apply to new local terminals.
+
 In **Settings → General → Terminal settings**, set **SSH color support (COLORTERM)** to
 `truecolor` or `24bit` to advertise RGB color support on new SSH connections. The default
 is **Don't send**. A host or group environment variable takes precedence. If the server
@@ -43,10 +47,33 @@ Applications such as `htop` receive clicks, drags, and wheel events when they en
 Hold Shift to select text or scroll through terminal history. With right-click paste enabled,
 use Shift + right-click to paste while tracking is active.
 
+Alt-drag (Option-drag on macOS) selects a rectangle. Add Shift when the application
+is tracking the mouse. Use **Terminal actions** next to the search button to select
+the entire screen and scrollback, clear only the scrollback, or reset the terminal
+display and input modes without disconnecting. Reset does not restart the remote shell.
+The default shortcuts for **Select all** and **Clear scrollback** are `Ctrl+Shift+A`
+and `Ctrl+Shift+K` (`Cmd+A` and `Cmd+Shift+K` on macOS). You can also assign a reset
+shortcut in **Settings → Shortcuts**.
+
+Applications can request application keypad mode to distinguish keypad digits,
+operators, and Enter from the main keyboard. Synchronized updates (DEC mode 2026)
+are displayed automatically if the application misses its end marker.
+
 In the alternate screen, the wheel sends up and down keys when mouse tracking is off and
 alternate scrolling is enabled (DEC mode 1007). Applications can request focus events
 (DEC mode 1004), the Kitty keyboard protocol, or xterm `modifyOtherKeys`. These modes
 are negotiated per terminal. Kitty takes priority when both keyboard modes are active.
+
+The terminal draws faint and struck-through text, colored underlines (single, double,
+curly, dotted, and dashed), and block, bar, and underline cursors. Applications can
+request cursor blinking. Reduce motion keeps the cursor steady.
+
+Shell integration works when the shell emits the corresponding escape sequences.
+OSC 0 and 2 append a title to the original tab name. OSC 7 shows the reported working
+directory in the terminal footer. OSC 133 marks commands and their output. Use the
+footer arrows to move between commands and **Select command output** to highlight the
+output for copying. The footer shows the exit code when the shell reports one.
+These values come from the terminal session and are cleared on disconnect.
 
 Ctrl-click an underlined OSC 8 link (Cmd-click on macOS) to review the destination before
 opening it. Only HTTP and HTTPS links without embedded credentials are allowed.
@@ -112,6 +139,14 @@ Both features are enabled by default on Windows. Pass `--no-default-features` wi
 #### Host Chaining
 
 Open a host's details, expand **Show more**, and select **Host Chaining** to add up to 8 jump hosts from the same storage location. Alumnus verifies host keys and authenticates independently at each hop, and each intermediate server must allow SSH TCP forwarding.
+
+#### Sign in with a local SSH agent
+
+In the **Public Key** tab, choose **Load keys from ssh-agent**, select a key by its
+SHA-256 fingerprint, and click **Continue**. The local agent signs the request and
+keeps the private key. This selection applies only to the current authentication
+step. Agent forwarding has its own permission and remains unchanged. Alumnus uses
+`SSH_AUTH_SOCK` or, on Windows, the default OpenSSH named pipe when the variable is unset.
 
 #### Mosh
 

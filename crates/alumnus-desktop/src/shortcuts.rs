@@ -27,6 +27,9 @@ actions!(
         PreviousTab,
         ToggleTerminalPanel,
         CopyTerminal,
+        SelectAllTerminal,
+        ClearScrollback,
+        ResetTerminal,
         FindTerminal,
         PasteTerminal
     ]
@@ -45,6 +48,9 @@ impl Global for ActiveShortcuts {}
 pub(crate) enum Shortcut {
     SwitchTab,
     Copy,
+    SelectAll,
+    ClearScrollback,
+    ResetTerminal,
     Paste,
     Find,
     Hosts,
@@ -86,9 +92,12 @@ impl Scope {
 }
 
 impl Shortcut {
-    pub(crate) const ALL: [Self; 19] = [
+    pub(crate) const ALL: [Self; 22] = [
         Self::SwitchTab,
         Self::Copy,
+        Self::SelectAll,
+        Self::ClearScrollback,
+        Self::ResetTerminal,
         Self::Paste,
         Self::Find,
         Self::Hosts,
@@ -112,6 +121,9 @@ impl Shortcut {
         match self {
             Self::SwitchTab => "switch_tab",
             Self::Copy => "terminal_copy",
+            Self::SelectAll => "terminal_select_all",
+            Self::ClearScrollback => "terminal_clear_scrollback",
+            Self::ResetTerminal => "terminal_reset",
             Self::Paste => "terminal_paste",
             Self::Find => "terminal_find",
             Self::Hosts => "open_hosts",
@@ -135,6 +147,9 @@ impl Shortcut {
     pub(crate) fn label(self, messages: &NativeI18n) -> String {
         match self {
             Self::SwitchTab => messages.format(&tr!("shortcut_switch_tab")),
+            Self::SelectAll => messages.format(&tr!("terminal_select_all")),
+            Self::ClearScrollback => messages.format(&tr!("terminal_clear_scrollback")),
+            Self::ResetTerminal => messages.format(&tr!("terminal_reset")),
             Self::Copy => messages.format(&tr!("shortcut_terminal_copy")),
             Self::Paste => messages.format(&tr!("shortcut_terminal_paste")),
             Self::Find => messages.format(&tr!("terminal_find")),
@@ -160,6 +175,9 @@ impl Shortcut {
         let (pc, mac) = match self {
             Self::SwitchTab => ("ctrl-alt-1", "cmd-alt-1"),
             Self::Copy => ("ctrl-shift-c", "cmd-c"),
+            Self::SelectAll => ("ctrl-shift-a", "cmd-a"),
+            Self::ClearScrollback => ("ctrl-shift-k", "cmd-shift-k"),
+            Self::ResetTerminal => return None,
             Self::Paste => ("ctrl-shift-v", "cmd-v"),
             Self::Find => ("ctrl-shift-f", "cmd-f"),
             Self::Hosts => ("ctrl-1", "cmd-1"),
@@ -180,7 +198,12 @@ impl Shortcut {
 
     fn scope(self, key: &Keystroke) -> Scope {
         match self {
-            Self::Copy | Self::Paste | Self::Find => Scope::Terminal,
+            Self::Copy
+            | Self::Paste
+            | Self::Find
+            | Self::SelectAll
+            | Self::ClearScrollback
+            | Self::ResetTerminal => Scope::Terminal,
             _ if !key.modifiers.shift
                 && !key.modifiers.platform
                 && (key.modifiers.control
@@ -205,6 +228,9 @@ impl Shortcut {
         match self {
             Self::SwitchTab => Box::new(SwitchToTab(index)),
             Self::Copy => Box::new(CopyTerminal),
+            Self::SelectAll => Box::new(SelectAllTerminal),
+            Self::ClearScrollback => Box::new(ClearScrollback),
+            Self::ResetTerminal => Box::new(ResetTerminal),
             Self::Paste => Box::new(PasteTerminal),
             Self::Find => Box::new(FindTerminal),
             Self::Hosts => Box::new(OpenHosts),

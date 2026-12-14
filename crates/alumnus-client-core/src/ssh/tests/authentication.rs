@@ -19,6 +19,7 @@ pub(super) async fn password_can_be_retried_after_host_verification_on_the_same_
         host_key,
         notice: None,
         answer,
+        ..
     } = next(&mut events).await
     else {
         panic!("expected a password request after verifying the host key")
@@ -121,6 +122,31 @@ pub(super) async fn profile_password_is_used_only_for_its_verified_host_key() {
         drop(cancel);
         server.abort();
     }
+}
+
+#[tokio::test]
+async fn selected_agent_key_can_be_followed_by_interactive_authentication() {
+    use russh::keys::agent::client::AgentClient;
+    let (client, server) = tokio::io::duplex(4096);
+    let stream = futures_util::stream::iter([Ok(server)]);
+    keys::agent::server::serve(stream, ()).await.unwrap();
+    let mut client = AgentClient::connect(client);
+    let mut public = Vec::new();
+    for _ in 0..2 {
+        let secret = crate::keys::generate(crate::keys::KeyGeneration::Ed25519, None).unwrap();
+        let key = PrivateKey::from_openssh(secret.as_bytes()).unwrap();
+        client.add_identity(&key, &[]).await.unwrap();
+        public.push(key.public_key().clone());
+    }
+    let keys = agent::Identities::load(client.dynamic()).await.unwrap();
+    let fingerprint = public[1].fingerprint(HashAlg::Sha256).to_string();
+    let index = keys.labels().position(|(_, fp)| fp == fingerprint).unwrap();
+    authenticate_encrypted_key(
+        &public[1],
+        Authentication::Agent(keys.select(index).unwrap()),
+        None,
+    )
+    .await;
 }
 
 #[tokio::test]

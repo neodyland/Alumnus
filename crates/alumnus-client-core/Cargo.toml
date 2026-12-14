@@ -56,6 +56,7 @@ zeroize = { workspace = true, features = ["serde"] }
 [dev-dependencies]
 axum = { workspace = true, features = ["form", "json"] }
 axum-server.workspace = true
+futures-util = { version = "0.3", default-features = false }
 jsonwebtoken.workspace = true
 rcgen.workspace = true
 rsa.workspace = true

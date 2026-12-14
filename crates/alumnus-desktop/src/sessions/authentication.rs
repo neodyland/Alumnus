@@ -132,6 +132,42 @@ impl Session {
         }
     }
 
+    pub(super) fn list_agent_keys(&mut self, cx: &mut Context<Self>) {
+        let Phase::Choose(choice) = &mut self.phase else {
+            return;
+        };
+        let Some(request) = choice.agent.clone() else {
+            return;
+        };
+        if self.auth_work.is_some() || choice.selected != MethodKind::PublicKey {
+            return;
+        }
+        self.notice = None;
+        choice.agent_keys = None;
+        if matches!(choice.key, Some(KeyChoice::Agent(_))) {
+            choice.key = None;
+        }
+        let work = self.runtime.spawn(request.list());
+        let task = cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| {
+                this.auth_work = None;
+                if let Phase::Choose(choice) = &mut this.phase {
+                    match result {
+                        Ok(Ok(keys)) if keys.is_empty() => {
+                            this.notice = Some(this.text(tr!("ssh_agent_empty")))
+                        }
+                        Ok(Ok(keys)) => choice.agent_keys = Some(keys),
+                        _ => this.notice = Some(this.text(tr!("ssh_agent_failed"))),
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self.auth_work = Some(AuthWork::ListingAgent { _task: task });
+        cx.notify();
+    }
+
     pub(super) fn choose_key(&mut self, window: &Window, cx: &mut Context<Self>) {
         if self.auth_work.is_some() || !matches!(self.phase, Phase::Choose(_)) {
             return;
@@ -164,7 +200,7 @@ impl Session {
     }
 
     pub(super) fn continue_authentication(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let Phase::Choose(choice) = &self.phase else {
+        let Phase::Choose(choice) = &mut self.phase else {
             return;
         };
         if self.auth_work.is_some() || !choice.can_continue(self.keychain.read(cx), cx) {
@@ -188,6 +224,16 @@ impl Session {
                 }
             }
             MethodKind::PublicKey => match &choice.key {
+                Some(KeyChoice::Agent(index)) => {
+                    let Some(key) = choice
+                        .agent_keys
+                        .take()
+                        .and_then(|keys| keys.select(*index))
+                    else {
+                        return;
+                    };
+                    Authentication::Agent(key)
+                }
                 Some(KeyChoice::Saved(id)) => {
                     let id = *id;
                     self.pending_key = self
@@ -522,6 +568,8 @@ impl Session {
             password_key,
             remember: false,
             key: None,
+            agent: None,
+            agent_keys: None,
             more_required,
         }
     }

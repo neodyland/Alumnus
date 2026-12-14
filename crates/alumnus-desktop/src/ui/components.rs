@@ -1,11 +1,14 @@
 use super::*;
 
+pub(crate) fn unsafe_display_char(ch: char) -> bool {
+    ch.is_control()
+        || matches!(ch, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
 pub(crate) fn visible_text(text: &str, multiline: bool) -> String {
     let mut visible = String::with_capacity(text.len());
     for ch in text.chars() {
-        if (ch.is_control() && !(multiline && ch == '\n'))
-            || matches!(ch, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-        {
+        if unsafe_display_char(ch) && !(multiline && ch == '\n') {
             visible.extend(ch.escape_default());
         } else {
             visible.push(ch);

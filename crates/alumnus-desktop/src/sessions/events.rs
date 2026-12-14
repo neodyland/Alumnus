@@ -78,6 +78,7 @@ impl Session {
                 methods,
                 host_key,
                 notice,
+                agent,
                 answer,
             } => {
                 self.progress.authenticate();
@@ -96,6 +97,9 @@ impl Session {
                 }
                 self.notice = match notice {
                     Some(AuthNotice::Rejected) => Some(self.text(tr!("authentication_failed"))),
+                    Some(AuthNotice::AgentUnavailable) => {
+                        Some(self.text(tr!("ssh_agent_sign_failed")))
+                    }
                     Some(AuthNotice::KeyUnavailable) => Some(self.text(tr!("private_key_error"))),
                     Some(AuthNotice::SecurityKeyUnavailable) => {
                         Some(self.text(tr!("security_key_auth_failed")))
@@ -116,14 +120,10 @@ impl Session {
                     self.progress.fail();
                     Phase::Closed(Err(ssh::Error::UnsupportedAuthentication))
                 } else {
-                    Phase::Choose(self.auth_choice(
-                        methods,
-                        host_key,
-                        answer,
-                        more_required,
-                        window,
-                        cx,
-                    ))
+                    let mut choice =
+                        self.auth_choice(methods, host_key, answer, more_required, window, cx);
+                    choice.agent = agent;
+                    Phase::Choose(choice)
                 }
             }
             Event::AuthenticationContinues(method) => {

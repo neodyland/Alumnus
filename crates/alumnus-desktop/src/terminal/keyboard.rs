@@ -2,6 +2,7 @@ use alacritty_terminal::vte::{Params, Parser, Perform};
 use gpui::{KeyDownEvent, Keystroke, Modifiers};
 
 use super::keys::{functional_key, modifier_number};
+use super::shell::Control;
 
 const DISAMBIGUATE: u16 = 1;
 const EVENTS: u16 = 2;
@@ -17,6 +18,7 @@ struct Modes {
     alternate: bool,
     modify_other_keys: u16,
     reply: Option<String>,
+    control: Option<Control>,
 }
 
 impl Modes {
@@ -28,16 +30,31 @@ impl Modes {
     }
 }
 
-// Term doesn't expose modifyOtherKeys or keyboard serials. Parse only mode
-// controls here so split reads and escape-like text in OSC strings stay safe.
+// Stop at each shell marker and keyboard query so it sees the cursor and
+// keyboard mode from that point in the stream, even across split reads.
 impl Perform for Modes {
+    fn osc_dispatch(&mut self, params: &[&[u8]], _: bool) {
+        self.control = Control::parse(params);
+    }
+
     fn csi_dispatch(&mut self, params: &Params, intermediates: &[u8], ignore: bool, action: char) {
+        if !ignore
+            && intermediates.is_empty()
+            && action == 'J'
+            && params.iter().next() == Some(&[3][..])
+        {
+            self.control = Some(Control::Clear);
+        }
         if ignore || !matches!(action, 'u' | 'm' | 'n' | 'h' | 'l') {
             return;
         }
         if intermediates == b"?" && matches!(action, 'h' | 'l') {
             if params.iter().any(|p| p == [1049]) {
                 self.alternate = action == 'h';
+                self.control = Some(Control::Screen);
+            }
+            if params.iter().any(|p| p == [66]) {
+                self.control = Some(Control::Keypad(action == 'h'));
             }
             return;
         }
@@ -83,11 +100,12 @@ impl Perform for Modes {
     fn esc_dispatch(&mut self, intermediates: &[u8], ignore: bool, byte: u8) {
         if !ignore && intermediates.is_empty() && byte == b'c' {
             *self = Self::default();
+            self.control = Some(Control::Reset);
         }
     }
 
     fn terminated(&self) -> bool {
-        self.reply.is_some()
+        self.reply.is_some() || self.control.is_some()
     }
 }
 
@@ -111,12 +129,16 @@ impl Keyboard {
     pub(super) fn advance(
         &mut self,
         mut bytes: &[u8],
-        mut process: impl FnMut(&[u8], Option<String>),
+        mut process: impl FnMut(&[u8], Option<String>, Option<Control>),
     ) {
         // Interleave replies with terminal queries in the same network packet.
         while !bytes.is_empty() {
             let n = self.parser.advance_until_terminated(&mut self.modes, bytes);
-            process(&bytes[..n], self.modes.reply.take());
+            process(
+                &bytes[..n],
+                self.modes.reply.take(),
+                self.modes.control.take(),
+            );
             bytes = &bytes[n..];
         }
     }
@@ -196,6 +218,10 @@ impl Keyboard {
             }
         }
         result
+    }
+
+    pub(super) fn distinguishes_keypad(&self) -> bool {
+        self.modes.flags() & (DISAMBIGUATE | ALL_KEYS) != 0
     }
 
     pub(super) fn encode_down(&mut self, event: &KeyDownEvent, caps: bool) -> Option<String> {
@@ -301,6 +327,7 @@ impl Keyboard {
 
     fn extra_key(&mut self, key: &Keystroke, action: Action, caps: bool) -> Option<String> {
         let code = match key.key.as_str() {
+            name if name.starts_with("kp_") => super::keypad::kitty_code(name)?,
             "capslock" => 57358,
             "scrolllock" => 57359,
             "numlock" => 57360,
@@ -405,7 +432,7 @@ mod tests {
 
     fn output(keyboard: &mut Keyboard, bytes: &[u8]) -> String {
         let mut replies = String::new();
-        keyboard.advance(bytes, |_, reply| {
+        keyboard.advance(bytes, |_, reply, _| {
             if let Some(reply) = reply {
                 replies.push_str(&reply);
             }
@@ -450,6 +477,25 @@ mod tests {
             assert_eq!(kb.encode(&key, Action::Press, false).as_deref(), bytes);
             assert!(kb.encode(&key, Action::Release, false).is_none());
         }
+    }
+
+    #[test]
+    fn kitty_keeps_keypad_presses_separate_from_regular_digits() {
+        let mut kb = Keyboard::default();
+        output(&mut kb, b"\x1b[>11u");
+        let regular = Keystroke::parse("1").unwrap();
+        let keypad = Keystroke {
+            key: "kp_1".into(),
+            ..regular.clone()
+        };
+        assert_eq!(
+            kb.encode(&keypad, Action::Press, false).unwrap(),
+            "\x1b[57400u"
+        );
+        kb.remember_press(&keypad);
+        kb.remember_press(&regular);
+        assert_eq!(kb.release(&regular, false).unwrap(), "\x1b[49;1:3u");
+        assert_eq!(kb.release(&keypad, false).unwrap(), "\x1b[57400;1:3u");
     }
 
     #[test]

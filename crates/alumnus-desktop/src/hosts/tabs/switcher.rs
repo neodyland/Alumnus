@@ -125,9 +125,10 @@ impl Hosts {
                 TabPane::Local { .. } | TabPane::SerialSetup { .. } => (SERIAL_ICON, false),
                 TabPane::Session { hostname, .. } => (IconName::Server, matches(hostname)),
             };
-            (matches(&tab.name) || matches_host).then(|| Row {
+            let name = tab.label(cx);
+            (matches(&name) || matches_host).then_some(Row {
                 destination: Destination::Tab(tab.id),
-                name: tab.name.clone(),
+                name,
                 icon,
             })
         }));

@@ -22,7 +22,18 @@ use super::{
     emulator::*,
     highlighting::{self, HighlightKind},
 };
-use crate::shortcuts::{CopyTerminal, FindTerminal, PasteTerminal};
+use crate::shortcuts::{
+    ClearScrollback, CopyTerminal, FindTerminal, PasteTerminal, ResetTerminal, SelectAllTerminal,
+};
+
+fn selection_type(event: &gpui::MouseDownEvent) -> SelectionType {
+    match event.click_count {
+        _ if event.modifiers.alt => SelectionType::Block,
+        2 => SelectionType::Semantic,
+        3.. => SelectionType::Lines,
+        _ => SelectionType::Simple,
+    }
+}
 
 fn web_link(uri: &str) -> Option<url::Url> {
     if uri.len() > 4096 || uri.chars().any(char::is_control) {
@@ -92,7 +103,7 @@ impl Terminal {
         self.viewport = viewport;
         self.column_width = column_width;
         if self.grid != grid {
-            self.term.resize(grid);
+            self.shell.resize(&mut self.term, grid);
             self.search.invalidate();
             self.grid = grid;
             if self.connected {
@@ -220,6 +231,7 @@ impl Render for Terminal {
         self.observe_focus(window, cx);
         self.update_options(cx);
         self.refresh_search(cx);
+        self.update_blink(window, cx);
         let terminal = cx.entity();
         let focus = self.focus.clone();
         let input = terminal.clone();
@@ -236,6 +248,15 @@ impl Render for Terminal {
             .key_context("AlumnusTerminal")
             .on_action(cx.listener(|terminal, _: &FindTerminal, window, cx| {
                 terminal.open_search(window, cx);
+            }))
+            .on_action(cx.listener(|terminal, _: &SelectAllTerminal, _, cx| {
+                terminal.select_all(cx);
+            }))
+            .on_action(cx.listener(|terminal, _: &ClearScrollback, _, cx| {
+                terminal.clear_scrollback(cx);
+            }))
+            .on_action(cx.listener(|terminal, _: &ResetTerminal, window, cx| {
+                terminal.reset_terminal(window, cx);
             }))
             .on_action(cx.listener(|terminal, _: &CopyTerminal, _, cx| {
                 terminal.copy(cx);
@@ -284,12 +305,8 @@ impl Render for Terminal {
                     } else if event.button == MouseButton::Left {
                         this.focus.focus(window, cx);
                         let (cell, side) = this.mouse_cell(event.position);
-                        let selection = match event.click_count {
-                            2 => SelectionType::Semantic,
-                            3.. => SelectionType::Lines,
-                            _ => SelectionType::Simple,
-                        };
-                        this.term.selection = Some(Selection::new(selection, cell, side));
+                        this.term.selection =
+                            Some(Selection::new(selection_type(event), cell, side));
                         this.selection_scroll.stop();
                         this.selection_scroll.last_drag_position = Some(event.position);
                         cx.notify();
@@ -425,6 +442,7 @@ impl Render for Terminal {
                 .min_h(px(0.))
                 .m(px(7.)),
             )
+            .children(self.shell_bar(cx))
             .when_some(self.input_issue.as_ref(), |view, issue| {
                 view.child(
                     div()
@@ -475,6 +493,7 @@ fn terminal_font(cx: &App) -> gpui::Font {
 struct Frame {
     column_width: Pixels,
     cells: Vec<PaintCell>,
+    cursor: Option<(CursorShape, Point<usize>, Pixels)>,
     composition: Option<(Point<usize>, String)>,
     appearance: TerminalAppearance,
 }
@@ -486,6 +505,7 @@ struct PaintCell {
     fg: u32,
     text: String,
     flags: Flags,
+    underline: Option<u32>,
 }
 
 #[derive(Default)]
@@ -540,6 +560,7 @@ impl Frame {
     ) -> Self {
         let content = view.term.renderable_content();
         let cursor = content.cursor;
+        let mut overlay = None;
         let colors = view.appearance.colors();
         let mut cells = Vec::new();
         let mut highlighting = preferences.keyword_highlighting.enabled.then(|| {
@@ -574,6 +595,12 @@ impl Frame {
             } else {
                 String::new()
             };
+            if flags.contains(Flags::DIM) {
+                fg = faint(fg, bg);
+            }
+            if spacer || flags.contains(Flags::HIDDEN) {
+                flags.remove(Flags::ALL_UNDERLINES | Flags::STRIKEOUT);
+            }
             let hit = hits.as_mut().and_then(|hits| {
                 hits.cell(indexed.point, if spacer { 0 } else { text.len().max(1) })
             });
@@ -594,9 +621,19 @@ impl Frame {
             let drawing_cursor = focused
                 && view.connected
                 && indexed.point == cursor.point
+                && !view.cursor_off
                 && cursor.shape != CursorShape::Hidden;
+            let columns = if flags.contains(Flags::WIDE_CHAR) {
+                2
+            } else {
+                1
+            };
             if drawing_cursor {
-                (fg, bg) = (colors.background, colors.cursor);
+                if cursor.shape == CursorShape::Block {
+                    (fg, bg) = (colors.background, colors.cursor);
+                } else {
+                    overlay = Some((cursor.shape, pos, column_width * f32::from(columns)));
+                }
             }
             if let Some((line, _)) = &mut highlighting
                 && !spacer
@@ -615,18 +652,21 @@ impl Frame {
                     line.text.push_str(&text);
                 }
             }
-            if bg != colors.background || !text.is_empty() {
+            if bg != colors.background
+                || !text.is_empty()
+                || drawing_cursor
+                || flags.intersects(Flags::ALL_UNDERLINES | Flags::STRIKEOUT)
+            {
                 cells.push(PaintCell {
                     pos,
-                    columns: if flags.contains(Flags::WIDE_CHAR) {
-                        2
-                    } else {
-                        1
-                    },
+                    columns,
                     bg,
                     fg,
                     text,
                     flags,
+                    underline: cell
+                        .underline_color()
+                        .map(|c| color(c, content.colors, false, &colors)),
                 });
             }
             if let Some((line, palette)) = &mut highlighting
@@ -648,6 +688,7 @@ impl Frame {
         Self {
             column_width,
             cells,
+            cursor: overlay,
             composition,
             appearance: view.appearance,
         }
@@ -676,10 +717,19 @@ impl Frame {
                     ));
                 }
             }
+            for cell in &self.cells {
+                if cell
+                    .flags
+                    .intersects(Flags::ALL_UNDERLINES | Flags::STRIKEOUT)
+                {
+                    let width = self.column_width * f32::from(cell.columns);
+                    paint_decoration(window, cell, origin(cell.pos), width, height);
+                }
+            }
             let mut cells = self.cells.into_iter().peekable();
             while let Some(mut cell) = cells.next() {
                 if !cell.text.is_empty() {
-                    let style = Flags::BOLD | Flags::ITALIC | Flags::ALL_UNDERLINES;
+                    let style = Flags::BOLD | Flags::ITALIC;
                     // Shape wide glyphs and combining sequences at their own grid positions.
                     if cell.columns == 1 && cell.text.is_ascii() {
                         while cells.peek().is_some_and(|next| {
@@ -703,18 +753,34 @@ impl Frame {
                         font.style = gpui::FontStyle::Italic;
                     }
                     paint_text(
-                        text_run(
-                            cell.text.len(),
-                            font,
-                            cell.fg,
-                            cell.flags.intersects(Flags::ALL_UNDERLINES),
-                        ),
+                        text_run(cell.text.len(), font, cell.fg, false),
                         cell.text,
                         origin(cell.pos),
                         self.appearance,
                         window,
                         cx,
                     );
+                }
+            }
+            if let Some((shape, position, width)) = self.cursor {
+                let pos = origin(position);
+                let mut bar = |x, y, w, h| {
+                    window.paint_quad(fill(
+                        Bounds::new(pos + point(x, y), size(w, h)),
+                        rgb(colors.cursor),
+                    ))
+                };
+                let edge = px(1.);
+                match shape {
+                    CursorShape::Beam => bar(px(0.), px(0.), px(2.), height),
+                    CursorShape::Underline => bar(px(0.), height - px(2.), width, px(2.)),
+                    CursorShape::HollowBlock => {
+                        bar(px(0.), px(0.), width, edge);
+                        bar(px(0.), height - edge, width, edge);
+                        bar(px(0.), px(0.), edge, height);
+                        bar(width - edge, px(0.), edge, height);
+                    }
+                    _ => {}
                 }
             }
             if let Some((pos, text)) = self.composition {
@@ -733,6 +799,64 @@ impl Frame {
                 );
             }
         });
+    }
+}
+
+fn faint(fg: u32, bg: u32) -> u32 {
+    // Blend each channel separately, including on light themes and custom backgrounds.
+    (fg & bg) + (((fg ^ bg) & 0xfefefe) >> 1)
+}
+
+fn paint_decoration(
+    window: &mut Window,
+    cell: &PaintCell,
+    pos: gpui::Point<Pixels>,
+    width: Pixels,
+    height: Pixels,
+) {
+    let line = |window: &mut Window, x, y, w, color| {
+        window.paint_quad(fill(
+            Bounds::new(pos + point(x, y), size(w, px(1.))),
+            rgb(color),
+        ));
+    };
+    if cell.flags.contains(Flags::STRIKEOUT) {
+        line(window, px(0.), height * 0.5, width, cell.fg);
+    }
+    if !cell.flags.intersects(Flags::ALL_UNDERLINES) {
+        return;
+    }
+    let color = cell.underline.unwrap_or(cell.fg);
+    let y = height - px(2.);
+    if cell.flags.contains(Flags::UNDERCURL) {
+        window.paint_underline(
+            pos + point(px(0.), y - px(2.)),
+            width,
+            &gpui::UnderlineStyle {
+                thickness: px(1.),
+                color: Some(rgb(color).into()),
+                wavy: true,
+            },
+        );
+    } else if cell
+        .flags
+        .intersects(Flags::DOTTED_UNDERLINE | Flags::DASHED_UNDERLINE)
+    {
+        let count = usize::from(cell.columns)
+            * if cell.flags.contains(Flags::DOTTED_UNDERLINE) {
+                3
+            } else {
+                1
+            };
+        let step = width / count as f32;
+        for i in 0..count {
+            line(window, step * i as f32, y, step * 0.55, color);
+        }
+    } else {
+        line(window, px(0.), y, width, color);
+        if cell.flags.contains(Flags::DOUBLE_UNDERLINE) {
+            line(window, px(0.), y - px(2.), width, color);
+        }
     }
 }
 
@@ -844,6 +968,37 @@ mod tests {
     use alacritty_terminal::{term::Config, vte::ansi::Processor};
 
     use super::*;
+
+    #[test]
+    fn alt_drag_selects_only_the_requested_columns_across_rows() {
+        let grid = GridSize {
+            columns: 8,
+            rows: 2,
+            width: 0,
+            height: 0,
+        };
+        let mut term = Term::new(Config::default(), &grid, Replies::default());
+        let mut parser: Processor = Processor::new();
+        parser.advance(&mut term, b"abcde\r\nfghij");
+        let mut event = gpui::MouseDownEvent::default();
+        event.modifiers.alt = true;
+        event.modifiers.shift = true;
+        let mut selection = Selection::new(
+            selection_type(&event),
+            Point::new(Line(0), Column(1)),
+            Side::Left,
+        );
+        selection.update(Point::new(Line(1), Column(2)), Side::Right);
+        term.selection = Some(selection);
+        assert_eq!(term.selection_to_string().as_deref(), Some("bc\ngh"));
+    }
+
+    #[test]
+    fn faint_text_blends_channels_against_the_actual_background() {
+        assert_eq!(faint(0xffffff, 0), 0x7f7f7f);
+        assert_eq!(faint(0, 0xffffff), 0x7f7f7f);
+        assert_eq!(faint(0x1133fe, 0x213500), 0x19347f);
+    }
 
     #[test]
     fn osc8_links_end_at_the_terminator_and_only_web_destinations_can_open() {

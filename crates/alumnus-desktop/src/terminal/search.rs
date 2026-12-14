@@ -73,7 +73,7 @@ impl Search {
         self.dirty = self.field.is_some() && !self.query.is_empty() && !self.invalid;
     }
 
-    fn reset(&mut self) {
+    pub(super) fn reset(&mut self) {
         self.task = None;
         self.matches = Matches::default();
         self.invalid = false;
@@ -132,7 +132,7 @@ impl Terminal {
         cx.notify();
     }
 
-    fn close_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn close_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search.field = None;
         self.search.reset();
         self.focus.focus(window, cx);

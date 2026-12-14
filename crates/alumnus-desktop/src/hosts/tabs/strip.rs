@@ -146,6 +146,7 @@ impl Tab {
 impl Hosts {
     pub(in crate::hosts) fn strip_tab(&self, tab: &Tab, cx: &Context<Self>) -> impl IntoElement {
         let id = tab.id;
+        let label = tab.label(cx);
         let selected = self.shell.active_tab == Some(id);
         let local = matches!(&tab.pane, TabPane::Local { .. });
         let serial = tab.is_serial(cx);
@@ -232,14 +233,14 @@ impl Hosts {
                     .h_full()
                     .pl_1()
                     .pr_2()
-                    .accessibility_label(tab.name.clone())
-                    .tooltip(tab.name.clone())
+                    .accessibility_label(label.clone())
+                    .tooltip(label.clone())
                     .child(
                         div()
                             .w_full()
                             .truncate()
                             .when(pending, |label| label.text_color(SUCCESS.rgb()))
-                            .child(tab.name.clone()),
+                            .child(label),
                     )
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.switch_tab(Some(id), window, cx)

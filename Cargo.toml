@@ -41,7 +41,7 @@ tokio = "1"
 tokio-util = { version = "0.7", features = ["rt"] }
 tracing = "0.1"
 tracing-subscriber = "0.3"
-url = "2.5.9"
+url = "2"
 uuid = { version = "1", features = ["serde", "v4"] }
 windows-sys = { version = "0.101", features = ["Win32_Foundation"] }
 zeroize = "1"

@@ -30,6 +30,16 @@ pub(in crate::hosts) enum TabPane {
 }
 
 impl Tab {
+    pub(super) fn label(&self, cx: &App) -> String {
+        if let Some(terminal) = self.panel_terminal(cx)
+            && let Some(title) = terminal.read(cx).shell_title()
+            && title != self.name
+        {
+            return format!("{} · {title}", self.name);
+        }
+        self.name.clone()
+    }
+
     pub(super) fn is_serial(&self, cx: &App) -> bool {
         match &self.pane {
             TabPane::SerialSetup { .. } => true,
@@ -513,9 +523,18 @@ impl Hosts {
                 },
             );
         let mut status = session.read(cx).tab_status();
+        let mut title = None;
         let status_updates = cx.observe(&session, move |hosts, session, cx| {
             let updated = session.read(cx).tab_status();
-            if status != updated || hosts.shell.active_tab == Some(id) {
+            let next_title = session
+                .read(cx)
+                .display_terminal()
+                .and_then(|term| term.read(cx).shell_title());
+            if status != updated
+                || hosts.shell.active_tab == Some(id)
+                || title.as_deref() != next_title
+            {
+                title = next_title.map(str::to_owned);
                 status = updated;
                 cx.notify();
             }

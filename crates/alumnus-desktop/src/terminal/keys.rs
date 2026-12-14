@@ -48,6 +48,9 @@ pub(super) fn encode_key(
     }
     let symbol = key.key.as_str();
     let number = modifier_number(mods);
+    if mode.contains(TermMode::APP_KEYPAD) && symbol.starts_with("kp_") {
+        return super::keypad::application_sequence(symbol, number);
+    }
     if let Some((value, code)) = functional_key(symbol) {
         let ss3 = symbol.starts_with('f') || mode.contains(TermMode::APP_CURSOR);
         return Some(if number > 1 {
@@ -123,6 +126,45 @@ mod tests {
             .as_deref(),
             Some("\x1bOA")
         );
+    }
+
+    #[test]
+    fn application_keypad_switches_without_reinterpreting_the_number_row() {
+        use crate::terminal::emulator::{GridSize, Replies};
+        use alacritty_terminal::{Term, vte::ansi::Processor};
+
+        let grid = GridSize {
+            columns: 10,
+            rows: 4,
+            width: 0,
+            height: 0,
+        };
+        let mut term = Term::new(Default::default(), &grid, Replies::default());
+        let mut parser: Processor = Processor::new();
+        let encode = |symbol: &str, mode| {
+            let key = Keystroke {
+                key: symbol.into(),
+                ..Default::default()
+            };
+            encode_key(&key, mode, BackspaceMode::Default)
+        };
+        parser.advance(&mut term, b"\x1b=");
+        assert!(encode("1", *term.mode()).is_none());
+        assert_eq!(encode("enter", *term.mode()).as_deref(), Some("\r"));
+        for (key, expected) in [
+            ("kp_0", "\x1bOp"),
+            ("kp_9", "\x1bOy"),
+            ("kp_enter", "\x1bOM"),
+            ("kp_decimal", "\x1bOn"),
+            ("kp_divide", "\x1bOo"),
+            ("kp_add", "\x1bOk"),
+            ("kp_multiply", "\x1bOj"),
+            ("kp_subtract", "\x1bOm"),
+        ] {
+            assert_eq!(encode(key, *term.mode()).as_deref(), Some(expected));
+        }
+        parser.advance(&mut term, b"\x1b>");
+        assert!(encode("kp_1", *term.mode()).is_none());
     }
 
     #[test]

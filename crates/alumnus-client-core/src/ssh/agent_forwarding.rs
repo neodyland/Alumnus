@@ -8,10 +8,7 @@ use russh::{
     Channel, client,
     keys::{
         self,
-        agent::{
-            AgentSessionBinding,
-            client::{AgentClient, AgentStream},
-        },
+        agent::{AgentSessionBinding, client::AgentStream},
     },
 };
 use tokio::{
@@ -158,27 +155,10 @@ impl Forwarder {
     }
 }
 
-#[cfg(unix)]
-async fn local_agent() -> Result<AgentClient<impl AgentStream + Send + Unpin>, keys::Error> {
-    AgentClient::connect_env().await
-}
-
-#[cfg(windows)]
-async fn local_agent() -> Result<AgentClient<impl AgentStream + Send + Unpin>, keys::Error> {
-    let path =
-        std::env::var_os("SSH_AUTH_SOCK").unwrap_or_else(|| r"\\.\pipe\openssh-ssh-agent".into());
-    AgentClient::connect_named_pipe(path).await
-}
-
 async fn connect(
     binding: &AgentSessionBinding,
 ) -> Result<Box<dyn AgentStream + Send + Unpin>, keys::Error> {
-    let mut agent = local_agent().await?;
-    // An older agent can decline the extension while still serving unconstrained keys.
-    match agent.bind_session(binding, true).await {
-        Ok(()) | Err(keys::Error::AgentFailure) => Ok(agent.into_inner()),
-        Err(error) => Err(error),
-    }
+    Ok(super::agent::connect(binding, true).await?.into_inner())
 }
 
 async fn relay(

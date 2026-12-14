@@ -406,8 +406,6 @@ impl Hosts {
                 Document::Profile {
                     id,
                     name,
-                    host,
-                    username,
                     group_id,
                     tags,
                     ..
@@ -419,7 +417,7 @@ impl Hosts {
                         document, documents, &query,
                     ) =>
                 {
-                    candidates.push((*id, name.as_str(), host.as_str(), username.as_str()));
+                    candidates.push((*id, name.as_str(), document));
                 }
                 Document::Group {
                     id,
@@ -434,7 +432,7 @@ impl Hosts {
                 _ => {}
             }
         }
-        candidates.sort_by_cached_key(|(_, name, _, _)| name.to_lowercase());
+        candidates.sort_by_cached_key(|(_, name, _)| name.to_lowercase());
         groups.sort_by_cached_key(|(_, name)| name.to_lowercase());
         let empty = candidates.is_empty() && groups.is_empty();
         let subtitle = group
@@ -485,29 +483,20 @@ impl Hosts {
                                 .child(self.text(tr!("groups"))),
                         )
                         .children(groups.into_iter().map(|(id, name)| {
-                            Button::new(id.to_string())
-                                .ghost()
-                                .h(px(54.))
-                                .accessibility_label(name.to_owned())
-                                .child(
-                                    div()
-                                        .flex()
-                                        .w_full()
-                                        .items_center()
-                                        .gap_3()
-                                        .child(ui::record_icon(
-                                            IconName::LayoutGrid,
-                                            40.,
-                                            crate::ui::ICON_ACCENT_BG,
-                                        ))
-                                        .child(name.to_owned()),
-                                )
-                                .on_click(cx.listener(move |hosts, _, _, cx| {
+                            self.group_card_button(
+                                Button::new(id.to_string()).ghost().h(px(58.)),
+                                editor.library,
+                                id,
+                                name,
+                            )
+                            .on_click(cx.listener(
+                                move |hosts, _, _, cx| {
                                     if let Some(chain) = hosts.active_chain_mut() {
                                         chain.picker = Some(Some(id));
                                         cx.notify();
                                     }
-                                }))
+                                },
+                            ))
                         }))
                     })
                     .when(!candidates.is_empty(), |list| {
@@ -516,37 +505,26 @@ impl Hosts {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(self.text(tr!("hosts"))),
                         )
-                        .children(candidates.into_iter().map(|(id, name, host, username)| {
-                            let summary = if username.is_empty() {
-                                host.to_owned()
-                            } else {
-                                format!("{username}@{host}")
-                            };
-                            Button::new(id.to_string())
-                                .ghost()
-                                .h(px(58.))
-                                .accessibility_label(name.to_owned())
-                                .child(
-                                    div()
-                                        .flex()
-                                        .w_full()
-                                        .items_center()
-                                        .gap_3()
-                                        .child(ui::host_icon(40., false))
-                                        .child(ui::record_labels(name.to_owned(), summary)),
-                                )
-                                .on_click(cx.listener(move |hosts, _, window, cx| {
-                                    if let Some(chain) = hosts.active_chain_mut()
-                                        && let Some(draft) = &mut chain.draft
-                                        && draft.len() < MAX_JUMP_HOSTS
-                                        && !draft.contains(&id)
-                                    {
-                                        draft.insert(0, id);
-                                        chain.picker = None;
-                                        hosts.focus.focus(window, cx);
-                                        cx.notify();
-                                    }
-                                }))
+                        .children(candidates.into_iter().filter_map(|(id, _, document)| {
+                            let button = self.host_card_button(
+                                Button::new(id.to_string()).ghost().h(px(58.)),
+                                editor.library,
+                                document,
+                                None,
+                                cx,
+                            )?;
+                            Some(button.on_click(cx.listener(move |hosts, _, window, cx| {
+                                if let Some(chain) = hosts.active_chain_mut()
+                                    && let Some(draft) = &mut chain.draft
+                                    && draft.len() < MAX_JUMP_HOSTS
+                                    && !draft.contains(&id)
+                                {
+                                    draft.insert(0, id);
+                                    chain.picker = None;
+                                    hosts.focus.focus(window, cx);
+                                    cx.notify();
+                                }
+                            })))
                         }))
                     })
                     .when(empty, |list| {

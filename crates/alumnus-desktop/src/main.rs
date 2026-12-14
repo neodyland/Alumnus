@@ -122,7 +122,14 @@ fn run() -> Result<(), Box<dyn Error>> {
     let reset_error = window_error.clone();
     let reset = device_data::ResetOnExit::default();
     let reset_on_exit = reset.clone();
-    gpui_platform::application()
+    // The umbrella crate pulls in a web backend whose Unicode dependency conflicts with MF2.
+    #[cfg(windows)]
+    let platform = Rc::new(gpui_platform_windows::WindowsPlatform::new(false)?);
+    #[cfg(target_os = "macos")]
+    let platform = Rc::new(gpui_platform_macos::MacPlatform::new(false));
+    #[cfg(target_os = "linux")]
+    let platform = gpui_platform_linux::current_platform(false);
+    gpui::Application::with_platform(platform)
         .with_assets(gpui_kit_assets::AllAssets)
         .run(move |cx| {
             cx.set_global(reset_on_exit);

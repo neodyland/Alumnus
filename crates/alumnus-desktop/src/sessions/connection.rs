@@ -174,6 +174,7 @@ pub(super) enum Phase {
 
 pub(super) enum AuthWork {
     PickingFile { _task: Task<()> },
+    ListingAgent { _task: Task<()> },
     Submitting { _task: Task<()> },
 }
 
@@ -185,10 +186,13 @@ pub(super) struct AuthChoice {
     pub(super) password_key: Option<String>,
     pub(super) remember: bool,
     pub(super) key: Option<KeyChoice>,
+    pub(super) agent: Option<ssh::agent::Request>,
+    pub(super) agent_keys: Option<ssh::agent::Identities>,
     pub(super) more_required: bool,
 }
 
 pub(super) enum KeyChoice {
+    Agent(usize),
     Saved(Uuid),
     File(PathBuf),
 }
@@ -202,6 +206,7 @@ impl AuthChoice {
                 .is_some_and(|(input, _)| !input.read(cx).value().is_empty()),
             MethodKind::PublicKey => match &self.key {
                 Some(KeyChoice::Saved(id)) => keychain.entries().iter().any(|key| key.id == *id),
+                Some(KeyChoice::Agent(_)) => self.agent_keys.is_some(),
                 Some(KeyChoice::File(_)) => true,
                 None => false,
             },
@@ -659,7 +664,8 @@ impl Session {
                             if let Event::Output(bytes) = event {
                                 if let Some(terminal) = this.snippet_terminal() {
                                     terminal.update(cx, |terminal, cx| {
-                                        terminal.receive(&bytes, &mut responses, window, cx);
+                                        state_changed |=
+                                            terminal.receive(&bytes, &mut responses, window, cx);
                                         cx.notify();
                                     });
                                 }

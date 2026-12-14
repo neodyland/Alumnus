@@ -9,8 +9,10 @@ use alacritty_terminal::{
     Term,
     event::{Event, EventListener, WindowSize},
     grid::{Dimensions, Scroll},
+    index::{Column, Point, Side},
+    selection::{Selection, SelectionType},
     term::{ClipboardType, Config, Osc52, TermMode},
-    vte::ansi::Processor,
+    vte::ansi::{ClearMode, Handler, Processor},
 };
 use alumnus_client_core::ssh::{Command, TerminalSize};
 use alumnus_sync_protocol::{BackspaceMode, TerminalEncoding};
@@ -30,6 +32,29 @@ use super::{
     mouse::Mouse,
     render::{index_color, rgb_channels},
 };
+
+fn select_buffer(term: &mut Term<Replies>) {
+    let mut selection = Selection::new(
+        SelectionType::Simple,
+        Point::new(term.topmost_line(), Column(0)),
+        Side::Left,
+    );
+    selection.update(
+        Point::new(term.bottommost_line(), term.last_column()),
+        Side::Right,
+    );
+    term.selection = Some(selection);
+}
+
+fn clear_history(term: &mut Term<Replies>, limit: usize, allow_copy: bool) {
+    if term.mode().contains(TermMode::ALT_SCREEN) {
+        // Scrollback belongs to the inactive primary grid. Swapping grids would erase the TUI.
+        term.set_options(terminal_config(0, allow_copy));
+        term.set_options(terminal_config(limit, allow_copy));
+    } else {
+        term.clear_screen(ClearMode::Saved);
+    }
+}
 
 pub struct TerminalFont(pub Option<SharedString>);
 
@@ -107,6 +132,7 @@ pub(super) struct Replies(Rc<RefCell<ReplyQueue>>);
 struct ReplyQueue {
     events: Vec<Event>,
     bell: bool,
+    title: Option<Option<String>>,
     clipboard: Option<String>,
 }
 const BELL_INTERVAL: Duration = Duration::from_millis(250);
@@ -116,6 +142,17 @@ const MAX_REPLY_BYTES: usize = 4096;
 
 impl EventListener for Replies {
     fn send_event(&self, event: Event) {
+        match event {
+            Event::Title(ref title) => {
+                self.0.borrow_mut().title = Some(super::shell::clean_title(title));
+                return;
+            }
+            Event::ResetTitle => {
+                self.0.borrow_mut().title = Some(None);
+                return;
+            }
+            _ => {}
+        }
         if let Event::ClipboardStore(ClipboardType::Clipboard, text) = event {
             if text.len() <= 1024 * 1024 && !text.contains('\0') {
                 self.0.borrow_mut().clipboard = Some(text);
@@ -151,13 +188,18 @@ pub struct Terminal {
     pub(super) term: Term<Replies>,
     pub(super) replies: Replies,
     pub(super) parser: Processor,
+    sync_timer: Option<Task<()>>,
     pub(super) keyboard: Keyboard,
+    #[cfg(windows)]
+    keypad_tracker: Option<super::keypad::Tracker>,
     pub(super) codec: TerminalCodec,
     pub(super) grid: GridSize,
     pub(super) viewport: Bounds<Pixels>,
     pub(super) column_width: Pixels,
     pub(super) mouse: Mouse,
     pub(super) search: super::search::Search,
+    pub(super) shell: super::shell::Shell,
+    pub(super) shell_labels: super::shell::Labels,
     pub(super) scroll_pixels: f32,
     pub(super) selection_scroll: AutoScroll,
     pub(super) selection_scroll_pixels: f32,
@@ -177,6 +219,8 @@ pub struct Terminal {
     scrollback_limit: usize,
     allow_copy: bool,
     last_bell: Option<Instant>,
+    cursor_timer: Option<Task<()>>,
+    pub(super) cursor_off: bool,
 }
 
 pub(super) enum InputIssue {
@@ -217,13 +261,18 @@ impl Terminal {
             ),
             replies,
             parser: Processor::new(),
+            sync_timer: None,
             keyboard: Keyboard::default(),
+            #[cfg(windows)]
+            keypad_tracker: None,
             codec: TerminalCodec::new(encoding),
             grid,
             viewport: Bounds::default(),
             column_width: px(8.),
             mouse: Mouse::default(),
             search: super::search::Search::new(messages),
+            shell: Default::default(),
+            shell_labels: super::shell::Labels::new(messages),
             scroll_pixels: 0.,
             selection_scroll: AutoScroll::default(),
             selection_scroll_pixels: 0.,
@@ -252,6 +301,8 @@ impl Terminal {
             scrollback_limit,
             allow_copy,
             last_bell: None,
+            cursor_timer: None,
+            cursor_off: false,
         }
     }
 
@@ -260,17 +311,50 @@ impl Terminal {
         cx.notify();
     }
 
+    pub(super) fn reset_blink(&mut self) {
+        self.cursor_timer = None;
+        self.cursor_off = false;
+    }
+
+    pub(super) fn update_blink(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if !self.connected
+            || !self.focus.is_focused(window)
+            || !window.is_window_active()
+            || !self.term.cursor_style().blinking
+            || !self.term.mode().contains(TermMode::SHOW_CURSOR)
+            || cx.reduce_motion()
+            || !self.marked.is_empty()
+        {
+            self.reset_blink();
+        } else if self.cursor_timer.is_none() {
+            let clock = cx.background_executor().clone();
+            self.cursor_timer = Some(cx.spawn(async move |terminal, cx| {
+                clock.timer(Duration::from_millis(550)).await;
+                let _ = terminal.update(cx, |terminal, cx| {
+                    terminal.cursor_timer = None;
+                    terminal.cursor_off = !terminal.cursor_off;
+                    cx.notify();
+                });
+            }));
+        }
+    }
+
     pub fn set_connected(&mut self, connected: bool, cx: &mut Context<Self>) {
         if connected {
             self.send_resize(cx);
         } else {
             if self.connected {
                 self.parser.advance(&mut self.term, self.codec.finish());
+                if self.parser.sync_timeout().sync_timeout().is_some() {
+                    self.parser.stop_sync(&mut self.term);
+                }
+                self.sync_timer = None;
                 self.search.invalidate();
             }
             self.pending_resize = None;
             self.pending_focus = None;
             self.keyboard = Keyboard::default();
+            self.shell = Default::default();
             self.mouse = Mouse::default();
             self.input_issue = None;
             self.editing_input = false;
@@ -278,21 +362,75 @@ impl Terminal {
             self.marked.clear();
             self.marked_selection = 0..0;
         }
+        self.reset_blink();
         self.connected = connected;
+        self.update_keypad_tracker();
         cx.notify();
     }
 
-    pub fn receive(&mut self, bytes: &[u8], response: &mut Vec<u8>, window: &Window, cx: &App) {
+    fn schedule_sync_timeout(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Some(deadline) = self.parser.sync_timeout().sync_timeout() else {
+            self.sync_timer = None;
+            return;
+        };
+        // More output must not postpone the deadline. A new begin sequence can extend it.
+        if self.sync_timer.is_some() {
+            return;
+        }
+        let clock = cx.background_executor().clone();
+        self.sync_timer = Some(cx.spawn_in(window, async move |terminal, cx| {
+            clock
+                .timer(deadline.saturating_duration_since(Instant::now()))
+                .await;
+            let _ = terminal.update_in(cx, |terminal, window, cx| {
+                terminal.sync_timer = None;
+                let mut replies = Vec::new();
+                if terminal.receive(&[], &mut replies, window, cx) {
+                    cx.refresh_windows();
+                }
+                if !replies.is_empty() {
+                    let _ = terminal.sender.try_send(Command::Input(replies));
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    pub fn receive(
+        &mut self,
+        bytes: &[u8],
+        response: &mut Vec<u8>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         self.update_options(cx);
         self.search.invalidate();
         let previous_mode = *self.term.mode();
+        let cursor = (self.term.grid().cursor.point, self.term.cursor_style());
+        self.shell.expire_sync(
+            &mut self.term,
+            &mut self.parser,
+            Instant::now(),
+            self.scrollback_limit,
+        );
         self.keyboard
-            .advance(self.codec.decode(bytes), |chunk, reply| {
-                self.parser.advance(&mut self.term, chunk);
+            .advance(self.codec.decode(bytes), |chunk, reply, control| {
+                self.shell.advance(
+                    &mut self.term,
+                    &mut self.parser,
+                    chunk,
+                    control,
+                    self.scrollback_limit,
+                );
                 if let Some(reply) = reply {
                     self.replies.send_event(Event::PtyWrite(reply));
                 }
             });
+        self.schedule_sync_timeout(window, cx);
+        self.update_keypad_tracker();
+        if cursor != (self.term.grid().cursor.point, self.term.cursor_style()) {
+            self.reset_blink();
+        }
         if (previous_mode ^ *self.term.mode())
             .intersects(TermMode::MOUSE_MODE | TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL)
             && !self.term.mode().intersects(TermMode::MOUSE_MODE)
@@ -349,11 +487,13 @@ impl Terminal {
                 response.extend_from_slice(reply.as_bytes());
             }
         }
+        self.shell.update_title(replies.title)
     }
 
     pub(super) fn observe_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.focus_observers.is_empty() {
             self.focused = self.focus.is_focused(window) && window.is_window_active();
+            self.update_keypad_tracker();
             self.keyboard.reset_modifiers(window.modifiers());
             self.focus_observers = vec![
                 cx.on_focus(&self.focus, window, Self::focus_changed),
@@ -369,6 +509,7 @@ impl Terminal {
             return;
         }
         self.focused = focused;
+        self.update_keypad_tracker();
         if !focused {
             self.deactivate();
         } else {
@@ -398,12 +539,57 @@ impl Terminal {
             self.allow_copy = preferences.allow_osc52_copy;
             if limit < self.term.history_size() {
                 self.search.invalidate();
+                self.shell.trim(limit);
                 self.term.selection = None;
                 self.selection_scroll.stop();
             }
             self.term
                 .set_options(terminal_config(limit, self.allow_copy));
         }
+    }
+
+    pub(super) fn select_all(&mut self, cx: &mut Context<Self>) {
+        self.selection_scroll.stop();
+        select_buffer(&mut self.term);
+        if crate::appearance::terminal_preferences(cx).copy_on_selection {
+            self.copy(cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn clear_scrollback(&mut self, cx: &mut Context<Self>) {
+        self.selection_scroll.stop();
+        clear_history(&mut self.term, self.scrollback_limit, self.allow_copy);
+        self.shell.trim(0);
+        self.search.invalidate();
+        self.search.reset();
+        cx.notify();
+    }
+
+    pub(super) fn reset_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.deactivate();
+        self.sync_timer = None;
+        self.pending_focus = None;
+        self.parser = Processor::new();
+        self.codec.reset();
+        self.keyboard = Keyboard::default();
+        self.keyboard.reset_modifiers(window.modifiers());
+        self.replies.0.take();
+        self.term = Term::new(
+            terminal_config(self.scrollback_limit, self.allow_copy),
+            &self.grid,
+            self.replies.clone(),
+        );
+        self.shell = Default::default();
+        self.update_keypad_tracker();
+        self.history_prompt = None;
+        self.scroll_pixels = 0.;
+        self.selection_scroll_pixels = 0.;
+        self.marked.clear();
+        self.marked_selection = 0..0;
+        self.input_issue = None;
+        self.close_search(window, cx);
+        cx.refresh_windows();
     }
 
     pub fn copy(&self, cx: &App) -> bool {
@@ -493,6 +679,8 @@ impl Terminal {
             } else {
                 None
             };
+            self.reset_blink();
+            self.shell.follow_latest();
             self.term.scroll_display(Scroll::Bottom);
             self.term.selection = None;
             self.selection_scroll.stop();
@@ -595,7 +783,31 @@ impl Terminal {
         }
     }
 
+    fn distinguishes_keypad(&self) -> bool {
+        self.term.mode().contains(TermMode::APP_KEYPAD) || self.keyboard.distinguishes_keypad()
+    }
+
+    fn update_keypad_tracker(&mut self) {
+        #[cfg(windows)]
+        {
+            let active = self.connected && self.focused && self.distinguishes_keypad();
+            if active != self.keypad_tracker.is_some() {
+                self.keypad_tracker = active.then(super::keypad::Tracker::new);
+            }
+        }
+    }
+
+    fn keypad_key(&self, key: &Keystroke) -> Option<Keystroke> {
+        if self.distinguishes_keypad() {
+            super::keypad::normalize(key)
+        } else {
+            None
+        }
+    }
+
     pub(super) fn key_up(&mut self, key: &Keystroke, caps: bool, cx: &mut Context<Self>) -> bool {
+        let keypad = self.keypad_key(key);
+        let key = keypad.as_ref().unwrap_or(key);
         if self.connected
             && let Some(text) = self.keyboard.release(key, caps)
         {
@@ -611,6 +823,14 @@ impl Terminal {
         caps: bool,
         cx: &mut Context<Self>,
     ) -> bool {
+        let keypad = self
+            .keypad_key(&event.keystroke)
+            .map(|keystroke| gpui::KeyDownEvent {
+                keystroke,
+                is_held: event.is_held,
+                prefer_character_input: false,
+            });
+        let event = keypad.as_ref().unwrap_or(event);
         let key = &event.keystroke;
         let modifiers = key.modifiers;
         if !event.prefer_character_input
@@ -641,7 +861,8 @@ impl Terminal {
         if let Some(text) = encoded.or_else(|| encode_key(key, *self.term.mode(), self.backspace)) {
             let symbol = key.key.as_str();
             let editing = if !modifiers.alt
-                && (symbol == "enter" || modifiers.control && matches!(symbol, "c" | "j" | "m"))
+                && (matches!(symbol, "enter" | "kp_enter")
+                    || modifiers.control && matches!(symbol, "c" | "j" | "m"))
             {
                 Some(false)
             } else if matches!(symbol, "up" | "down" | "tab")
@@ -673,6 +894,56 @@ fn sanitize_paste(text: &str) -> String {
 mod tests {
     use super::*;
     use alacritty_terminal::{index::Column, term::cell::Flags};
+
+    #[test]
+    fn buffer_selection_and_scroll_clear_include_scrolled_off_rows() {
+        let grid = GridSize {
+            columns: 6,
+            rows: 2,
+            width: 0,
+            height: 0,
+        };
+        let mut term = Term::new(terminal_config(20, false), &grid, Replies::default());
+        let mut parser: Processor = Processor::new();
+        parser.advance(&mut term, b"old\r\nabc\r\ndef");
+        term.scroll_display(Scroll::Top);
+        select_buffer(&mut term);
+        assert_eq!(
+            term.selection_to_string().unwrap().trim_end(),
+            "old\nabc\ndef"
+        );
+        clear_history(&mut term, 20, false);
+        assert_eq!(term.grid().display_offset(), 0);
+        assert!(term.selection.is_none());
+        select_buffer(&mut term);
+        assert_eq!(term.selection_to_string().unwrap().trim_end(), "abc\ndef");
+        parser.advance(&mut term, b"\r\nghi\x1b[?1049h\x1b[Happ");
+        clear_history(&mut term, 20, false);
+        assert_eq!(term.grid()[term.topmost_line()][Column(0)].c, 'a');
+        parser.advance(&mut term, b"\x1b[?1049l");
+        assert_eq!(term.history_size(), 0);
+        parser.advance(&mut term, b"\r\njkl");
+        assert_eq!(term.history_size(), 1);
+    }
+
+    #[test]
+    fn osc_title_changes_are_coalesced_and_empty_titles_restore_the_host_name() {
+        let grid = GridSize {
+            columns: 20,
+            rows: 4,
+            width: 0,
+            height: 0,
+        };
+        let replies = Replies::default();
+        let mut term = Term::new(Config::default(), &grid, replies.clone());
+        let mut parser: Processor = Processor::new();
+        parser.advance(&mut term, b"\x1b]0;first\x07\x1b]2;build");
+        assert_eq!(replies.0.take().title, Some(Some("first".into())));
+        parser.advance(&mut term, b";log\x1b\\");
+        assert_eq!(replies.0.take().title, Some(Some("build;log".into())));
+        parser.advance(&mut term, b"\x1b]0;one\x07\x1b]2;\x07");
+        assert_eq!(replies.0.take().title, Some(None));
+    }
 
     #[test]
     fn osc52_requires_opt_in_and_never_returns_clipboard_contents() {

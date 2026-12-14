@@ -109,7 +109,7 @@ impl LocalTerminal {
                                     terminal.set_connected(true, cx);
                                 }
                                 Event::Output(bytes) => {
-                                    terminal.receive(&bytes, &mut replies, window, cx);
+                                    state_changed |= terminal.receive(&bytes, &mut replies, window, cx);
                                 }
                                 Event::Exited(result) => {
                                     this.state = State::Exited(result);

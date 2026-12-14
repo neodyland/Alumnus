@@ -23,6 +23,7 @@ impl Target {
 pub const DEFAULT_PORT: u16 = 22;
 
 pub enum Authentication {
+    Agent(Box<agent::Login>),
     Password {
         password: Zeroizing<String>,
         host_fingerprint: Option<String>,
@@ -54,7 +55,9 @@ impl Authentication {
     pub fn method(&self) -> MethodKind {
         match self {
             Self::Password { .. } => MethodKind::Password,
-            Self::PrivateKey { .. } | Self::StoredKey { .. } => MethodKind::PublicKey,
+            Self::Agent(_) | Self::PrivateKey { .. } | Self::StoredKey { .. } => {
+                MethodKind::PublicKey
+            }
             #[cfg(all(windows, feature = "windows-hello"))]
             Self::WindowsHello { .. } => MethodKind::PublicKey,
             Self::KeyboardInteractive => MethodKind::KeyboardInteractive,
@@ -66,6 +69,7 @@ impl Authentication {
 pub enum AuthNotice {
     Rejected,
     KeyUnavailable,
+    AgentUnavailable,
     SecurityKeyUnavailable,
     CredentialsHostChanged,
     MoreRequired,
@@ -160,6 +164,7 @@ pub enum Event {
         methods: Vec<MethodKind>,
         host_key: HostKey,
         notice: Option<AuthNotice>,
+        agent: Option<agent::Request>,
         answer: oneshot::Sender<Authentication>,
     },
     AuthenticationContinues(MethodKind),

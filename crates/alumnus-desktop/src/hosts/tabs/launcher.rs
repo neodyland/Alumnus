@@ -133,15 +133,16 @@ impl Hosts {
             });
         }
         results.extend(self.shell.tabs.iter().filter_map(|tab| {
+            let name = tab.label(cx);
             let (matches, detail) = match &tab.pane {
                 TabPane::Session { hostname, .. } => (
-                    [tab.name.as_str(), hostname]
+                    [name.as_str(), hostname]
                         .into_iter()
                         .any(|value| value.to_lowercase().contains(&lower)),
                     self.text(tr!("open_ssh_tab")),
                 ),
                 TabPane::Local { .. } | TabPane::SerialSetup { .. } => (
-                    tab.name.to_lowercase().contains(&lower),
+                    name.to_lowercase().contains(&lower),
                     if tab.is_serial(cx) {
                         self.text(tr!("serial"))
                     } else {
@@ -151,7 +152,7 @@ impl Hosts {
                 TabPane::Launcher(_) => return None,
             };
             matches.then(|| SearchResult {
-                name: tab.name.clone(),
+                name,
                 detail,
                 icon: if tab.is_serial(cx) {
                     SERIAL_ICON

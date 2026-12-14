@@ -95,6 +95,7 @@ pub struct Appearance {
     pub(super) runtime: Handle,
     pub(super) store: Option<Store>,
     pub(super) fonts: Option<[FontSetting; 2]>,
+    pub(super) local_shell: Option<super::local_terminal::ShellSetting>,
     pub(super) terminal_numbers: Option<[NumberSetting; 2]>,
     pub(super) preferences: AppearancePreferences,
     pub(super) pending: bool,
@@ -141,6 +142,7 @@ impl Appearance {
             runtime,
             store: None,
             fonts: None,
+            local_shell: None,
             terminal_numbers: None,
             preferences: AppearancePreferences::default(),
             pending: true,
@@ -181,6 +183,11 @@ impl Appearance {
                 if let Ok(Ok(preferences)) = preferences {
                     this.preferences = preferences;
                     this.store = Some(store);
+                    this.local_shell = Some(super::local_terminal::ShellSetting::new(
+                        this.preferences.local_terminal_path.as_deref(),
+                        window,
+                        cx,
+                    ));
                     this.terminal_numbers = Some(TerminalNumber::ALL.map(|field| {
                         NumberSetting::new(field, this.preferences.terminal, window, cx)
                     }));
@@ -230,7 +237,14 @@ impl Appearance {
                 ui::set_theme_preference(self.preferences.interface_theme(), window, cx);
             }
             Setting::Motion => cx.set_reduce_motion(self.preferences.reduce_motion),
-            Setting::LocalTerminalPath => {}
+            Setting::LocalTerminalPath => {
+                if self.error == Some(setting)
+                    && let Some(shell) = &self.local_shell
+                    && shell.autosave.is_none()
+                {
+                    shell.set_path(self.preferences.local_terminal_path.as_deref(), window, cx);
+                }
+            }
             Setting::Shortcuts => crate::shortcuts::install(&self.preferences.shortcuts, cx),
             Setting::Terminal
             | Setting::TerminalAppearance
@@ -317,7 +331,7 @@ impl Appearance {
 
     pub fn saving(&self) -> bool {
         self.store.is_some()
-            && (self.pending
+            && (!self.local_terminal_ready()
                 || self
                     .terminal_numbers
                     .iter()
@@ -794,7 +808,11 @@ impl Appearance {
                     .map(|numbers| self.terminal_number_settings(numbers)),
             )
             .child(self.post_quantum_setting(cx))
-            .child(self.local_terminal_settings(cx))
+            .children(
+                self.local_shell
+                    .as_ref()
+                    .map(|shell| self.local_terminal_settings(shell, cx)),
+            )
             .child(self.os_detection_settings(cx))
     }
 }

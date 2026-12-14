@@ -553,36 +553,43 @@ impl Hosts {
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let id = record.key().id;
-        let count = self
-            .group_members(library, id)
-            .filter(|record| matches!(record, Document::Profile { .. }))
-            .count();
-        let summary = self.text(tr!("group_host_count", count = count as u64));
-        let summary = self.vault_summary(library, summary);
+        let button = self.group_card_button(
+            Button::new(SharedString::from(format!("group-card-{library:?}-{id}"))),
+            library,
+            id,
+            name,
+        );
         self.editable_card_frame(
             library,
-            Button::new(SharedString::from(format!("group-card-{library:?}-{id}")))
-                .accessibility_label(name.to_owned())
-                .child(
-                    div()
-                        .flex()
-                        .w_full()
-                        .min_w_0()
-                        .items_center()
-                        .gap_3()
-                        .child(record_icon(library, EntityKind::Group))
-                        .child(ui::record_labels(name.to_owned(), summary)),
-                )
-                .on_click(
-                    cx.listener(move |this, _, window, cx| {
-                        this.open_group(library, id, window, cx)
-                    }),
-                ),
+            button.on_click(
+                cx.listener(move |this, _, window, cx| this.open_group(library, id, window, cx)),
+            ),
             record.clone(),
             self.text(tr!("edit_group")),
             inset,
             cx,
         )
+    }
+
+    pub(in crate::hosts) fn group_card_button(
+        &self,
+        button: Button,
+        library: Library,
+        id: uuid::Uuid,
+        name: &str,
+    ) -> Button {
+        let count = self
+            .group_members(library, id)
+            .filter(|record| matches!(record, Document::Profile { .. }))
+            .count();
+        let summary = self.text(tr!("group_host_count", count = count as u64));
+        button
+            .accessibility_label(name.to_owned())
+            .child(ui::record_card_content(
+                record_icon_name(library, EntityKind::Group),
+                name.to_owned(),
+                Some(self.vault_summary(library, summary)),
+            ))
     }
 
     pub(in crate::hosts) fn open_group(
@@ -614,8 +621,54 @@ impl Hosts {
         inset: Pixels,
         cx: &Context<Self>,
     ) -> Option<impl IntoElement> {
+        let key = record.key();
+        let id = key.id;
+        let selected = self
+            .selection
+            .as_ref()
+            .map(|_| self.is_host_selected(library, id));
+        let button = self.host_card_button(
+            Button::new(SharedString::from(format!("host-card-{library:?}-{id}"))),
+            library,
+            record,
+            selected,
+            cx,
+        )?;
+        let profile = record.clone();
+        Some(self.editable_card_frame(
+            library,
+            button.on_click(
+                cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+                    let modifiers = event.modifiers();
+                    if this.selection.is_some()
+                        || (modifiers.control || modifiers.platform)
+                            && this.can_select_hosts(library)
+                    {
+                        this.toggle_host_selection(library, id, window, cx);
+                    } else if event.click_count() >= 2 {
+                        this.open_session(library, &profile, window, cx);
+                    } else {
+                        this.selected_host = Some((library, key));
+                        cx.notify();
+                    }
+                }),
+            ),
+            record.clone(),
+            self.text(tr!("edit_connection")),
+            inset,
+            cx,
+        ))
+    }
+
+    pub(in crate::hosts) fn host_card_button(
+        &self,
+        button: Button,
+        library: Library,
+        record: &Document,
+        selected: Option<bool>,
+        cx: &App,
+    ) -> Option<Button> {
         let Document::Profile {
-            id,
             name,
             host,
             port,
@@ -640,11 +693,6 @@ impl Hosts {
             .as_ref()
             .and_then(|store| store.remote_platform(host, port))
             .map(super::super::platform::PlatformBadge::from);
-        let editable = record.clone();
-        let record = record.clone();
-        let key = record.key();
-        let id = *id;
-        let selected = self.is_host_selected(library, id);
         let storage = match library {
             Library::Local => self.text(tr!("host_card_local")),
             Library::Cloud(_) => {
@@ -694,48 +742,25 @@ impl Hosts {
             tooltip
         };
         Some(
-            self.editable_card_frame(
-                library,
-                Button::new(SharedString::from(format!("host-card-{library:?}-{id}")))
-                    .accessibility_label(name.clone())
-                    .tooltip(tooltip)
-                    .child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .when(self.selection.is_some(), |row| {
-                                row.child(self.selection_mark(selected))
-                            })
-                            .child(platform.map_or_else(
-                                || record_icon(library, EntityKind::Profile),
-                                super::super::platform::PlatformBadge::icon,
-                            ))
-                            .child(ui::record_labels(name.clone(), summary)),
-                    )
-                    .on_click(
-                        cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
-                            let modifiers = event.modifiers();
-                            if this.selection.is_some()
-                                || (modifiers.control || modifiers.platform)
-                                    && this.can_select_hosts(library)
-                            {
-                                this.toggle_host_selection(library, id, window, cx);
-                            } else if event.click_count() >= 2 {
-                                this.open_session(library, &record, window, cx);
-                            } else {
-                                this.selected_host = Some((library, key));
-                                cx.notify();
-                            }
-                        }),
-                    ),
-                editable,
-                self.text(tr!("edit_connection")),
-                inset,
-                cx,
-            ),
+            button
+                .accessibility_label(name.clone())
+                .tooltip(tooltip)
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .when_some(selected, |row, selected| {
+                            row.child(self.selection_mark(selected))
+                        })
+                        .child(platform.map_or_else(
+                            || record_icon(library, EntityKind::Profile),
+                            super::super::platform::PlatformBadge::icon,
+                        ))
+                        .child(ui::record_labels(name.clone(), summary)),
+                ),
         )
     }
 

@@ -168,6 +168,7 @@ fn report(
 
 impl Terminal {
     pub(crate) fn deactivate(&mut self) {
+        self.reset_blink();
         self.selection_scroll.stop();
         self.mouse.release_all(*self.term.mode());
         let releases = self.keyboard.release_all();

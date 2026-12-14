@@ -47,6 +47,7 @@ pub(super) async fn authenticate(
             deliver(
                 events,
                 Event::Authenticate {
+                    agent: session.agent_session_binding().cloned().map(agent::Request),
                     methods: offered,
                     host_key: host_key.clone(),
                     notice,
@@ -59,6 +60,7 @@ pub(super) async fn authenticate(
         if !methods.contains(&auth.method()) {
             return Err(Error::UnsupportedAuthentication);
         }
+        let agent = matches!(auth, Authentication::Agent(_));
         match authenticate_with(session, username, auth, host_key, events).await {
             Ok(AuthResult::Success) => return Ok(()),
             Ok(AuthResult::Failure {
@@ -72,6 +74,7 @@ pub(super) async fn authenticate(
                     AuthNotice::Rejected
                 });
             }
+            Err(Error::Key(_)) if agent => notice = Some(AuthNotice::AgentUnavailable),
             Err(Error::Key(_)) => notice = Some(AuthNotice::KeyUnavailable),
             #[cfg(all(windows, any(feature = "windows-hello", feature = "fido2")))]
             Err(Error::WebAuthn(webauthn::Error::Cancelled)) => notice = None,
@@ -110,6 +113,7 @@ pub(super) async fn authenticate_with(
         return Err(Error::CredentialsHostChanged);
     }
     let result = match auth {
+        Authentication::Agent(login) => login.authenticate(session, username).await?,
         Authentication::Password { password, .. } => {
             session
                 .authenticate_password(username, password.as_str())

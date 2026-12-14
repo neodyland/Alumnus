@@ -2,6 +2,7 @@ use gpui::{Window, WindowControlArea, div, prelude::*, px};
 use gpui_component::{
     Disableable as _, TitleBar,
     button::{Button, ButtonVariants as _},
+    menu::{DropdownMenu as _, PopupMenuItem},
 };
 use gpui_kit_assets::IconName;
 
@@ -11,8 +12,8 @@ use crate::hosts::{
 };
 use crate::{
     shortcuts::{
-        NextTab, OpenLocalTerminal, OpenSftp, OpenSnippets, PreviousTab, SwitchToTab,
-        ToggleTerminalPanel,
+        ClearScrollback, NextTab, OpenLocalTerminal, OpenSftp, OpenSnippets, PreviousTab,
+        ResetTerminal, SelectAllTerminal, SwitchToTab, ToggleTerminalPanel,
     },
     tr,
     ui::{self, CANVAS, CHROME, CONTROL, DIVIDER, ERROR, MUTED, SELECTED, SURFACE, TEXT},
@@ -142,6 +143,10 @@ impl Hosts {
             .when_some(
                 active.and_then(|tab| tab.panel_terminal(cx)),
                 |bar, terminal| {
+                    let focus = terminal.read(cx).focus.clone();
+                    let select = self.text(tr!("terminal_select_all"));
+                    let clear = self.text(tr!("terminal_clear_scrollback"));
+                    let reset = self.text(tr!("terminal_reset"));
                     let mut label = self.text(tr!("terminal_find"));
                     if let Some(hint) = crate::shortcuts::Shortcut::Find.hint(cx) {
                         label.push_str(&format!(" ({hint})"));
@@ -154,6 +159,30 @@ impl Hosts {
                                 terminal
                                     .update(cx, |terminal, cx| terminal.open_search(window, cx));
                             }),
+                    )
+                    .child(
+                        ui::icon_button(
+                            "terminal-actions",
+                            IconName::Ellipsis,
+                            self.text(tr!("terminal_actions")),
+                        )
+                        .ghost()
+                        .dropdown_menu(move |menu, _, _| {
+                            menu.action_context(focus.clone())
+                                .item(
+                                    PopupMenuItem::new(select.clone())
+                                        .action(Box::new(SelectAllTerminal)),
+                                )
+                                .separator()
+                                .item(
+                                    PopupMenuItem::new(clear.clone())
+                                        .action(Box::new(ClearScrollback)),
+                                )
+                                .item(
+                                    PopupMenuItem::new(reset.clone())
+                                        .action(Box::new(ResetTerminal)),
+                                )
+                        }),
                     )
                     .child(self.terminal_panel_toggle_button(cx))
                 },

@@ -386,9 +386,10 @@ impl Render for Hosts {
             };
         let terminal_tools = self.terminal_tools_panel(window, cx);
         let snippet_tools_open = terminal_tools.is_some()
-            && self
-                .active_tab()
-                .is_some_and(|tab| tab.terminal_panel.auxiliary_open(window));
+            && self.active_tab().is_some_and(|tab| {
+                tab.terminal_panel
+                    .auxiliary_open(self.terminal_panel_open(window))
+            });
         let tab = self.active_tab();
         let no_tab = tab.is_none();
         let body = match (tab.map(|tab| &tab.pane), self.shell.workspace) {

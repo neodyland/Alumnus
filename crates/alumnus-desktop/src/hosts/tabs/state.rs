@@ -219,6 +219,26 @@ impl Hosts {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.show_details
+            && self.shell.active_tab.is_none()
+            && self
+                .editor
+                .as_ref()
+                .is_some_and(|editor| editor.library == library && editor.key == document.key())
+        {
+            self.connect_from_editor(window, cx);
+        } else {
+            self.open_profile_session(library, document, window, cx);
+        }
+    }
+
+    pub(in crate::hosts) fn open_profile_session(
+        &mut self,
+        library: Library,
+        document: &Document,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(id) = self.add_profile_tab(library, document, window, cx) {
             self.switch_tab(Some(id), window, cx);
         }
@@ -284,6 +304,8 @@ impl Hosts {
         };
         let (id, target) = self.effective_profile_target(library, document)?;
         let defaults = self.profile_group_defaults(library, document);
+        let mut terminal = terminal.clone();
+        terminal.inherit_group_defaults(&defaults);
 
         let jump_hosts = super::super::host_chain::effective_jump_hosts(
             jump_hosts.as_deref(),
@@ -297,17 +319,11 @@ impl Hosts {
                 name: name.clone(),
                 target,
                 proxy: document
-                    .proxy()
-                    .map(|settings| self.proxy_profile(library, id, settings.clone())),
+                    .proxy_in(self.library_documents(library))
+                    .map(|(owner, settings)| self.proxy_profile(library, owner, settings.clone())),
                 hops: jumps,
                 backspace: backspace.or(defaults.backspace).unwrap_or_default(),
-                terminal: TerminalSettings {
-                    encoding: terminal.encoding.or(defaults.encoding),
-                    theme: terminal.theme.or(defaults.theme),
-                    startup_snippet: terminal.startup_snippet,
-                    environment: terminal.environment.clone(),
-                    mosh: terminal.mosh,
-                },
+                terminal,
             },
             credentials: GroupCredentials::new(document, defaults.identity),
         })
@@ -559,25 +575,39 @@ impl Hosts {
                 let (_, mut target) = self
                     .effective_profile_target(library, document)
                     .ok_or(*id)?;
-                let defaults = self.profile_group_defaults(library, document);
-
-                let configured = self.session_credentials(
+                let configured = self.profile_session_credentials(
                     RecentHost { library, id: *id },
+                    document,
                     &mut target,
-                    GroupCredentials::new(document, defaults.identity),
                     cx,
                 );
                 Ok(SessionHop {
                     name: name.clone(),
                     target,
-                    proxy: document
-                        .proxy()
-                        .map(|settings| self.proxy_profile(library, *id, settings.clone())),
+                    proxy: document.proxy_in(self.library_documents(library)).map(
+                        |(owner, settings)| self.proxy_profile(library, owner, settings.clone()),
+                    ),
                     profile: self.credential_scope(library).map(|scope| (scope, *id)),
                     configured,
                 })
             })
             .collect()
+    }
+
+    pub(in crate::hosts) fn profile_session_credentials(
+        &self,
+        profile: RecentHost,
+        document: &Document,
+        target: &mut Target,
+        cx: &App,
+    ) -> Option<ConfiguredCredentials> {
+        let defaults = self.profile_group_defaults(profile.library, document);
+        self.session_credentials(
+            profile,
+            target,
+            GroupCredentials::new(document, defaults.identity),
+            cx,
+        )
     }
 
     pub(super) fn session_credentials(
@@ -595,6 +625,9 @@ impl Hosts {
             target.username.clear();
         }
         let association = self.association(profile.library, profile.id, target)?;
+        let team = self
+            .cloud
+            .team_credential_access(profile.library, profile.id);
         if !preferred
             && let Some((_, username, credentials)) =
                 self.keychain.read(cx).identity_for(&association)
@@ -602,6 +635,7 @@ impl Hosts {
             target.username = username;
             return Some(ConfiguredCredentials {
                 association,
+                team,
                 host: Some(credentials),
                 inherited: None,
                 prefer_group: false,
@@ -627,6 +661,7 @@ impl Hosts {
                 crate::keychain::Keychain::identity_credentials(identity, Some(&association))
             });
         Some(ConfiguredCredentials {
+            team,
             ambiguous_identity: !preferred
                 && self
                     .keychain
@@ -669,8 +704,16 @@ impl Hosts {
     ) {
         self.shell.tab_switcher = None;
         if id.is_some() {
+            if self.shell.active_tab.is_none() && self.shell.workspace == Workspace::ImportExport {
+                self.leave_export(window, cx);
+            }
             self.selection = None;
             self.flush_editor(cx);
+        }
+        if self.shell.active_tab != id
+            && let Some(terminal) = self.active_tab().and_then(|tab| tab.panel_terminal(cx))
+        {
+            terminal.update(cx, |terminal, _| terminal.deactivate());
         }
         self.shell.active_tab = id;
         let logs_visible = id.is_none() && self.shell.workspace == Workspace::Logs;
@@ -705,12 +748,21 @@ impl Hosts {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.snippets.remove_pending_run(id);
         let Some(index) = self.shell.tabs.iter().position(|tab| tab.id == id) else {
             return;
         };
+        if self.shell.tabs[index]
+            .session()
+            .is_some_and(|session| session.read(cx).compatibility_saving(cx))
+        {
+            return;
+        }
+        self.snippets.remove_pending_run(id);
         if let Some(session) = self.shell.tabs.remove(index).session() {
-            session.update(cx, |session, cx| session.disconnect(cx));
+            session.update(cx, |session, cx| {
+                session.cancel_startup_prompt(window, cx);
+                session.disconnect(cx);
+            });
         }
         if self.shell.active_tab == Some(id) {
             let next = self

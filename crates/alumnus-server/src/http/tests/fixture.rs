@@ -3,6 +3,7 @@ use super::*;
 pub(super) const ISSUER: &str = "https://identity.example.test";
 pub(super) const AUDIENCE: &str = "https://sync.example.test";
 pub(super) const KEY_ID: &str = "test-signing-key";
+const TEAM_CREDENTIAL_KEY: [u8; 32] = [17; 32];
 
 pub(super) struct TestApi {
     pub(super) api: SyncApi,
@@ -17,6 +18,10 @@ pub(super) struct TestApi {
 
 impl TestApi {
     pub(super) async fn restart(&mut self, pool: PgPool) {
+        self.restart_with_team_key(pool, TEAM_CREDENTIAL_KEY).await;
+    }
+
+    pub(super) async fn restart_with_team_key(&mut self, pool: PgPool, key: [u8; 32]) {
         self.handle.graceful_shutdown(Some(Duration::from_secs(1)));
         tokio::time::timeout(Duration::from_secs(5), &mut self.server)
             .await
@@ -27,6 +32,7 @@ impl TestApi {
             self.jwks.clone(),
             self.listener.try_clone().unwrap(),
             self.tls.clone(),
+            key,
             std::convert::identity,
         )
         .await;
@@ -46,6 +52,7 @@ pub(super) async fn serve(
     jwks: reqwest::Url,
     listener: StdListener,
     tls: RustlsConfig,
+    team_credential_key: [u8; 32],
     wrap: impl FnOnce(Router) -> Router,
 ) -> (Handle<SocketAddr>, JoinHandle<()>) {
     let auth = JwtVerifier::new(
@@ -57,7 +64,9 @@ pub(super) async fn serve(
     .await
     .unwrap();
     let password = PasswordAuth::new(pool.clone());
-    let sync = SyncService::new(pool, CursorCodec::new(&[42; 32], Uuid::new_v4()).unwrap());
+    let sync = SyncService::new(pool, CursorCodec::new(&[42; 32], Uuid::new_v4()).unwrap())
+        .with_team_credential_key(&team_credential_key)
+        .unwrap();
     let identity = crate::identity::Identity::with_verifier(
         auth,
         crate::identity::Settings {
@@ -131,6 +140,7 @@ pub(super) async fn setup(pool: PgPool, wrap: impl FnOnce(Router) -> Router) -> 
         jwks.clone(),
         listener.try_clone().unwrap(),
         tls.clone(),
+        TEAM_CREDENTIAL_KEY,
         wrap,
     )
     .await;

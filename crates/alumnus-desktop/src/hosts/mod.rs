@@ -33,6 +33,7 @@ mod group_picker;
 mod group_settings;
 mod host_chain;
 mod host_credentials;
+mod host_export;
 mod host_import;
 mod key_export;
 mod known_hosts;

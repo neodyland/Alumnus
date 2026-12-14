@@ -14,6 +14,7 @@ use super::{
     membership_move::MembershipMove,
 };
 use crate::{
+    device_data::{DataReset, ResetOnExit},
     keychain::{MovingIdentityLink, RelinkedIdentity},
     tr,
     ui::debounce_save,
@@ -25,6 +26,7 @@ pub(super) struct Autosave {
     queue: VecDeque<SaveRequest>,
     running: Option<SaveRequest>,
     close_after: Option<AnyWindowHandle>,
+    reset: Option<DataReset>,
     sync_needed: bool,
 }
 
@@ -83,6 +85,7 @@ struct SaveRequest {
     original: Option<Document>,
     document: Document,
     kind: SaveKind,
+    personal_credentials_edited: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -198,7 +201,7 @@ impl Hosts {
             .active_document(editor)
             .or(editor.original.as_ref());
         if let Ok(document) = editor.document(cx)
-            && (credentials_dirty
+            && ((credentials_dirty && !editor.has_invalid_personal_username())
                 || (self.cloud.can_write(editor.library) && base != Some(&document)))
         {
             self.autosave.timer = Some(debounce_save(cx, Self::flush_editor));
@@ -302,40 +305,75 @@ impl Hosts {
             .map(|save| &save.document)
             .or(original.as_ref());
         if base != Some(&document) {
+            let personal_credentials_edited = matches!(kind, SaveKind::Editor)
+                && matches!(library, Library::Team(..))
+                && self
+                    .editor
+                    .as_ref()
+                    .is_some_and(|editor| editor.draft == draft)
+                && self
+                    .effective_profile_target(library, &document)
+                    .and_then(|(id, target)| self.association(library, id, &target))
+                    .is_some_and(|id| self.credentials_for_move(&id, false, cx).is_some());
             self.autosave.queue.push_back(SaveRequest {
                 draft,
                 target,
                 original,
                 document,
                 kind,
+                personal_credentials_edited,
             });
         }
         self.start_autosave(cx);
         cx.notify();
     }
 
-    fn membership_credentials(
+    fn profile_port_move(
         &self,
         request: &SaveRequest,
         cx: &Context<Self>,
-    ) -> Result<Option<(Store, ProfilePortMove, Vec<RelinkedIdentity>)>, Failure> {
-        if !matches!(request.kind, SaveKind::Membership { .. }) {
-            return Ok(None);
-        }
+    ) -> Option<(Library, ProfilePortMove)> {
         let library = match request.target {
             SaveTarget::Local(_) => Library::Local,
             SaveTarget::Cloud(library, _) => library,
         };
-        let movement = (|| {
-            let (id, source) =
-                self.effective_profile_target(library, request.original.as_ref()?)?;
-            let (_, destination) = self.effective_profile_target(library, &request.document)?;
-            let scope = self.credential_scope(library)?;
-            ProfilePortMove::new(&scope, id, source, &destination, library.connection())
-        })();
-        let Some(movement) = movement else {
-            return Ok(None);
+        let team = matches!(library, Library::Team(..));
+        match request.kind {
+            SaveKind::Membership { .. } => {}
+            SaveKind::Editor if team && !request.personal_credentials_edited => {}
+            _ => return None,
+        }
+        let (id, source) = self.effective_profile_target(library, request.original.as_ref()?)?;
+        let (_, destination) = self.effective_profile_target(library, &request.document)?;
+        let scope = self.credential_scope(library)?;
+        let linked_username = if team && matches!(request.kind, SaveKind::Membership { .. }) {
+            let association = self.association(library, id, &source)?;
+            self.keychain
+                .read(cx)
+                .linked_username(&association)
+                .map(str::to_owned)
+        } else {
+            None
         };
+        let movement = ProfilePortMove::new(
+            &scope,
+            id,
+            source,
+            &destination,
+            library.connection(),
+            team,
+            linked_username,
+        )?;
+        Some((library, movement))
+    }
+
+    fn membership_identity_links(
+        &self,
+        library: Library,
+        movement: &ProfilePortMove,
+        document: &Document,
+        cx: &Context<Self>,
+    ) -> Result<Vec<RelinkedIdentity>, Failure> {
         let keychain = self.keychain.read(cx);
         if keychain.has_identity_link(&movement.from) && keychain.has_identity_link(&movement.to) {
             return Err(Failure::Conflict);
@@ -344,17 +382,16 @@ impl Hosts {
             &[MovingIdentityLink {
                 from: movement.from.clone(),
                 to: Some(movement.to.clone()),
-                label: self.document_summary(&request.document),
+                label: self.document_summary(document),
                 requires_pin: false,
             }],
             &[],
-            library.personal_connection(),
+            library.connection(),
         );
         if !detached.is_empty() {
             return Err(Failure::Conflict);
         }
-        let store = self.library_store.database.clone().ok_or(Failure::Write)?;
-        Ok(Some((store, movement, links)))
+        Ok(links)
     }
 
     pub(super) fn start_autosave(&mut self, cx: &mut Context<Self>) {
@@ -401,46 +438,67 @@ impl Hosts {
             }
             Some(old)
         })();
-        let credentials = self.membership_credentials(&write, cx);
+        let port_change = self.profile_port_move(&write, cx);
+        let links = match &port_change {
+            Some((library, movement)) if matches!(write.kind, SaveKind::Membership { .. }) => {
+                self.membership_identity_links(*library, movement, &write.document, cx)
+            }
+            _ => Ok(Vec::new()),
+        };
+        let pending_credentials = port_change
+            .as_ref()
+            .and_then(|(_, movement)| self.credential_writes.latest(&movement.from));
+        let store = self.library_store.database.clone();
         let key = write.document.key();
         let work = self.runtime.spawn(async move {
             let mut cleaned = true;
             let mut identity_links = Vec::new();
-            if let Some((store, movement, edits)) = credentials? {
-                let fingerprint = store
-                    .saved_host_key(&movement.source.host, movement.source.port)
-                    .await
-                    .map_err(|_| Failure::Write)?
-                    .map(|key| key.fingerprint);
-                let mut links = Vec::with_capacity(edits.len());
-                let mut identities = Vec::with_capacity(edits.len());
-                for mut edit in edits {
-                    for link in &mut edit.identity.links {
-                        if link.association == movement.to && link.fingerprint.is_none() {
-                            link.fingerprint = Some(
-                                fingerprint
-                                    .clone()
-                                    .ok_or(Failure::Credentials(MoveFailure::UnverifiedSource))?,
-                            );
-                        }
-                    }
-                    links.push(
-                        edit.vault
-                            .prepare_identity_link_edit(edit.previous, edit.identity.clone())
-                            .await
-                            .map_err(|_| Failure::Credentials(MoveFailure::Credentials))?,
-                    );
-                    identities.push(edit.identity);
+            let edits = links?;
+            match port_change {
+                Some((_, movement)) if matches!(write.kind, SaveKind::Editor) => {
+                    let store = store.ok_or(Failure::Write)?;
+                    let (result, removed) = movement
+                        .transfer_username(&store, pending_credentials, write.write(&[]))
+                        .await
+                        .map_err(Failure::Credentials)?;
+                    result?;
+                    cleaned = removed;
                 }
-                let (result, removed) = movement
-                    .transfer(&store, fingerprint, write.write(&links))
-                    .await
-                    .map_err(Failure::Credentials)?;
-                result?;
-                cleaned = removed;
-                identity_links = links.into_iter().zip(identities).collect();
-            } else {
-                write.write(&[]).await?;
+                Some((_, movement)) => {
+                    let store = store.ok_or(Failure::Write)?;
+                    let fingerprint = store
+                        .saved_host_key(&movement.source.host, movement.source.port)
+                        .await
+                        .map_err(|_| Failure::Write)?
+                        .map(|key| key.fingerprint);
+                    let mut links = Vec::with_capacity(edits.len());
+                    let mut identities = Vec::with_capacity(edits.len());
+                    for mut edit in edits {
+                        for link in &mut edit.identity.links {
+                            if link.association == movement.to && link.fingerprint.is_none() {
+                                link.fingerprint =
+                                    Some(fingerprint.clone().ok_or(Failure::Credentials(
+                                        MoveFailure::UnverifiedSource,
+                                    ))?);
+                            }
+                        }
+                        links.push(
+                            edit.vault
+                                .prepare_identity_link_edit(edit.previous, edit.identity.clone())
+                                .await
+                                .map_err(|_| Failure::Credentials(MoveFailure::Credentials))?,
+                        );
+                        identities.push(edit.identity);
+                    }
+                    let (result, removed) = movement
+                        .transfer(&store, fingerprint, write.write(&links))
+                        .await
+                        .map_err(Failure::Credentials)?;
+                    result?;
+                    cleaned = removed;
+                    identity_links = links.into_iter().zip(identities).collect();
+                }
+                None => write.write(&[]).await?,
             }
             let view = write.view().await?;
             let accepted = match &view {
@@ -590,6 +648,72 @@ impl Hosts {
 
     pub(super) fn cancel_deferred_close(&mut self) {
         self.autosave.close_after = None;
+        self.autosave.reset = None;
+    }
+
+    pub(crate) fn cache_reset_targets(&self) -> Vec<(Uuid, String)> {
+        self.cloud
+            .libraries()
+            .filter_map(|library| match library {
+                Library::Cloud(id) => Some((id, library.label(self))),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub(crate) fn confirm_data_reset(
+        &self,
+        action: DataReset,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (title, description) = match action {
+            DataReset::SyncCache(id) => {
+                if !self
+                    .cloud
+                    .libraries()
+                    .any(|library| library == Library::Cloud(id))
+                {
+                    return;
+                }
+                let name = Library::Cloud(id).label(self);
+                (
+                    self.text(tr!("reset_sync_cache")),
+                    self.text(tr!("confirm_reset_sync_cache", account = name.as_str())),
+                )
+            }
+            DataReset::Device => (
+                self.text(tr!("reset_device_data")),
+                self.text(tr!("confirm_reset_device_data")),
+            ),
+        };
+        use crate::ui::confirmation_dialog::{Confirmation, confirm_action};
+        confirm_action(
+            window,
+            cx,
+            self.messages.clone(),
+            Confirmation {
+                action_label: title.clone(),
+                title,
+                description,
+                action_id: "confirm-data-reset",
+                destructive: true,
+                enabled: true,
+            },
+            move |hosts, window, cx| {
+                hosts.autosave.reset = Some(action);
+                hosts.resume_close(window, cx);
+            },
+        );
+    }
+
+    fn data_reset_blocked(&self, cx: &Context<Self>) -> bool {
+        self.cloud.signing_in()
+            || self.incomplete_inspector(cx).is_some()
+            || self.keychain.read(cx).incomplete_draft(cx).is_some()
+            || self.appearance.read(cx).invalid_terminal_numbers(cx)
+            || self.sftp_reset_blocked(cx)
+            || matches!(self.autosave.reset, Some(DataReset::SyncCache(id)) if self.library_store.database.is_none() || !self.cloud.libraries().any(|library| library == Library::Cloud(id)))
     }
 
     fn writes_pending(&self, cx: &Context<Self>) -> bool {
@@ -598,6 +722,7 @@ impl Hosts {
             || self.removing_records
             || self.known_hosts.read(cx).writing()
             || self.cloud.saving_default_storage
+            || self.cloud.saving_vault_archive()
             || self.autosave.busy()
             || self.credential_writes.busy()
             || self.keychain.read(cx).writes_pending()
@@ -628,6 +753,13 @@ impl Hosts {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.autosave.reset.is_some() && self.data_reset_blocked(cx) {
+            self.cancel_deferred_close();
+            self.appearance.update(cx, |appearance, cx| {
+                appearance.report_data_reset_blocked(cx)
+            });
+            return false;
+        }
         if self.sftp.transfer_active(cx) {
             self.open_sftp(window, cx);
             return false;
@@ -682,7 +814,11 @@ impl Hosts {
             self.autosave.close_after = Some(window.window_handle());
             false
         } else {
-            self.sftp_ready_to_exit(window, cx)
+            let ready = self.sftp_ready_to_exit(window, cx);
+            if ready && let Some(reset) = self.autosave.reset.take() {
+                cx.global::<ResetOnExit>().0.set(Some(reset));
+            }
+            ready
         }
     }
 }

@@ -595,6 +595,15 @@ impl Hosts {
         false
     }
 
+    pub(in crate::hosts) fn sftp_reset_blocked(&self, cx: &App) -> bool {
+        self.sftp.transfer_active(cx)
+            || self
+                .sftp
+                .panes
+                .iter()
+                .any(|pane| pane.copy_checks(cx).next().is_some())
+    }
+
     fn close_sftp_and_exit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.sftp.transfer_active(cx) {
             self.open_sftp(window, cx);

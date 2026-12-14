@@ -9,7 +9,7 @@ use alacritty_terminal::{
     Term,
     event::{Event, EventListener, WindowSize},
     grid::{Dimensions, Scroll},
-    term::{Config, Osc52, TermMode},
+    term::{ClipboardType, Config, Osc52, TermMode},
     vte::ansi::Processor,
 };
 use alumnus_client_core::ssh::{Command, TerminalSize};
@@ -18,13 +18,16 @@ use gpui::{
     App, Bounds, ClipboardItem, FocusHandle, Global, Keystroke, Pixels, PromptButton, PromptLevel,
     SharedString, Task, Window, prelude::*, px,
 };
+use gpui_base::AutoScroll;
 use mf2::native::NativeI18n;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use super::{
     appearance::TerminalAppearance,
     encoding::TerminalCodec,
+    keyboard::Keyboard,
     keys::encode_key,
+    mouse::Mouse,
     render::{index_color, rgb_channels},
 };
 
@@ -32,10 +35,16 @@ pub struct TerminalFont(pub Option<SharedString>);
 
 impl Global for TerminalFont {}
 
-fn terminal_config(scrolling_history: usize) -> Config {
+fn terminal_config(scrolling_history: usize, allow_copy: bool) -> Config {
     Config {
         scrolling_history,
-        osc52: Osc52::Disabled,
+        // Keyboard answers CSI ? u in order with the other PTY replies.
+        kitty_keyboard: false,
+        osc52: if allow_copy {
+            Osc52::OnlyCopy
+        } else {
+            Osc52::Disabled
+        },
         ..Config::default()
     }
 }
@@ -98,6 +107,7 @@ pub(super) struct Replies(Rc<RefCell<ReplyQueue>>);
 struct ReplyQueue {
     events: Vec<Event>,
     bell: bool,
+    clipboard: Option<String>,
 }
 const BELL_INTERVAL: Duration = Duration::from_millis(250);
 
@@ -106,6 +116,12 @@ const MAX_REPLY_BYTES: usize = 4096;
 
 impl EventListener for Replies {
     fn send_event(&self, event: Event) {
+        if let Event::ClipboardStore(ClipboardType::Clipboard, text) = event {
+            if text.len() <= 1024 * 1024 && !text.contains('\0') {
+                self.0.borrow_mut().clipboard = Some(text);
+            }
+            return;
+        }
         if matches!(event, Event::Bell) {
             self.0.borrow_mut().bell = true;
             return;
@@ -127,16 +143,24 @@ impl EventListener for Replies {
 
 pub struct Terminal {
     pub focus: FocusHandle,
+    focus_observers: Vec<gpui::Subscription>,
+    focused: bool,
+    pending_focus: Option<Task<()>>,
     pub(super) sender: mpsc::Sender<Command>,
     pub(super) pending_resize: Option<Task<()>>,
     pub(super) term: Term<Replies>,
     pub(super) replies: Replies,
     pub(super) parser: Processor,
+    pub(super) keyboard: Keyboard,
     pub(super) codec: TerminalCodec,
     pub(super) grid: GridSize,
     pub(super) viewport: Bounds<Pixels>,
     pub(super) column_width: Pixels,
+    pub(super) mouse: Mouse,
+    pub(super) search: super::search::Search,
     pub(super) scroll_pixels: f32,
+    pub(super) selection_scroll: AutoScroll,
+    pub(super) selection_scroll_pixels: f32,
     pub(super) marked: String,
     pub(super) marked_selection: Range<usize>,
     pub(super) connected: bool,
@@ -147,9 +171,11 @@ pub struct Terminal {
     pub(super) busy_text: String,
     pub(super) unmappable_text: String,
     pub(super) paste_prompt: [String; 4],
+    pub(super) link_prompt: [String; 3],
     pub(super) appearance: TerminalAppearance,
     pub(super) backspace: BackspaceMode,
     scrollback_limit: usize,
+    allow_copy: bool,
     last_bell: Option<Instant>,
 }
 
@@ -174,19 +200,33 @@ impl Terminal {
             height: 0,
         };
         let replies = Replies::default();
-        let scrollback_limit = crate::appearance::terminal_preferences(cx).scrollback_limit();
+        let preferences = crate::appearance::terminal_preferences(cx);
+        let scrollback_limit = preferences.scrollback_limit();
+        let allow_copy = preferences.allow_osc52_copy;
         Self {
             focus: cx.focus_handle(),
+            focused: false,
+            pending_focus: None,
+            focus_observers: Vec::new(),
             sender,
             pending_resize: None,
-            term: Term::new(terminal_config(scrollback_limit), &grid, replies.clone()),
+            term: Term::new(
+                terminal_config(scrollback_limit, allow_copy),
+                &grid,
+                replies.clone(),
+            ),
             replies,
             parser: Processor::new(),
+            keyboard: Keyboard::default(),
             codec: TerminalCodec::new(encoding),
             grid,
             viewport: Bounds::default(),
             column_width: px(8.),
+            mouse: Mouse::default(),
+            search: super::search::Search::new(messages),
             scroll_pixels: 0.,
+            selection_scroll: AutoScroll::default(),
+            selection_scroll_pixels: 0.,
             marked: String::new(),
             marked_selection: 0..0,
             connected: false,
@@ -196,6 +236,11 @@ impl Terminal {
             input_issue: None,
             busy_text: messages.format(&crate::tr!("terminal_input_full")),
             unmappable_text: messages.format(&crate::tr!("terminal_encoding_unmappable")),
+            link_prompt: [
+                messages.format(&crate::tr!("terminal_link_title")),
+                messages.format(&crate::tr!("cancel")),
+                messages.format(&crate::tr!("terminal_link_open")),
+            ],
             paste_prompt: [
                 messages.format(&crate::tr!("terminal_paste_title")),
                 messages.format(&crate::tr!("terminal_paste_confirmation")),
@@ -205,6 +250,7 @@ impl Terminal {
             appearance,
             backspace,
             scrollback_limit,
+            allow_copy,
             last_bell: None,
         }
     }
@@ -220,8 +266,12 @@ impl Terminal {
         } else {
             if self.connected {
                 self.parser.advance(&mut self.term, self.codec.finish());
+                self.search.invalidate();
             }
             self.pending_resize = None;
+            self.pending_focus = None;
+            self.keyboard = Keyboard::default();
+            self.mouse = Mouse::default();
             self.input_issue = None;
             self.editing_input = false;
             self.history_prompt = None;
@@ -233,9 +283,22 @@ impl Terminal {
     }
 
     pub fn receive(&mut self, bytes: &[u8], response: &mut Vec<u8>, window: &Window, cx: &App) {
-        self.update_scrollback(cx);
-        self.parser
-            .advance(&mut self.term, self.codec.decode(bytes));
+        self.update_options(cx);
+        self.search.invalidate();
+        let previous_mode = *self.term.mode();
+        self.keyboard
+            .advance(self.codec.decode(bytes), |chunk, reply| {
+                self.parser.advance(&mut self.term, chunk);
+                if let Some(reply) = reply {
+                    self.replies.send_event(Event::PtyWrite(reply));
+                }
+            });
+        if (previous_mode ^ *self.term.mode())
+            .intersects(TermMode::MOUSE_MODE | TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL)
+            && !self.term.mode().intersects(TermMode::MOUSE_MODE)
+        {
+            self.mouse = Mouse::default();
+        }
         if self.term.mode().contains(TermMode::ALT_SCREEN)
             || self
                 .history_prompt
@@ -246,6 +309,16 @@ impl Terminal {
             self.history_prompt = None;
         }
         let replies = self.replies.0.take();
+        if !self.term.mode().contains(TermMode::FOCUS_IN_OUT) {
+            self.pending_focus = None;
+        }
+        if self.allow_copy
+            && self.focus.is_focused(window)
+            && window.is_window_active()
+            && let Some(text) = replies.clipboard
+        {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
         if crate::appearance::terminal_preferences(cx).bell_sound
             && self
                 .last_bell
@@ -278,14 +351,58 @@ impl Terminal {
         }
     }
 
-    pub(super) fn update_scrollback(&mut self, cx: &App) {
-        let limit = crate::appearance::terminal_preferences(cx).scrollback_limit();
-        if self.scrollback_limit != limit {
-            self.scrollback_limit = limit;
-            if limit < self.term.history_size() {
-                self.term.selection = None;
+    pub(super) fn observe_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.focus_observers.is_empty() {
+            self.focused = self.focus.is_focused(window) && window.is_window_active();
+            self.keyboard.reset_modifiers(window.modifiers());
+            self.focus_observers = vec![
+                cx.on_focus(&self.focus, window, Self::focus_changed),
+                cx.on_blur(&self.focus, window, Self::focus_changed),
+                cx.observe_window_activation(window, Self::focus_changed),
+            ];
+        }
+    }
+
+    fn focus_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let focused = self.focus.is_focused(window) && window.is_window_active();
+        if self.focused == focused {
+            return;
+        }
+        self.focused = focused;
+        if !focused {
+            self.deactivate();
+        } else {
+            self.keyboard.reset_modifiers(window.modifiers());
+        }
+        if self.connected && self.term.mode().contains(TermMode::FOCUS_IN_OUT) {
+            // Focus notifications must not suppress startup snippets.
+            let bytes = if focused { b"\x1b[I" } else { b"\x1b[O" };
+            self.pending_focus = None;
+            if let Err(mpsc::error::TrySendError::Full(command)) =
+                self.sender.try_send(Command::Input(bytes.to_vec()))
+            {
+                let sender = self.sender.clone();
+                self.pending_focus = Some(cx.spawn(async move |_, _| {
+                    let _ = sender.send(command).await;
+                }));
             }
-            self.term.set_options(terminal_config(limit));
+        }
+        cx.notify();
+    }
+
+    pub(super) fn update_options(&mut self, cx: &App) {
+        let preferences = crate::appearance::terminal_preferences(cx);
+        let limit = preferences.scrollback_limit();
+        if self.scrollback_limit != limit || self.allow_copy != preferences.allow_osc52_copy {
+            self.scrollback_limit = limit;
+            self.allow_copy = preferences.allow_osc52_copy;
+            if limit < self.term.history_size() {
+                self.search.invalidate();
+                self.term.selection = None;
+                self.selection_scroll.stop();
+            }
+            self.term
+                .set_options(terminal_config(limit, self.allow_copy));
         }
     }
 
@@ -350,10 +467,21 @@ impl Terminal {
     }
 
     pub(super) fn type_text(&mut self, text: &str, cx: &mut Context<Self>) {
-        self.send_text(text, Some(true), cx);
+        let encoded = self.keyboard.committed_text(text);
+        self.send_text(encoded.as_deref().unwrap_or(text), Some(true), cx);
     }
 
     fn send_text(&mut self, text: &str, editing: Option<bool>, cx: &mut Context<Self>) -> bool {
+        self.send_input(text, editing, None, cx)
+    }
+
+    fn send_input(
+        &mut self,
+        text: &str,
+        editing: Option<bool>,
+        written: Option<oneshot::Sender<()>>,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if self.connected && !text.is_empty() {
             let Some(bytes) = self.codec.encode(text) else {
                 self.input_issue = Some(InputIssue::Unmappable);
@@ -367,11 +495,13 @@ impl Terminal {
             };
             self.term.scroll_display(Scroll::Bottom);
             self.term.selection = None;
-            let sent = self.sender.try_send(Command::Input(bytes));
-            self.input_sent |= sent.is_ok();
-            if sent.is_ok()
-                && let Some(editing) = editing
-            {
+            self.selection_scroll.stop();
+            let command = match written {
+                Some(written) => Command::InputWithReceipt { bytes, written },
+                None => Command::Input(bytes),
+            };
+            let sent = self.queue_input(command, cx);
+            if sent && let Some(editing) = editing {
                 if !editing {
                     if matches!(text, "\r" | "\n")
                         && let Some(command) = self
@@ -387,12 +517,21 @@ impl Terminal {
                 }
                 self.editing_input = editing && !self.term.mode().contains(TermMode::ALT_SCREEN);
             }
-            self.input_issue =
-                matches!(sent, Err(mpsc::error::TrySendError::Full(_))).then_some(InputIssue::Busy);
             cx.notify();
-            return sent.is_ok();
+            return sent;
         }
         false
+    }
+
+    pub(super) fn queue_input(&mut self, command: Command, cx: &mut Context<Self>) -> bool {
+        let sent = self.sender.try_send(command);
+        self.input_sent |= sent.is_ok();
+        let busy = matches!(sent, Err(mpsc::error::TrySendError::Full(_)));
+        if busy != self.input_issue.is_some() {
+            cx.notify();
+        }
+        self.input_issue = busy.then_some(InputIssue::Busy);
+        sent.is_ok()
     }
 
     pub(crate) fn can_run_snippet(&self) -> bool {
@@ -400,7 +539,7 @@ impl Terminal {
     }
 
     pub(crate) fn run_startup_snippet(&mut self, script: &str, cx: &mut Context<Self>) -> bool {
-        !self.input_sent && self.run_snippet(script, cx)
+        !self.input_sent && self.run_snippet(script, None, cx)
     }
 
     pub(crate) fn can_paste_snippet(&self) -> bool {
@@ -420,7 +559,12 @@ impl Terminal {
         }
     }
 
-    pub(crate) fn run_snippet(&mut self, script: &str, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn run_snippet(
+        &mut self,
+        script: &str,
+        written: Option<oneshot::Sender<()>>,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let script = sanitize_paste(script);
         if !self.can_run_snippet() || script.trim().is_empty() {
             return false;
@@ -431,7 +575,7 @@ impl Terminal {
         } else {
             format!("{}\r", script.replace("\r\n", "\r").replace('\n', "\r"))
         };
-        if self.send_text(&text, Some(false), cx) {
+        if self.send_input(&text, Some(false), written, cx) {
             super::history::record(script, cx);
             true
         } else {
@@ -451,9 +595,30 @@ impl Terminal {
         }
     }
 
-    pub(super) fn key(&mut self, key: &Keystroke, cx: &mut Context<Self>) -> bool {
+    pub(super) fn key_up(&mut self, key: &Keystroke, caps: bool, cx: &mut Context<Self>) -> bool {
+        if self.connected
+            && let Some(text) = self.keyboard.release(key, caps)
+        {
+            self.queue_input(Command::Input(text.into_bytes()), cx);
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn key_down(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        caps: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let key = &event.keystroke;
         let modifiers = key.modifiers;
-        if modifiers.shift && !modifiers.control && !modifiers.alt {
+        if !event.prefer_character_input
+            && modifiers.shift
+            && !modifiers.control
+            && !modifiers.alt
+            && !self.term.mode().contains(TermMode::ALT_SCREEN)
+        {
             let scroll = match key.key.as_str() {
                 "pageup" => Some(Scroll::PageUp),
                 "pagedown" => Some(Scroll::PageDown),
@@ -468,7 +633,12 @@ impl Terminal {
         if !self.marked.is_empty() || !self.connected {
             return false;
         }
-        if let Some(text) = encode_key(key, *self.term.mode(), self.backspace) {
+        let encoded = self.keyboard.encode_down(event, caps);
+        if event.prefer_character_input && encoded.is_none() {
+            return false;
+        }
+        let enhanced = encoded.is_some();
+        if let Some(text) = encoded.or_else(|| encode_key(key, *self.term.mode(), self.backspace)) {
             let symbol = key.key.as_str();
             let editing = if !modifiers.alt
                 && (symbol == "enter" || modifiers.control && matches!(symbol, "c" | "j" | "m"))
@@ -479,10 +649,14 @@ impl Terminal {
             {
                 // History and completion can fill an editable line without any typed text.
                 Some(true)
+            } else if key.key_char.is_some() && !modifiers.control && !modifiers.alt {
+                Some(true)
             } else {
                 None
             };
-            self.send_text(&text, editing, cx);
+            if self.send_text(&text, editing, cx) && enhanced {
+                self.keyboard.remember_press(key);
+            }
             return true;
         }
         false
@@ -499,6 +673,27 @@ fn sanitize_paste(text: &str) -> String {
 mod tests {
     use super::*;
     use alacritty_terminal::{index::Column, term::cell::Flags};
+
+    #[test]
+    fn osc52_requires_opt_in_and_never_returns_clipboard_contents() {
+        let grid = GridSize {
+            columns: 80,
+            rows: 24,
+            width: 0,
+            height: 0,
+        };
+        let replies = Replies::default();
+        let mut term = Term::new(terminal_config(0, false), &grid, replies.clone());
+        let mut parser: Processor = Processor::new();
+        for enabled in [false, true, false] {
+            term.set_options(terminal_config(0, enabled));
+            parser.advance(&mut term, b"\x1b]52;c;aGVs");
+            parser.advance(&mut term, b"bG8=\x07\x1b]52;c;?\x1b\\");
+            let queue = replies.0.take();
+            assert_eq!(queue.clipboard.as_deref(), enabled.then_some("hello"));
+            assert!(queue.events.is_empty());
+        }
+    }
 
     #[test]
     fn snippet_text_strips_terminal_controls_and_preserves_line_breaks() {

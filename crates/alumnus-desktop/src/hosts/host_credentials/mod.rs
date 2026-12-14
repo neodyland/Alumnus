@@ -22,6 +22,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 mod identity_picker;
 mod inheritance;
+mod team;
 
 mod form;
 

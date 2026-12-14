@@ -60,10 +60,7 @@ impl Hosts {
                 available
             });
         }
-        let mut startup = editor
-            .profile
-            .as_ref()
-            .and_then(|fields| fields.startup_snippet);
+        let mut startup = editor.connection.startup_snippet;
         if startup.is_some_and(|snippet| {
             !target
                 .iter()
@@ -96,7 +93,7 @@ impl Hosts {
             parent = None;
             detached.push(self.move_reference_label(&label, self.text(tr!("groups"))));
         }
-        self.confirm_storage_unlinks(detached, window, cx, move |hosts, window, cx| {
+        self.confirm_storage_changes(detached, false, window, cx, move |hosts, window, cx| {
             if hosts.storage_busy() || !hosts.cloud.can_write(destination) {
                 return;
             }
@@ -108,9 +105,9 @@ impl Hosts {
                 return;
             };
             editor.library = destination;
+            editor.connection.startup_snippet = startup;
             if let Some(profile) = &mut editor.profile {
                 profile.chain.saved = hops;
-                profile.startup_snippet = startup;
                 if profile.group_id != parent {
                     profile.group_id = parent;
                     profile.group_picker.set_display(String::new(), window, cx);
@@ -128,17 +125,32 @@ impl Hosts {
         });
     }
 
-    pub(super) fn confirm_storage_unlinks(
+    pub(super) fn confirm_storage_changes(
         &mut self,
         detached: Vec<String>,
+        warn_shared_credentials: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
         apply: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) {
-        if detached.is_empty() {
+        if detached.is_empty() && !warn_shared_credentials {
             apply(self, window, cx);
             return;
         }
+        let title = if warn_shared_credentials {
+            self.text(tr!("storage_move_team_credentials_title"))
+        } else {
+            self.text(tr!("storage_move_unlink_title"))
+        };
+        let description = if warn_shared_credentials {
+            self.text(if detached.is_empty() {
+                tr!("storage_move_team_credentials_description")
+            } else {
+                tr!("storage_move_team_credentials_unlink_description")
+            })
+        } else {
+            self.text(tr!("storage_move_unlink_description"))
+        };
         let scroll = gpui::ScrollHandle::new();
         let detached = std::rc::Rc::new(detached);
         confirm_action_with_detail(
@@ -146,15 +158,19 @@ impl Hosts {
             cx,
             self.messages.clone(),
             Confirmation {
-                title: self.text(tr!("storage_move_unlink_title")),
-                description: self.text(tr!("storage_move_unlink_description")),
-                action_id: "confirm-storage-move-unlink",
+                title,
+                description,
+                action_id: "confirm-storage-move",
                 destructive: true,
-                action_label: self.text(tr!("storage_move_unlink_action")),
+                action_label: self.text(if detached.is_empty() {
+                    tr!("storage_move_team_credentials_action")
+                } else {
+                    tr!("storage_move_unlink_action")
+                }),
                 enabled: true,
             },
             move || {
-                Some(
+                (!detached.is_empty()).then(|| {
                     ui::vertical_scroll(div().id("storage-move-unlinked-records"), &scroll)
                         .max_h(px(176.))
                         .child(
@@ -162,8 +178,8 @@ impl Hosts {
                                 .gap_2()
                                 .children(detached.iter().cloned()),
                         )
-                        .into_any_element(),
-                )
+                        .into_any_element()
+                })
             },
             apply,
         );
@@ -213,7 +229,26 @@ impl Hosts {
             match &mut item.destination {
                 Document::Group { settings, .. } => {
                     if let Some(parent) = detached_parent {
-                        settings.inherit(&self.group_defaults(source, Some(parent)));
+                        let mut defaults = self.group_defaults(source, Some(parent));
+                        if settings.proxy.is_none()
+                            && defaults
+                                .proxy
+                                .as_ref()
+                                .is_some_and(|proxy| proxy.requires_authentication)
+                        {
+                            defaults.proxy = None;
+                            detached
+                                .push(self.move_reference_label(&label, self.text(tr!("proxy"))));
+                        }
+                        settings.inherit(&defaults);
+                    }
+                    if settings
+                        .proxy
+                        .as_ref()
+                        .is_some_and(|proxy| proxy.requires_authentication)
+                    {
+                        settings.proxy = None;
+                        detached.push(self.move_reference_label(&label, self.text(tr!("proxy"))));
                     }
                     if let Some(id) = settings.identity
                         && (matches!(destination, Library::Team(..))
@@ -247,8 +282,18 @@ impl Hosts {
                     if detached_parent.is_some() {
                         *port = port.or(defaults.port);
                         *backspace = backspace.or(defaults.backspace);
-                        terminal.encoding = terminal.encoding.or(defaults.encoding);
-                        terminal.theme = terminal.theme.or(defaults.theme);
+                        terminal.inherit_group_defaults(&defaults);
+                        if proxy.is_none()
+                            && let Some(inherited) = defaults.proxy
+                        {
+                            if inherited.requires_authentication {
+                                detached.push(
+                                    self.move_reference_label(&label, self.text(tr!("proxy"))),
+                                );
+                            } else {
+                                *proxy = Some(inherited);
+                            }
+                        }
                         if jump_hosts.is_none() {
                             *jump_hosts = defaults.jump_hosts.as_deref().map(|hops| {
                                 super::host_chain::effective_jump_hosts(
@@ -277,16 +322,18 @@ impl Hosts {
                         }
                         *prefer_group_credentials = false;
                     }
-                    if let Some(id) = terminal.startup_snippet
-                        && !target_documents.iter().any(|doc| {
-                            matches!(doc, Document::Snippet { id: snippet, .. } if *snippet == id)
-                        })
-                    {
-                        terminal.startup_snippet = None;
-                        detached.push(self.move_reference_label(&label, self.text(tr!("startup_snippet"))));
-                    }
                 }
                 _ => {}
+            }
+            if let Some(startup) = item.destination.startup_snippet_mut()
+                && startup.is_some_and(|id| {
+                    !target_documents.iter().any(|doc| {
+                    matches!(doc, Document::Snippet { id: snippet, .. } if *snippet == id)
+                })
+                })
+            {
+                *startup = None;
+                detached.push(self.move_reference_label(&label, self.text(tr!("startup_snippet"))));
             }
 
             if let Some(identity) = inherited_identity {
@@ -370,7 +417,7 @@ impl Hosts {
                 .push(self.move_reference_label(&self.document_summary(before), self.text(reason)));
         }
         let (identities, removed) =
-            keychain.plan_identity_relinks(&relinks, &inherited, target_personal);
+            keychain.plan_identity_relinks(&relinks, &inherited, destination.connection());
         detached.extend(
             removed
                 .into_iter()

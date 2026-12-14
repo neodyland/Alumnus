@@ -24,7 +24,9 @@ impl RemoveDialog {
         build: impl Fn(Dialog, &mut Window, &mut App) -> Dialog + 'static,
     ) {
         // Menus restore their previous focus before the dialog takes it.
-        window.defer(cx, move |window, cx| window.open_dialog(cx, build));
+        window.defer(cx, move |window, cx| {
+            window.open_dialog(cx, build);
+        });
     }
 
     pub fn new(cx: &mut App) -> Self {

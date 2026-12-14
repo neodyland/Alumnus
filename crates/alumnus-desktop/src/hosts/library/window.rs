@@ -126,7 +126,7 @@ impl Hosts {
                             self.text(tr!("toggle_host_details")),
                         )
                         .ghost()
-                        .disabled(self.moving_storage)
+                        .disabled(self.moving_storage || self.compatibility_saving(cx))
                         .on_click(cx.listener(|this, _, window, cx| {
                             if this.show_details {
                                 this.hide_editor(cx);
@@ -139,10 +139,24 @@ impl Hosts {
                     )
                 },
             )
-            .children(
-                active
-                    .filter(|tab| tab.panel_terminal(cx).is_some())
-                    .map(|_| self.terminal_panel_toggle_button(cx)),
+            .when_some(
+                active.and_then(|tab| tab.panel_terminal(cx)),
+                |bar, terminal| {
+                    let mut label = self.text(tr!("terminal_find"));
+                    if let Some(hint) = crate::shortcuts::Shortcut::Find.hint(cx) {
+                        label.push_str(&format!(" ({hint})"));
+                    }
+                    bar.child(
+                        ui::icon_button("find-in-terminal", IconName::Search, label)
+                            .ghost()
+                            .accessibility_label(self.text(tr!("terminal_find")))
+                            .on_click(move |_, window, cx| {
+                                terminal
+                                    .update(cx, |terminal, cx| terminal.open_search(window, cx));
+                            }),
+                    )
+                    .child(self.terminal_panel_toggle_button(cx))
+                },
             );
         if cfg!(target_os = "windows") {
             use WindowControlArea::{Close, Max, Min};
@@ -243,6 +257,12 @@ impl Hosts {
                 self.text(tr!("snippets")),
             ),
             (
+                "import-export-nav",
+                Workspace::ImportExport,
+                IconName::Download,
+                self.text(tr!("import_export")),
+            ),
+            (
                 "known-hosts-nav",
                 Workspace::KnownHosts,
                 IconName::FingerprintPattern,
@@ -330,6 +350,9 @@ impl Render for Hosts {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if std::mem::take(&mut self.refresh_synced_editors) {
             self.refresh_synced_host_editor(window, cx);
+            if self.show_details {
+                self.refresh_team_credential_storage(cx);
+            }
             self.refresh_synced_snippet_editor(window, cx);
             self.refresh_synced_forwarding_editor(window, cx);
         }
@@ -383,6 +406,7 @@ impl Render for Hosts {
                 .forwarding_workspace(narrow, window, cx)
                 .into_any_element(),
             (None, Workspace::KnownHosts) => self.known_hosts.clone().into_any_element(),
+            (None, Workspace::ImportExport) => self.import.clone().into_any_element(),
             (None, Workspace::Logs) => self.logs.clone().into_any_element(),
             (None, Workspace::Snippets) => self
                 .snippets_workspace(narrow, window, cx)

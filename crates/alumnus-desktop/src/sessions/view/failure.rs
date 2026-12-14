@@ -5,6 +5,7 @@ use gpui::{
     Animation, AnimationExt as _, ClipboardItem, FontWeight, Role, Window, div, prelude::*, px,
 };
 use gpui_component::{
+    Disableable as _,
     animation::ease_out_cubic,
     button::{Button, ButtonVariants as _},
     link::Link,
@@ -58,6 +59,15 @@ impl Session {
                 this.copy_feedback = Some(ui::copy_feedback(cx, |this| this.copy_feedback = None));
             }));
         let title = self.text(tr!("connection_failure_title"));
+        let active_profile = match self.jumps.get(self.active_hop) {
+            Some(hop) => hop.profile.as_ref(),
+            None => self.profile.as_ref(),
+        };
+        let compatibility = error
+            .offers_legacy_rsa_host_key()
+            .then(|| self.legacy_rsa_host_key(active_profile, self.active_target()))
+            .flatten();
+        let saving = self.compatibility_saving(cx);
         let content = div()
             .flex()
             .flex_col()
@@ -74,6 +84,27 @@ impl Session {
                     .child(title),
             )
             .child(self.failure_log_card(logs))
+            .children(compatibility.map(|preference| {
+                if let Some(settings) = &self.compatibility {
+                    return settings.view();
+                }
+                Button::new("open-failed-host-ssh-compatibility")
+                    .label(self.text(tr!("open_ssh_compatibility")))
+                    .h(px(ui::FIELD_HEIGHT))
+                    .on_click(cx.listener(move |session, _, window, cx| {
+                        session.compatibility = Some(ui::ssh_compatibility::editor(
+                            session.store.clone(),
+                            session.runtime.clone(),
+                            session.messages.clone(),
+                            preference.clone(),
+                            session.active_target(),
+                            window,
+                            cx,
+                        ));
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            }))
             .child(
                 div()
                     .flex()
@@ -81,10 +112,11 @@ impl Session {
                     .items_center()
                     .gap_2()
                     .mt(px(24.))
-                    .child(self.close_button(cx))
+                    .child(self.close_button(cx).disabled(saving))
                     .when(self.profile.is_some() && !self.is_key_export(), |actions| {
                         actions.child(
                             Button::new("edit-failed-host")
+                                .disabled(saving)
                                 .label(self.text(tr!("edit_failed_host")))
                                 .h(px(crate::ui::FIELD_HEIGHT))
                                 .font_weight(FontWeight::SEMIBOLD)
@@ -96,6 +128,7 @@ impl Session {
                     .child(div().flex_1())
                     .child(
                         Button::new("restart-failed-connection")
+                            .disabled(saving)
                             .label(self.text(tr!("start_connection_over")))
                             .primary()
                             .h(px(crate::ui::FIELD_HEIGHT))
@@ -148,8 +181,8 @@ impl Session {
     }
 
     fn failure_logs(&self, error: &ssh::Error) -> Vec<(IconName, String)> {
-        let status = self.status();
-        let history = if self.history.last() == Some(&status) {
+        let reason = self.failure_reason(error);
+        let history = if self.history.last() == Some(&reason) {
             &self.history[..self.history.len() - 1]
         } else {
             &self.history
@@ -166,16 +199,6 @@ impl Session {
                 (icon, entry.clone())
             })
             .collect();
-        let reason = match error {
-            ssh::Error::AddressResolution(cause) => {
-                self.text(tr!("connection_address_error", reason = cause.to_string()))
-            }
-            ssh::Error::Io(cause) => self.text(tr!(
-                "connection_transport_error",
-                reason = cause.to_string()
-            )),
-            _ => status,
-        };
         logs.push((IconName::CircleX, reason));
         if let ssh::Error::HostKeyChanged { saved, presented } = error {
             logs.push((

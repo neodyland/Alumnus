@@ -7,6 +7,7 @@ mod proxy;
 mod reconnect;
 mod startup_snippet;
 mod status;
+mod team_credentials;
 mod view;
 
 use connection::{

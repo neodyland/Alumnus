@@ -15,6 +15,16 @@ const resetLabel = document.querySelector("#reset-password-label");
 const cancelReset = document.querySelector("#cancel-password-reset");
 const users = document.querySelector("#users");
 const userStatus = document.querySelector("#user-status");
+const pages = document.querySelectorAll("nav [data-page]");
+const directory = document.querySelector("#directory");
+const search = document.querySelector("#directory-search");
+const directoryStatus = document.querySelector("#directory-status");
+const directoryList = document.querySelector("#directory-list");
+const refresh = document.querySelector("#refresh-directory");
+const more = document.querySelector("#directory-more");
+const pageSize = 25;
+let directoryData;
+let limit = pageSize;
 let key = "";
 let generation = 0;
 
@@ -62,6 +72,153 @@ async function refreshDesktopStatus(session) {
   const settings = await request("admin/settings", "GET");
   if (isCurrent(session)) showStatus("#desktop-status", settings.desktop_ready, "Setup required");
 }
+
+function selectPage(page) {
+  const selected = document.querySelector(`nav [data-page="${page}"]`);
+  for (const button of pages) {
+    if (button === selected) button.setAttribute("aria-current", "page");
+    else button.removeAttribute("aria-current");
+  }
+  for (const section of document.querySelectorAll(".workspace > section")) {
+    section.hidden = section.id !== selected.getAttribute("aria-controls");
+  }
+  if (directory.hidden) return;
+  const teams = page === "teams";
+  directory.dataset.page = page;
+  document.querySelector("#directory-heading").textContent = selected.textContent;
+  document.querySelector("#directory-description").textContent = teams
+    ? "Select an active or archived team to see its members and their roles."
+    : "Accounts that have used this sync server. Each user is identified by their OIDC subject and issuer.";
+  search.placeholder = teams ? "Search by team, ID or member" : "Search by subject, issuer or team";
+  search.setAttribute("aria-label", search.placeholder);
+  search.value = "";
+  loadDirectory();
+}
+
+for (const button of pages) {
+  button.addEventListener("click", () => selectPage(button.dataset.page));
+}
+
+function indexDirectory(data) {
+  const usersById = new Map(data.users.map(user => [user.id, user]));
+  const teamsById = new Map(data.teams.map(team => [team.id, team]));
+  for (const user of data.users) {
+    user.title = user.local_username ?? user.subject;
+    user.subtitle = user.local_username === null ? user.issuer : "Local user";
+    user.links = [];
+  }
+  for (const team of data.teams) {
+    team.title = team.name;
+    team.subtitle = team.id;
+    team.links = [];
+  }
+  for (const { user_id, team_id, role } of data.memberships) {
+    const user = usersById.get(user_id);
+    const team = teamsById.get(team_id);
+    user.links.push({ entry: team, role });
+    team.links.push({ entry: user, role });
+  }
+  return { teams: data.teams, "oidc-users": data.users.filter(user => user.local_username === null) };
+}
+
+function directoryLabel(entry) {
+  const label = document.createElement("span");
+  label.className = "directory-name";
+  label.textContent = entry.title;
+  if (entry.archived) {
+    const archived = document.createElement("span");
+    archived.className = "archived";
+    archived.textContent = "Archived";
+    label.append(archived);
+  }
+  const subtitle = document.createElement("small");
+  subtitle.textContent = entry.subtitle;
+  label.append(subtitle);
+  return label;
+}
+
+function directoryRow(entry, noun) {
+  const row = document.createElement("li");
+  const details = document.createElement("details");
+  const summary = document.createElement("summary");
+  const count = document.createElement("span");
+  count.className = "directory-count";
+  count.textContent = `${entry.links.length} ${noun}${entry.links.length === 1 ? "" : "s"}`;
+  summary.append(directoryLabel(entry), count);
+  details.append(summary);
+  details.addEventListener("toggle", () => {
+    if (!details.open || details.childElementCount > 1) return;
+    if (!entry.links.length) {
+      const empty = document.createElement("p");
+      empty.className = "directory-empty";
+      empty.textContent = `No ${noun}s.`;
+      details.append(empty);
+      return;
+    }
+    const list = document.createElement("ul");
+    list.className = "directory-members";
+    for (const link of entry.links) {
+      const item = document.createElement("li");
+      item.className = "directory-line";
+      const role = document.createElement("span");
+      role.className = "directory-role";
+      role.textContent = link.role;
+      item.append(directoryLabel(link.entry), role);
+      list.append(item);
+    }
+    details.append(list);
+  });
+  row.append(details);
+  return row;
+}
+
+function renderDirectory(append = false) {
+  if (!directoryData) return;
+  const page = directory.dataset.page;
+  const teams = page === "teams";
+  const entries = directoryData[page];
+  const term = search.value.trim().toLowerCase();
+  const matches = entry => entry.title.toLowerCase().includes(term) || entry.subtitle.toLowerCase().includes(term);
+  const results = term ? entries.filter(entry => matches(entry) || entry.links.some(link => matches(link.entry))) : entries;
+  if (!append) {
+    limit = pageSize;
+    directoryList.replaceChildren();
+  }
+  for (const entry of results.slice(directoryList.childElementCount, limit)) {
+    directoryList.append(directoryRow(entry, teams ? "member" : "team"));
+  }
+  more.hidden = limit >= results.length;
+  const status = entries.length === 0 ? (teams ? "No teams yet." : "No OIDC users yet.")
+    : results.length ? `Showing ${directoryList.childElementCount} of ${results.length}` : "No matches.";
+  announce(directoryStatus, status);
+}
+
+async function loadDirectory() {
+  if (refresh.disabled) return;
+  const session = generation;
+  refresh.disabled = true;
+  more.hidden = true;
+  directoryData = null;
+  directoryList.replaceChildren();
+  announce(directoryStatus, "Loading…");
+  try {
+    const data = await request("admin/directory", "GET");
+    if (!isCurrent(session)) return;
+    directoryData = indexDirectory(data);
+    renderDirectory();
+  } catch (error) {
+    if (isCurrent(session)) announce(directoryStatus, error.message, true);
+  } finally {
+    if (isCurrent(session)) refresh.disabled = false;
+  }
+}
+
+refresh.addEventListener("click", loadDirectory);
+search.addEventListener("input", () => renderDirectory());
+more.addEventListener("click", () => {
+  limit += pageSize;
+  renderDirectory(true);
+});
 
 async function showUsers(session) {
   const accounts = await request("admin/users", "GET");
@@ -166,7 +323,8 @@ unlockForm.addEventListener("submit", async (event) => {
     keyField.value = "";
     consoleView.hidden = false;
     lock.hidden = false;
-    createUser.elements.namedItem("username").focus();
+    selectPage(data.identity.issuer ? "oidc-users" : "local-users");
+    document.querySelector("nav [aria-current]").focus();
     if (data.database_ready) showUsers(session).catch((error) => {
       if (isCurrent(session)) announce(userStatus, error.message, true);
     });
@@ -208,6 +366,12 @@ lock.addEventListener("click", () => {
   settingsForm.reset();
   createUser.reset();
   closePasswordReset();
+  resetLabel.textContent = "New password";
+  directoryData = null;
+  directoryList.replaceChildren();
+  search.value = "";
+  refresh.disabled = false;
+  announce(directoryStatus, "");
   users.replaceChildren();
   announce(userStatus, "");
   announce(saveStatus, "");

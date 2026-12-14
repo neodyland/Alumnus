@@ -9,6 +9,9 @@ use sqlx::{PgPool, Postgres, Transaction, types::Json};
 mod tests;
 mod vaults;
 
+mod directory;
 mod service;
+mod team_credentials;
 
+pub(crate) use directory::AdminDirectory;
 pub use service::*;

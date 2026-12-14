@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use alumnus_sync_protocol::{Document, EntityKey, Mutation};
 
@@ -8,7 +8,9 @@ use crate::{
 };
 
 use super::{
-    ProfilePreferences, movement::forget_profile_and_preferences, profile_id, profile_target_in,
+    ProfilePreferences,
+    movement::{PasswordLoginCleanup, forget_profile_and_preferences},
+    profile_id, profile_target_in,
 };
 
 #[derive(Clone)]
@@ -42,16 +44,21 @@ impl RemovalError {
 }
 
 impl RecordRemoval {
+    pub fn records(&self) -> &[Document] {
+        match self {
+            Self::Single(record) => std::slice::from_ref(record.as_ref()),
+            Self::Selection(records) => records,
+        }
+    }
+
     pub async fn execute(
         &self,
         store: &Store,
         replica: Option<&Replica>,
         scope: Option<&str>,
+        linked_logins: HashMap<String, String>,
     ) -> Result<RemovalOutcome, RemovalError> {
-        let requested = match self {
-            Self::Single(record) => std::slice::from_ref(record.as_ref()),
-            Self::Selection(records) => records,
-        };
+        let requested = self.records();
         let before = if scope.is_some()
             && requested
                 .iter()
@@ -105,8 +112,27 @@ impl RecordRemoval {
             {
                 let association = profile_id(scope, id, &target);
                 let preferences = ProfilePreferences::new(scope, record, &target);
+                let login = if replica.is_some_and(|replica| replica.api().is_team()) {
+                    PasswordLoginCleanup::Stored {
+                        scope: scope.to_owned(),
+                        host: id,
+                        linked_username: linked_logins.get(&association).cloned(),
+                    }
+                } else {
+                    PasswordLoginCleanup::ProfileOnly
+                };
                 credentials_cleaned &=
-                    forget_profile_and_preferences(store, association, target, preferences).await;
+                    forget_profile_and_preferences(store, association, target, preferences, login)
+                        .await;
+            } else if let Some(scope) = scope
+                && let Some(proxy) = record.proxy().filter(|proxy| proxy.requires_authentication)
+            {
+                let id = crate::ssh::proxy::ProxyLogin::lookup_id(scope, key.id, proxy);
+                credentials_cleaned &= tokio::task::spawn_blocking(move || {
+                    crate::ssh::proxy::ProxyLogin::save(&id, None).is_ok()
+                })
+                .await
+                .unwrap_or(false);
             }
         }
         Ok(RemovalOutcome {

@@ -6,13 +6,13 @@ use super::{Hosts, Uuid};
 use crate::{tr, ui::value_menu};
 
 pub(super) struct MoshField {
-    pub(super) enabled: bool,
+    pub(super) enabled: Option<bool>,
     pub(super) menu: Option<Entity<PopupMenu>>,
     focus: FocusHandle,
 }
 
 impl MoshField {
-    pub(super) fn new(enabled: bool, cx: &mut Context<Hosts>) -> Self {
+    pub(super) fn new(enabled: Option<bool>, cx: &mut Context<Hosts>) -> Self {
         Self {
             enabled,
             menu: None,
@@ -35,11 +35,17 @@ impl Hosts {
         &self,
         draft: Uuid,
         field: &MoshField,
+        inherited: Option<bool>,
         editable: bool,
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let label: SharedString = self.text(tr!("host_mosh")).into();
-        let value = self.mosh_label(field.enabled);
+        let mut value = self.mosh_label(field.enabled.or(inherited).unwrap_or(false));
+        if field.enabled.is_none() && inherited.is_some() {
+            value = self
+                .text(tr!("inherited_setting_value", value = value.as_str()))
+                .into();
+        }
         let accessible_name = self.text(tr!(
             "field_value",
             label = label.as_str(),
@@ -65,13 +71,20 @@ impl Hosts {
         if !self.can_edit_mosh(draft) {
             return;
         }
-        let Some(field) = self
-            .mosh_editor_mut(draft)
-            .filter(|field| field.menu.is_none())
+        let Some(editor) = self
+            .editor
+            .as_ref()
+            .filter(|editor| editor.connection.mosh.menu.is_none())
         else {
             return;
         };
-        let selected = field.enabled;
+        let show_inherit = editor.shows_inherit_option();
+        let field = &editor.connection.mosh;
+        let selected = if show_inherit {
+            field.enabled
+        } else {
+            Some(field.enabled.unwrap_or(false))
+        };
         let focus = field.focus.clone();
         let label: SharedString = self.text(tr!("host_mosh")).into();
         let hosts = cx.weak_entity();
@@ -81,24 +94,31 @@ impl Hosts {
             label.clone(),
             focus,
             |menu| {
-                [true, false].into_iter().fold(menu, |menu, enabled| {
-                    let hosts = hosts.clone();
-                    menu.item(
-                        value_menu::option(label.clone(), self.mosh_label(enabled))
-                            .checked(enabled == selected)
-                            .on_click(move |_, _, cx| {
-                                let _ = hosts.update(cx, |hosts, cx| {
-                                    if hosts.can_edit_mosh(draft)
-                                        && let Some(field) = hosts.mosh_editor_mut(draft)
-                                        && field.enabled != enabled
-                                    {
-                                        field.enabled = enabled;
-                                        hosts.schedule_editor_save(cx);
-                                    }
-                                });
-                            }),
-                    )
-                })
+                [None, Some(true), Some(false)]
+                    .into_iter()
+                    .filter(|value| show_inherit || value.is_some())
+                    .fold(menu, |menu, enabled| {
+                        let option = enabled.map_or_else(
+                            || self.text(tr!("inherit_setting")).into(),
+                            |enabled| self.mosh_label(enabled),
+                        );
+                        let hosts = hosts.clone();
+                        menu.item(
+                            value_menu::option(label.clone(), option)
+                                .checked(enabled == selected)
+                                .on_click(move |_, _, cx| {
+                                    let _ = hosts.update(cx, |hosts, cx| {
+                                        if hosts.can_edit_mosh(draft)
+                                            && let Some(field) = hosts.mosh_editor_mut(draft)
+                                            && field.enabled != enabled
+                                        {
+                                            field.enabled = enabled;
+                                            hosts.schedule_editor_save(cx);
+                                        }
+                                    });
+                                }),
+                        )
+                    })
             },
             move |hosts| hosts.mosh_editor_mut(draft).map(|field| &mut field.menu),
         );
@@ -122,6 +142,6 @@ impl Hosts {
             .editor
             .as_mut()
             .filter(|editor| editor.draft == draft)?;
-        Some(&mut editor.profile.as_mut()?.mosh)
+        Some(&mut editor.connection.mosh)
     }
 }

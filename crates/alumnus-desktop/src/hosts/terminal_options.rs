@@ -1,5 +1,6 @@
 use std::cell::{Cell, RefCell};
 
+use alumnus_client_core::ssh::{Target, compatibility::LegacyRsaHostKey};
 use alumnus_sync_protocol::{TerminalEncoding, TerminalTheme};
 use gpui::{Div, FocusHandle, FontWeight, KeyDownEvent, Window, div, prelude::*, px};
 use gpui_component::{
@@ -9,7 +10,7 @@ use gpui_component::{
 use gpui_kit_assets::IconName;
 use mf2::native::NativeI18n;
 
-use super::{Editor, Hosts, Pick, Picker, Uuid};
+use super::{Editor, Hosts, Pick, Picker, Store, Uuid};
 use crate::{
     appearance::terminal_preferences,
     terminal::appearance::{THEMES, theme_button, theme_label, theme_option, theme_preview},
@@ -20,9 +21,14 @@ use crate::{
 const OPTION_GAP: f32 = 10.;
 const THEME_ROW_HEIGHT: f32 = 56.;
 
+pub(super) enum TerminalPanel {
+    Theme,
+    Compatibility(ui::ssh_compatibility::Editor),
+}
+
 pub(super) struct TerminalFields {
-    theme_scroll: gpui::ScrollHandle,
-    pub(super) show_theme_picker: bool,
+    panel_scroll: gpui::ScrollHandle,
+    pub(super) panel: Option<TerminalPanel>,
     pub(super) encoding_picker: Picker,
     expanded: bool,
     options_motion: RefCell<PanelMotion>,
@@ -30,7 +36,8 @@ pub(super) struct TerminalFields {
     pub(super) theme: Option<TerminalTheme>,
     displayed_encoding: Cell<TerminalEncoding>,
     theme_trigger: FocusHandle,
-    theme_back: FocusHandle,
+    compatibility_trigger: FocusHandle,
+    panel_back: FocusHandle,
 }
 
 impl TerminalFields {
@@ -46,8 +53,8 @@ impl TerminalFields {
         let displayed_encoding = encoding.unwrap_or_default();
         encoding_picker.set_encoding_placeholder(displayed_encoding, window, cx);
         Self {
-            theme_scroll: gpui::ScrollHandle::new(),
-            show_theme_picker: false,
+            panel_scroll: gpui::ScrollHandle::new(),
+            panel: None,
             expanded: false,
             options_motion: RefCell::default(),
             encoding,
@@ -55,7 +62,8 @@ impl TerminalFields {
             theme,
             displayed_encoding: Cell::new(displayed_encoding),
             theme_trigger: cx.focus_handle(),
-            theme_back: cx.focus_handle(),
+            compatibility_trigger: cx.focus_handle(),
+            panel_back: cx.focus_handle(),
         }
     }
 }
@@ -95,8 +103,9 @@ impl Hosts {
             .borrow_mut()
             .offset(expanded, window, cx);
         let enabled = writable && !self.pending && self.delete.is_none() && !self.moving_storage;
-        let row_enabled = |pinned| enabled && (pinned || expanded);
-        let row_offset = |pinned| if pinned { Some(0.) } else { offset };
+        let show_all = editor.group.is_some();
+        let row_enabled = |pinned| enabled && (show_all || pinned || expanded);
+        let row_offset = |pinned| if show_all || pinned { Some(0.) } else { offset };
         let disclosure = if expanded {
             self.text(tr!("hide_terminal_options"))
         } else {
@@ -113,23 +122,28 @@ impl Hosts {
         let chain_pinned = self.has_non_default_chain(editor, inherited_chain);
         let encoding_pinned = encoding != default_encoding || encoding != inherited_encoding;
         let theme_pinned = theme != default_theme || theme != inherited_theme;
+        let connection = &editor.connection;
         let profile = editor.profile.as_ref();
         let forwarding = profile.map(|profile| &profile.agent_forwarding);
         let forwarding_pinned = forwarding.is_some_and(|field| field.show_collapsed());
-        let startup_pinned = profile.is_some_and(|profile| profile.startup_snippet.is_some());
-        let proxy_pinned = profile.is_some_and(|profile| profile.proxy.saved.is_some());
+        let startup_pinned = connection
+            .startup_snippet
+            .or(defaults.startup_snippet)
+            .is_some();
+        let proxy_pinned = connection.proxy.saved.is_some() || defaults.proxy.is_some();
         let environment_pinned =
-            profile.is_some_and(|profile| !profile.environment.saved.is_empty());
-        let mosh_pinned = profile.is_some_and(|profile| profile.mosh.enabled);
-        let has_more = !(chain_pinned
-            && encoding_pinned
-            && theme_pinned
-            && (profile.is_none()
-                || forwarding_pinned
-                    && startup_pinned
-                    && proxy_pinned
-                    && environment_pinned
-                    && mosh_pinned));
+            !connection.environment.saved.is_empty() || !defaults.environment.is_empty();
+        let mosh_pinned = connection.mosh.enabled.is_some() || defaults.mosh == Some(true);
+        let saved_profile = profile.is_some() && editor.original.is_some();
+        let has_more = saved_profile
+            || !(chain_pinned
+                && encoding_pinned
+                && theme_pinned
+                && (profile.is_none() || forwarding_pinned)
+                && startup_pinned
+                && proxy_pinned
+                && environment_pinned
+                && mosh_pinned);
         div()
             .flex()
             .flex_col()
@@ -150,25 +164,21 @@ impl Hosts {
                         )
                     }),
             )
-            .children(
-                profile
-                    .zip(row_offset(startup_pinned))
-                    .map(|(profile, offset)| {
-                        let enabled = row_enabled(startup_pinned);
-                        terminal_option_row(
-                            FIELD_HEIGHT,
-                            offset,
-                            self.search_picker(
-                                &profile.startup_snippet_picker,
-                                enabled,
-                                (enabled && startup_pinned)
-                                    .then(|| self.text(tr!("clear_startup_snippet"))),
-                                window,
-                                cx,
-                            ),
-                        )
-                    }),
-            )
+            .children(row_offset(startup_pinned).map(|offset| {
+                let enabled = row_enabled(startup_pinned);
+                terminal_option_row(
+                    FIELD_HEIGHT,
+                    offset,
+                    self.search_picker(
+                        &connection.startup_snippet_picker,
+                        enabled,
+                        (enabled && connection.startup_snippet.is_some())
+                            .then(|| self.text(tr!("clear_startup_snippet"))),
+                        window,
+                        cx,
+                    ),
+                )
+            }))
             .children(row_offset(chain_pinned).map(|offset| {
                 terminal_option_row(
                     FIELD_HEIGHT,
@@ -181,44 +191,38 @@ impl Hosts {
                     ),
                 )
             }))
-            .children(
-                profile
-                    .zip(row_offset(proxy_pinned))
-                    .map(|(profile, offset)| {
-                        terminal_option_row(
-                            FIELD_HEIGHT,
-                            offset,
-                            self.proxy_field(
-                                &profile.proxy,
-                                (writable || proxy_pinned)
-                                    && !self.pending
-                                    && !self.moving_storage
-                                    && self.delete.is_none()
-                                    && (proxy_pinned || expanded),
-                                cx,
-                            ),
-                        )
-                    }),
-            )
-            .children(
-                profile
-                    .zip(row_offset(environment_pinned))
-                    .map(|(profile, offset)| {
-                        terminal_option_row(
-                            FIELD_HEIGHT,
-                            offset,
-                            self.environment_field(
-                                &profile.environment,
-                                (writable || environment_pinned)
-                                    && !self.pending
-                                    && !self.moving_storage
-                                    && self.delete.is_none()
-                                    && (environment_pinned || expanded),
-                                cx,
-                            ),
-                        )
-                    }),
-            )
+            .children(row_offset(proxy_pinned).map(|offset| {
+                terminal_option_row(
+                    FIELD_HEIGHT,
+                    offset,
+                    self.proxy_field(
+                        &connection.proxy,
+                        defaults.proxy.as_ref(),
+                        (writable || connection.proxy.saved.is_some())
+                            && !self.pending
+                            && !self.moving_storage
+                            && self.delete.is_none()
+                            && (show_all || proxy_pinned || expanded),
+                        cx,
+                    ),
+                )
+            }))
+            .children(row_offset(environment_pinned).map(|offset| {
+                terminal_option_row(
+                    FIELD_HEIGHT,
+                    offset,
+                    self.environment_field(
+                        &connection.environment,
+                        &defaults.environment,
+                        (writable || !connection.environment.saved.is_empty())
+                            && !self.pending
+                            && !self.moving_storage
+                            && self.delete.is_none()
+                            && (show_all || environment_pinned || expanded),
+                        cx,
+                    ),
+                )
+            }))
             .children(row_offset(encoding_pinned).map(|offset| {
                 terminal_option_row(
                     FIELD_HEIGHT,
@@ -232,17 +236,26 @@ impl Hosts {
                     ),
                 )
             }))
-            .children(
-                profile
-                    .zip(row_offset(mosh_pinned))
-                    .map(|(profile, offset)| {
-                        terminal_option_row(
-                            FIELD_HEIGHT,
-                            offset,
-                            self.mosh_field(draft, &profile.mosh, row_enabled(mosh_pinned), cx),
-                        )
-                    }),
-            )
+            .children(row_offset(mosh_pinned).map(|offset| {
+                terminal_option_row(
+                    FIELD_HEIGHT,
+                    offset,
+                    self.mosh_field(
+                        draft,
+                        &connection.mosh,
+                        defaults.mosh,
+                        row_enabled(mosh_pinned),
+                        cx,
+                    ),
+                )
+            }))
+            .children(offset.filter(|_| saved_profile).map(|offset| {
+                terminal_option_row(
+                    FIELD_HEIGHT,
+                    offset,
+                    self.ssh_compatibility_field(editor, cx),
+                )
+            }))
             .children(row_offset(theme_pinned).map(|offset| {
                 terminal_option_row(
                     THEME_ROW_HEIGHT,
@@ -250,7 +263,7 @@ impl Hosts {
                     self.terminal_theme_field(editor, theme, !row_enabled(theme_pinned), cx),
                 )
             }))
-            .when(has_more, |options| {
+            .when(!show_all && has_more, |options| {
                 options.child(
                     div().pt(px(OPTION_GAP)).child(
                         Button::new("host-terminal-options")
@@ -290,6 +303,81 @@ impl Hosts {
             })
     }
 
+    pub(super) fn compatibility_saving(&self, cx: &gpui::App) -> bool {
+        matches!(
+            self.editor.as_ref().and_then(|editor| editor.terminal.panel.as_ref()),
+            Some(TerminalPanel::Compatibility(settings)) if settings.saving(cx)
+        )
+    }
+
+    fn ssh_compatibility_setting(
+        &self,
+        draft: Uuid,
+        cx: &Context<Self>,
+    ) -> Option<(Store, Target, LegacyRsaHostKey)> {
+        let editor = self
+            .editor
+            .as_ref()
+            .filter(|editor| editor.draft == draft)?;
+        if !editor.terminal.expanded || !self.can_edit_draft() {
+            return None;
+        }
+        let store = self.library_store.database.clone()?;
+        let scope = self.credential_scope(editor.library)?;
+        let (id, target) =
+            self.effective_profile_target(editor.library, editor.original.as_ref()?)?;
+        let (_, _, edited) = self.editor_profile_target(cx)?;
+        if !target.matches_endpoint(&edited.host, edited.port) {
+            return None;
+        }
+        let preference = LegacyRsaHostKey::new(&scope, id, &target, editor.library.connection());
+        Some((store, target, preference))
+    }
+
+    fn ssh_compatibility_field(&self, editor: &Editor, cx: &Context<Self>) -> Button {
+        let draft = editor.draft;
+        let label = self.text(tr!("ssh_compatibility"));
+        ui::field_frame(
+            Button::new("host-ssh-compatibility").ghost().w_full(),
+            false,
+        )
+        .accessibility_label(label.clone())
+        .track_focus(&editor.terminal.compatibility_trigger)
+        .disabled(self.ssh_compatibility_setting(draft, cx).is_none())
+        .child(
+            div()
+                .flex()
+                .w_full()
+                .min_w_0()
+                .items_center()
+                .gap(px(ui::FIELD_ICON_GAP))
+                .text_color(MUTED.rgb())
+                .child(ui::icon(IconName::ShieldCheck, 14.))
+                .child(div().flex_1().truncate().child(label))
+                .child(ui::icon(IconName::ChevronRight, 14.)),
+        )
+        .on_click(cx.listener(move |hosts, _, window, cx| {
+            let Some((store, target, preference)) = hosts.ssh_compatibility_setting(draft, cx)
+            else {
+                return;
+            };
+            let settings = ui::ssh_compatibility::editor(
+                store,
+                hosts.runtime.clone(),
+                hosts.messages.clone(),
+                preference,
+                &target,
+                window,
+                cx,
+            );
+            if let Some(fields) = hosts.terminal_fields_mut(draft) {
+                fields.panel = Some(TerminalPanel::Compatibility(settings));
+                fields.panel_back.focus(window, cx);
+                cx.notify();
+            }
+        }))
+    }
+
     fn terminal_theme_field(
         &self,
         editor: &Editor,
@@ -319,26 +407,40 @@ impl Hosts {
             )
             .on_click(cx.listener(move |hosts, _, window, cx| {
                 if let Some(fields) = hosts.terminal_fields_mut(draft) {
-                    fields.show_theme_picker = true;
-                    fields.theme_back.focus(window, cx);
+                    fields.panel = Some(TerminalPanel::Theme);
+                    fields.panel_back.focus(window, cx);
                     cx.notify();
                 }
             }))
     }
 
-    pub(super) fn terminal_theme_panel(
+    pub(super) fn terminal_option_panel(
         &self,
         panel: Div,
         editor: &Editor,
+        option: &TerminalPanel,
         disabled: bool,
         cx: &Context<Self>,
     ) -> Div {
         let fields = &editor.terminal;
         let draft = editor.draft;
+        let (title, saving, content) = match option {
+            TerminalPanel::Theme => (
+                self.text(tr!("select_terminal_theme")),
+                false,
+                self.terminal_themes(editor, disabled, cx)
+                    .into_any_element(),
+            ),
+            TerminalPanel::Compatibility(settings) => (
+                self.text(tr!("ssh_compatibility")),
+                settings.saving(cx),
+                settings.view(),
+            ),
+        };
         panel
             .capture_key_down(cx.listener(move |hosts, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() {
-                    hosts.close_theme_picker(draft, window, cx);
+                    hosts.close_terminal_panel(draft, window, cx);
                     cx.stop_propagation();
                 }
             }))
@@ -348,7 +450,7 @@ impl Hosts {
                     .gap_2()
                     .child(
                         ui::icon_button(
-                            "back-from-host-theme",
+                            "back-from-host-terminal-option",
                             IconName::ArrowLeft,
                             if editor.group.is_some() {
                                 self.text(tr!("return_to_group_details"))
@@ -357,52 +459,51 @@ impl Hosts {
                             },
                         )
                         .ghost()
-                        .track_focus(&fields.theme_back)
+                        .disabled(saving)
+                        .track_focus(&fields.panel_back)
                         .on_click(cx.listener(
                             move |hosts, _, window, cx| {
-                                hosts.close_theme_picker(draft, window, cx);
+                                hosts.close_terminal_panel(draft, window, cx);
                             },
                         )),
                     )
-                    .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(self.text(tr!("select_terminal_theme"))),
-                    ),
+                    .child(ui::inspector_title(title)),
             )
             .child(
-                ui::vertical_scroll(div().id("host-terminal-themes"), &fields.theme_scroll)
+                ui::vertical_scroll(div().id("host-terminal-option"), &fields.panel_scroll)
                     .flex_1()
                     .min_h_0()
                     .p_2()
-                    .child(
-                        ui::section_surface()
-                            .gap_2()
-                            .child(
-                                theme_option(
-                                    "host-theme-inherited",
-                                    self.inherited_terminal_theme(editor, cx),
-                                    fields.theme.is_none(),
-                                    self.text(tr!("inherit_setting")),
-                                )
-                                .h(px(THEME_ROW_HEIGHT))
-                                .disabled(disabled)
-                                .on_click(cx.listener(
-                                    move |hosts, _, window, cx| {
-                                        hosts.set_terminal_theme(draft, None, window, cx);
-                                    },
-                                )),
-                            )
-                            .children(THEMES.map(|theme| {
-                                theme_button(theme, fields.theme == Some(theme), &self.messages)
-                                    .h(px(THEME_ROW_HEIGHT))
-                                    .disabled(disabled)
-                                    .on_click(cx.listener(move |hosts, _, window, cx| {
-                                        hosts.set_terminal_theme(draft, Some(theme), window, cx);
-                                    }))
-                            })),
-                    ),
+                    .child(content),
             )
+    }
+
+    fn terminal_themes(&self, editor: &Editor, disabled: bool, cx: &Context<Self>) -> Div {
+        let fields = &editor.terminal;
+        let draft = editor.draft;
+        ui::section_surface()
+            .gap_2()
+            .child(
+                theme_option(
+                    "host-theme-inherited",
+                    self.inherited_terminal_theme(editor, cx),
+                    fields.theme.is_none(),
+                    self.text(tr!("inherit_setting")),
+                )
+                .h(px(THEME_ROW_HEIGHT))
+                .disabled(disabled)
+                .on_click(cx.listener(move |hosts, _, window, cx| {
+                    hosts.set_terminal_theme(draft, None, window, cx);
+                })),
+            )
+            .children(THEMES.map(|theme| {
+                theme_button(theme, fields.theme == Some(theme), &self.messages)
+                    .h(px(THEME_ROW_HEIGHT))
+                    .disabled(disabled)
+                    .on_click(cx.listener(move |hosts, _, window, cx| {
+                        hosts.set_terminal_theme(draft, Some(theme), window, cx);
+                    }))
+            }))
     }
 
     fn inherited_terminal_theme(&self, editor: &Editor, cx: &Context<Self>) -> TerminalTheme {
@@ -425,15 +526,22 @@ impl Hosts {
             fields.theme = theme;
             self.schedule_editor_save(cx);
         }
-        self.close_theme_picker(draft, window, cx);
+        self.close_terminal_panel(draft, window, cx);
     }
 
-    fn close_theme_picker(&mut self, draft: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+    fn close_terminal_panel(&mut self, draft: Uuid, window: &mut Window, cx: &mut Context<Self>) {
         let Some(fields) = self.terminal_fields_mut(draft) else {
             return;
         };
-        fields.show_theme_picker = false;
-        fields.theme_trigger.focus(window, cx);
+        match &fields.panel {
+            Some(TerminalPanel::Theme) => fields.theme_trigger.focus(window, cx),
+            Some(TerminalPanel::Compatibility(settings)) if !settings.saving(cx) => {
+                fields.compatibility_trigger.focus(window, cx);
+            }
+            _ => return,
+        }
+        fields.panel = None;
+        fields.panel_scroll.set_offset(gpui::Point::default());
         cx.notify();
     }
 

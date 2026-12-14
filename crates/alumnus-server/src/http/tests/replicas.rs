@@ -1,5 +1,103 @@
 use super::*;
 
+#[tokio::test]
+async fn record_sync_requires_the_same_format_without_changing_the_urls() {
+    use crate::http::extract::ApiJson;
+    use alumnus_client_core::sync_api::Error;
+    use alumnus_sync_protocol::{SYNC_FORMAT, SYNC_FORMAT_HEADER, Snapshot};
+
+    let generation = Uuid::new_v4();
+    let routes = || {
+        Router::new()
+            .route(
+                "/v1/sync/snapshot",
+                get(move || async move {
+                    Json(Snapshot {
+                        cursor: "cursor".into(),
+                        generation,
+                        records: Vec::new(),
+                    })
+                }),
+            )
+            .route(
+                "/v1/sync/operations",
+                post(|ApiJson(operation): ApiJson<Operation>| async move {
+                    Json(alumnus_sync_protocol::Change {
+                        revision: 1,
+                        mutation: operation.mutation,
+                    })
+                }),
+            )
+    };
+    let current = routes().route_layer(middleware::from_fn(router::require_sync_format));
+    let listener = StdListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let origin = format!("https://{}", listener.local_addr().unwrap());
+    let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+    let root = reqwest::Certificate::from_der(cert.cert.der()).unwrap();
+    let tls = RustlsConfig::from_pem(
+        cert.cert.pem().into_bytes(),
+        cert.signing_key.serialize_pem().into_bytes(),
+    )
+    .await
+    .unwrap();
+    let (handle, server) = serve_tls(current.nest("/legacy", routes()), listener, tls).await;
+    let legacy = SyncApi::with_test_root(&format!("{origin}/legacy"), root.clone()).unwrap();
+    let api = SyncApi::with_test_root(&origin, root.clone()).unwrap();
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .tls_certs_merge([root])
+        .build()
+        .unwrap();
+
+    for method in [reqwest::Method::GET, reqwest::Method::POST] {
+        let endpoint = if method == reqwest::Method::GET {
+            "snapshot"
+        } else {
+            "operations"
+        };
+        let response = http
+            .request(method, format!("{origin}/v1/sync/{endpoint}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UPGRADE_REQUIRED);
+        assert_eq!(
+            response.headers()[SYNC_FORMAT_HEADER],
+            SYNC_FORMAT.to_string()
+        );
+        assert!(
+            response
+                .text()
+                .await
+                .unwrap()
+                .contains("Update the Alumnus desktop client")
+        );
+    }
+    let snapshot = api.snapshot("token").await.unwrap();
+    assert_eq!(snapshot.generation, generation);
+    assert!(matches!(
+        legacy.snapshot("token").await,
+        Err(Error::UpgradeServer)
+    ));
+    let operation = Operation {
+        id: Uuid::new_v4(),
+        cursor: snapshot.cursor,
+        base_revision: None,
+        mutation: Mutation::put(record(Uuid::new_v4(), "Group")),
+    };
+    assert!(matches!(
+        legacy.apply("token", &operation).await,
+        Err(Error::UpgradeServer)
+    ));
+    assert_eq!(
+        api.apply("token", &operation).await.unwrap().mutation,
+        operation.mutation
+    );
+    handle.shutdown();
+    server.await.unwrap();
+}
+
 #[sqlx::test]
 #[ignore = "requires a PostgreSQL DATABASE_URL"]
 pub(super) async fn two_desktops_resolve_an_offline_edit_through_the_authenticated_api(
@@ -236,7 +334,7 @@ pub(super) async fn two_desktops_preserve_offline_edits_when_sync_requires_a_sna
             encoding: Some(TerminalEncoding::ShiftJis),
             theme: Some(TerminalTheme::Forest),
             startup_snippet: Some(snippet_id),
-            mosh: true,
+            mosh: Some(true),
             environment: vec![EnvironmentVariable {
                 name: "LC_TIME".into(),
                 value: "ja_JP.UTF-8".into(),

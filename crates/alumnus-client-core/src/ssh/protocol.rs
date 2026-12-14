@@ -7,6 +7,19 @@ pub struct Target {
     pub username: String,
 }
 
+impl Target {
+    pub fn is_port_change_from(&self, previous: &Self) -> bool {
+        self.port != previous.port
+            && self.username == previous.username
+            && self.matches_endpoint(&previous.host, self.port)
+    }
+
+    pub fn matches_endpoint(&self, host: &str, port: u16) -> bool {
+        self.port == port
+            && crate::store::canonical_host(&self.host) == crate::store::canonical_host(host)
+    }
+}
+
 pub const DEFAULT_PORT: u16 = 22;
 
 pub enum Authentication {
@@ -88,6 +101,28 @@ impl TerminalType {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ColorTerm {
+    TrueColor,
+    #[serde(rename = "24bit")]
+    Bit24,
+    #[default]
+    Disabled,
+}
+
+impl ColorTerm {
+    pub const ALL: [Self; 3] = [Self::Disabled, Self::TrueColor, Self::Bit24];
+
+    pub fn as_str(self) -> Option<&'static str> {
+        match self {
+            Self::TrueColor => Some("truecolor"),
+            Self::Bit24 => Some("24bit"),
+            Self::Disabled => None,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct PtyOptions {
     pub size: TerminalSize,
@@ -103,6 +138,10 @@ pub struct PtyOptions {
 
 pub enum Command {
     Input(Vec<u8>),
+    InputWithReceipt {
+        bytes: Vec<u8>,
+        written: oneshot::Sender<()>,
+    },
     Resize(TerminalSize),
 }
 
@@ -228,6 +267,17 @@ pub enum Error {
 }
 
 impl Error {
+    pub fn offers_legacy_rsa_host_key(&self) -> bool {
+        matches!(
+            self,
+            Self::Ssh(russh::Error::NoCommonAlgo {
+                kind: russh::AlgorithmKind::Key,
+                theirs,
+                ..
+            }) if theirs.iter().any(|algorithm| algorithm == "ssh-rsa")
+        )
+    }
+
     pub fn is_transport_failure(&self) -> bool {
         matches!(
             self,

@@ -202,7 +202,13 @@ pub(super) async fn two_devices_sync_an_identity_and_key_with_the_same_recovery_
     let snippet = Document::Snippet {
         id: Uuid::new_v4(),
         name: "Check deployment".into(),
-        script: "echo private snippet payload".into(),
+        script: "echo private snippet payload {{environment}}".into(),
+        inputs: vec![alumnus_sync_protocol::SnippetInput {
+            name: "environment".into(),
+            optional: true,
+            default_value: "staging".into(),
+            escape: alumnus_sync_protocol::SnippetInputEscape::PowerShell,
+        }],
         package_id: Some(package.key().id),
         targets: vec![host.key().id],
     };

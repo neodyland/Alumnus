@@ -28,6 +28,7 @@ use tokio_util::{
 };
 use zeroize::Zeroizing;
 pub mod agent_forwarding;
+pub mod compatibility;
 mod forwarding;
 pub mod key_export;
 pub mod mosh;
@@ -53,4 +54,5 @@ mod protocol;
 
 use authentication::*;
 pub use connection::*;
+pub(crate) use key_export::shell_quote as posix_shell_quote;
 pub use protocol::*;

@@ -10,8 +10,8 @@ mod movement;
 pub use membership::ProfilePortMove;
 mod removal;
 pub use movement::{
-    CredentialMove, MoveFailure, ProfilePreferences, forget_profile, profile_target,
-    profile_target_in, profile_target_with_port,
+    CredentialMove, MoveFailure, MovedIdentityLogin, ProfilePreferences, forget_profile,
+    profile_target, profile_target_in, profile_target_with_port,
 };
 pub use removal::{RecordRemoval, RemovalError, RemovalOutcome};
 

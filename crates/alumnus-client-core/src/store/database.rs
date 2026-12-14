@@ -1,4 +1,6 @@
 use super::*;
+pub use alumnus_sync_protocol::InterfaceTheme;
+use alumnus_sync_protocol::{InterfacePalette, InterfaceThemeSettings};
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -33,6 +35,16 @@ pub struct CloudSettings {
     pub teams: Vec<alumnus_sync_protocol::TeamVault>,
 }
 
+impl CloudSettings {
+    pub fn upsert_team(&mut self, team: alumnus_sync_protocol::TeamVault) {
+        if let Some(previous) = self.teams.iter_mut().find(|vault| vault.id == team.id) {
+            *previous = team;
+        } else {
+            self.teams.push(team);
+        }
+    }
+}
+
 #[derive(Clone, serde::Deserialize, serde::Serialize)]
 pub struct CloudConnection {
     pub id: Uuid,
@@ -52,6 +64,10 @@ pub struct AppearancePreferences {
     pub reduce_motion: bool,
     #[serde(default)]
     pub theme: InterfaceTheme,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interface_palette: Option<InterfacePalette>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme_sync: Option<ThemeSyncPreference>,
     #[serde(default)]
     pub terminal: TerminalPreferences,
     #[serde(default)]
@@ -60,13 +76,20 @@ pub struct AppearancePreferences {
     pub shortcuts: ShortcutPreferences,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum InterfaceTheme {
-    #[default]
-    Auto,
-    Light,
-    Dark,
+impl AppearancePreferences {
+    pub fn interface_theme(&self) -> InterfaceThemeSettings {
+        InterfaceThemeSettings {
+            theme: self.theme,
+            palette: self.interface_palette.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+pub struct ThemeSyncPreference {
+    pub connection: Uuid,
+    pub change: Uuid,
+    pub dirty: bool,
 }
 
 #[derive(Clone, serde::Deserialize, serde::Serialize)]
@@ -90,9 +113,12 @@ impl Default for ShortcutPreferences {
 pub struct TerminalPreferences {
     pub autoreconnect: bool,
     pub copy_on_selection: bool,
+    pub allow_osc52_copy: bool,
     pub bell_sound: bool,
     pub bright_bold: bool,
+    pub clear_snippet_inputs_on_success: bool,
     pub emulation: crate::ssh::TerminalType,
+    pub colorterm: crate::ssh::ColorTerm,
     pub font_size: u8,
     pub theme: TerminalTheme,
     pub keyword_highlighting: KeywordHighlighting,
@@ -149,9 +175,12 @@ impl Default for TerminalPreferences {
         Self {
             autoreconnect: true,
             copy_on_selection: false,
+            allow_osc52_copy: false,
             bell_sound: false,
             bright_bold: true,
+            clear_snippet_inputs_on_success: true,
             emulation: crate::ssh::TerminalType::default(),
+            colorterm: crate::ssh::ColorTerm::default(),
             font_size: 13,
             theme: TerminalTheme::default(),
             keyword_highlighting: KeywordHighlighting::default(),
@@ -209,7 +238,7 @@ impl Store {
         Ok(())
     }
 
-    pub(super) async fn read_cloud_preferences<'e>(
+    pub(crate) async fn read_cloud_preferences<'e>(
         executor: impl sqlx::SqliteExecutor<'e>,
     ) -> Result<CloudPreferences, StoreError> {
         let settings: Option<Json<CloudPreferences>> =
@@ -289,12 +318,72 @@ impl Store {
         .await
     }
 
+    pub async fn save_cloud_team(
+        &self,
+        id: Uuid,
+        team: alumnus_sync_protocol::TeamVault,
+    ) -> Result<(), StoreError> {
+        self.update_cloud_preferences(|preferences| {
+            let connection = preferences
+                .connections
+                .iter_mut()
+                .find(|connection| connection.id == id)
+                .ok_or(StoreError::MissingCloud)?;
+            connection.settings.upsert_team(team);
+            Ok(())
+        })
+        .await
+    }
+
     pub async fn remove_cloud_connection(&self, id: Uuid) -> Result<(), StoreError> {
         self.remove_cloud_connection_with_secrets(
             id,
             std::sync::Arc::new(crate::credentials::SystemSecretStore),
         )
         .await
+    }
+
+    pub async fn reset_cloud_cache(&self, id: Uuid) -> Result<(), StoreError> {
+        let mut tx = self.begin_write().await?;
+        let preferences = Self::read_cloud_preferences(&mut *tx).await?;
+        let settings = preferences
+            .connections
+            .into_iter()
+            .find(|connection| connection.id == id)
+            .map(|connection| connection.settings)
+            .ok_or(StoreError::MissingCloud)?;
+        let account = settings.account.ok_or(StoreError::MissingCloud)?;
+        let api = crate::sync_api::SyncApi::new(&settings.server)
+            .map_err(|_| StoreError::MissingCloud)?;
+        let server = api.server();
+        let teams = format!("{server}?vault=");
+        let reset = Uuid::new_v4().to_string();
+
+        sqlx::query(
+            "INSERT INTO replica_backups (reset_id, server, issuer, subject, state)
+             SELECT ?, server, issuer, subject, state FROM replicas
+             WHERE issuer = ? AND subject = ?
+             AND (server IN (?, ?, ?) OR substr(server, 1, length(?)) = ?)",
+        )
+        .bind(&reset)
+        .bind(&account.issuer)
+        .bind(&account.subject)
+        .bind(server.as_str())
+        .bind(format!("{server}?personal"))
+        .bind(format!("{server}?credentials"))
+        .bind(&teams)
+        .bind(&teams)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "DELETE FROM replicas WHERE (server, issuer, subject) IN
+             (SELECT server, issuer, subject FROM replica_backups WHERE reset_id = ?)",
+        )
+        .bind(&reset)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     pub(crate) async fn remove_cloud_connection_with_secrets(
@@ -351,21 +440,30 @@ impl Store {
         .map_err(|_| StoreError::Credentials)??;
         let mut tx = self.begin_write().await?;
         if let Some((server, account)) = personal {
-            sqlx::query(
+            let teams = format!("{server}?vault=");
+            for query in [
                 "DELETE FROM replicas WHERE issuer = ? AND subject = ?
                  AND (server IN (?, ?, ?) OR substr(server, 1, length(?)) = ?)",
-            )
-            .bind(&account.issuer)
-            .bind(&account.subject)
-            .bind(&server)
-            .bind(format!("{server}?personal"))
-            .bind(format!("{server}?credentials"))
-            .bind(format!("{server}?vault="))
-            .bind(format!("{server}?vault="))
-            .execute(&mut *tx)
-            .await?;
+                "DELETE FROM replica_backups WHERE issuer = ? AND subject = ?
+                 AND (server IN (?, ?, ?) OR substr(server, 1, length(?)) = ?)",
+            ] {
+                sqlx::query(query)
+                    .bind(&account.issuer)
+                    .bind(&account.subject)
+                    .bind(&server)
+                    .bind(format!("{server}?personal"))
+                    .bind(format!("{server}?credentials"))
+                    .bind(&teams)
+                    .bind(&teams)
+                    .execute(&mut *tx)
+                    .await?;
+            }
         }
         sqlx::query("DELETE FROM cloud_ssh_secrets WHERE connection = ?")
+            .bind(id.to_string())
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM ssh_legacy_rsa_host_keys WHERE connection = ?")
             .bind(id.to_string())
             .execute(&mut *tx)
             .await?;
@@ -558,24 +656,28 @@ impl Store {
         self.save_local_record(document, None).await
     }
 
+    /// Adds and updates the records of an import in one transaction, failing with
+    /// [`StoreError::HostsChanged`] if an added key exists or an updated record or reused group changed.
     pub async fn import_local_hosts(
         &self,
-        documents: &[Document],
+        changes: &crate::host_import::Changes,
     ) -> Result<Vec<Document>, StoreError> {
-        crate::host_import::validate_import(documents)?;
         let mut tx = self.begin_write().await?;
-        for document in documents {
-            let key = document.key();
-            let exists: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM local_records WHERE kind = ? AND item_id = ?)",
-            )
-            .bind(key.kind.as_str())
-            .bind(key.id.to_string())
-            .fetch_one(&mut *tx)
-            .await?;
-            if exists {
-                return Err(StoreError::HostsChanged);
-            }
+        let stored = read_local_records(&mut *tx).await?;
+        if changes
+            .added
+            .iter()
+            .any(|document| stored.iter().any(|stored| stored.key() == document.key()))
+            || !changes.matches_existing(&stored)
+        {
+            return Err(StoreError::HostsChanged);
+        }
+        crate::host_import::validate_import(changes, &stored)?;
+        for document in changes
+            .added
+            .iter()
+            .chain(changes.updated.iter().map(|update| &update.document))
+        {
             upsert_local_in(&mut tx, document).await?;
         }
         let view = read_local_records(&mut *tx).await?;

@@ -43,6 +43,11 @@ pub struct KeyInfo {
     pub fingerprint: String,
 }
 
+pub fn encrypted_pem(secret: &str) -> bool {
+    secret.contains("-----BEGIN ENCRYPTED PRIVATE KEY-----")
+        || secret.contains("Proc-Type: 4,ENCRYPTED")
+}
+
 pub fn describe(secret: &str, passphrase: Option<&str>) -> Result<KeyInfo, keys::Error> {
     // The OpenSSH format exposes the public half even when its private half is encrypted.
     let key = match passphrase {
@@ -56,6 +61,11 @@ pub fn describe(secret: &str, passphrase: Option<&str>) -> Result<KeyInfo, keys:
         public_key: key.public_key().to_openssh()?,
         fingerprint: key.fingerprint(HashAlg::Sha256).to_string(),
     })
+}
+
+pub fn is_shareable_private_key(secret: &str, passphrase: Option<&str>) -> bool {
+    keys::decode_secret_key(secret, passphrase)
+        .is_ok_and(|key| !key.algorithm().as_str().starts_with("sk-"))
 }
 
 pub fn generate(

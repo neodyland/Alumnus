@@ -1,6 +1,53 @@
 use super::*;
 
 #[test]
+fn legacy_snippets_keep_the_original_script_and_serialized_shape() {
+    let json = serde_json::json!({
+        "kind": "snippet",
+        "id": Uuid::new_v4(),
+        "name": "Print template",
+        "script": "echo '{{name}}'",
+    });
+    let snippet: Document = serde_json::from_value(json.clone()).unwrap();
+    assert!(snippet.validate().is_ok());
+    assert!(matches!(&snippet, Document::Snippet { inputs, .. } if inputs.is_empty()));
+    assert_eq!(serde_json::to_value(snippet).unwrap(), json);
+}
+
+#[test]
+fn snippet_input_definitions_require_unique_names_and_single_line_defaults() {
+    let record = serde_json::json!({
+        "kind": "snippet",
+        "id": Uuid::new_v4(),
+        "name": "Deploy",
+        "script": "echo {{environment}} {{suffix}}",
+        "inputs": [
+            { "name": "environment", "default_value": "staging" },
+            { "name": "suffix", "optional": true, "escape": "powershell" },
+        ],
+    });
+    let snippet: Document = serde_json::from_value(record.clone()).unwrap();
+    assert!(snippet.validate().is_ok());
+    let Document::Snippet { inputs, .. } = &snippet else {
+        panic!("Expected a snippet");
+    };
+    assert_eq!(inputs[0].escape, SnippetInputEscape::Posix);
+    assert_eq!(inputs[1].escape, SnippetInputEscape::PowerShell);
+    assert_eq!(serde_json::to_value(&snippet).unwrap(), record);
+
+    for (field, value) in [
+        ("name", "environment"),
+        ("name", ""),
+        ("default_value", "one\ntwo"),
+    ] {
+        let mut invalid = record.clone();
+        invalid["inputs"][1][field] = value.into();
+        let snippet: Document = serde_json::from_value(invalid).unwrap();
+        assert_eq!(snippet.validate(), Err(InvalidField::SnippetInputs));
+    }
+}
+
+#[test]
 fn group_settings_inherit_each_field_from_the_nearest_ancestor() {
     let parent = Uuid::new_v4();
     let child = Uuid::new_v4();
@@ -32,6 +79,80 @@ fn group_settings_inherit_each_field_from_the_nearest_ancestor() {
     assert_eq!(settings.port, Some(22));
     assert_eq!(settings.theme, Some(TerminalTheme::Forest));
     assert_eq!(settings.jump_hosts, Some(Vec::new()));
+}
+
+#[test]
+fn group_connection_options_resolve_parent_defaults_and_explicit_host_values() {
+    let [parent, child, snippet, override_snippet] = std::array::from_fn(|_| Uuid::new_v4());
+    let proxy = ProxySettings {
+        kind: ProxyKind::Socks5,
+        host: "proxy.example.test".into(),
+        port: 1080,
+        requires_authentication: true,
+    };
+    let environment = vec![EnvironmentVariable {
+        name: "LANG".into(),
+        value: "C.UTF-8".into(),
+    }];
+    let documents = [
+        Document::Group {
+            id: parent,
+            name: "Parent".into(),
+            parent_id: None,
+            settings: GroupSettings {
+                proxy: Some(proxy.clone()),
+                startup_snippet: Some(snippet),
+                environment: environment.clone(),
+                mosh: Some(true),
+                ..Default::default()
+            },
+        },
+        Document::Group {
+            id: child,
+            name: "Child".into(),
+            parent_id: Some(parent),
+            settings: GroupSettings {
+                mosh: Some(false),
+                ..Default::default()
+            },
+        },
+    ];
+    assert!(documents.iter().all(|document| document.validate().is_ok()));
+    let defaults = inherited_group_settings(&documents, Some(child));
+    let mut terminal = TerminalSettings::default();
+    terminal.inherit_group_defaults(&defaults);
+    assert_eq!(terminal.startup_snippet, Some(snippet));
+    assert_eq!(terminal.environment, environment);
+    assert_eq!(terminal.mosh, Some(false));
+
+    let explicit = TerminalSettings {
+        startup_snippet: Some(override_snippet),
+        mosh: Some(true),
+        environment: vec![EnvironmentVariable {
+            name: "TERM".into(),
+            value: "vt100".into(),
+        }],
+        ..Default::default()
+    };
+    let mut resolved = explicit.clone();
+    resolved.inherit_group_defaults(&defaults);
+    assert_eq!(resolved, explicit);
+
+    let mut host = profile("host.example.test", 22);
+    host.set_parent_group(Some(child));
+    assert_eq!(host.proxy_in(&documents), Some((parent, &proxy)));
+    if let Document::Profile {
+        use_host_defaults, ..
+    } = &mut host
+    {
+        *use_host_defaults = true;
+    }
+    assert!(host.proxy_in(&documents).is_none());
+    let host_id = host.key().id;
+    if let Document::Profile { proxy: saved, .. } = &mut host {
+        *saved = Some(proxy.clone());
+    }
+    assert_eq!(host.proxy_in(&documents), Some((host_id, &proxy)));
 }
 
 fn profile(host: &str, port: u16) -> Document {
@@ -74,7 +195,7 @@ fn host_documents_distinguish_inherited_and_explicit_terminal_settings() {
                 theme: None,
                 startup_snippet: None,
                 ref environment,
-                mosh: false,
+                mosh: None,
             },
             ref tags,
             ..
@@ -101,7 +222,7 @@ fn host_documents_distinguish_inherited_and_explicit_terminal_settings() {
                 theme: Some(TerminalTheme::Dark),
                 startup_snippet: Some(id),
                 ref environment,
-                mosh: true,
+                mosh: Some(true),
             },
             ..
         } if id == snippet && environment == &[EnvironmentVariable {

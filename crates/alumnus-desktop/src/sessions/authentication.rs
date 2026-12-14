@@ -3,6 +3,7 @@ use alumnus_client_core::{
     ssh::{Authentication, MethodKind},
     store::HostKey,
 };
+use alumnus_sync_protocol::TeamHostCredentials;
 use gpui::{PathPromptOptions, Window, prelude::*};
 use gpui_component::input::{InputEvent, InputState};
 use tokio::sync::oneshot;
@@ -14,6 +15,7 @@ use crate::{
     tr,
 };
 
+use super::team_credentials::TeamAuthentication;
 use super::*;
 
 fn stored_key(
@@ -65,6 +67,52 @@ fn security_key_window(_window: &Window) -> Option<isize> {
     {
         None
     }
+}
+
+fn shared_authentication(
+    shared: &mut TeamHostCredentials<Zeroizing<String>>,
+    methods: &[MethodKind],
+    label: String,
+    _window: Option<isize>,
+) -> Option<Authentication> {
+    if methods.contains(&MethodKind::PublicKey)
+        && let Some(key) = shared.key.take()
+    {
+        return Some(Authentication::StoredKey {
+            label,
+            secret: key.secret,
+            passphrase: key.passphrase,
+            host_fingerprint: shared.host_fingerprint.clone(),
+            // The server can offer password authentication after several other factors.
+            fallback_password: None,
+            #[cfg(all(windows, feature = "fido2"))]
+            window: _window,
+        });
+    }
+    if methods.contains(&MethodKind::Password) {
+        return shared
+            .password
+            .take()
+            .map(|password| Authentication::Password {
+                password,
+                host_fingerprint: shared.host_fingerprint.clone(),
+            });
+    }
+    None
+}
+
+fn host_credentials_for_login(
+    credentials: ProfileCredentials,
+    username: &str,
+) -> Option<(ProfileCredentials, bool)> {
+    let password_matches = credentials
+        .username
+        .as_deref()
+        .is_none_or(|saved| !saved.is_empty() && saved == username);
+    let key_matches = password_matches || credentials.username.as_deref() == Some("");
+    ((password_matches && credentials.password.is_some())
+        || (key_matches && credentials.key.is_some()))
+    .then_some((credentials, password_matches))
 }
 
 impl Session {
@@ -213,7 +261,27 @@ impl Session {
             self.authenticate_with_identity(id, window, cx);
             return;
         }
-        let configured = self.configured.take();
+        let mut configured = self.configured.take();
+        if let Some(team) = self.team_credentials.get_mut(&self.active_hop) {
+            if let Some(TeamAuthentication::Shared(shared)) = &mut team.authentication {
+                let auth = shared_authentication(
+                    shared,
+                    &choice.methods,
+                    self.messages.format(&tr!("credential_storage_team")),
+                    security_key_window(window),
+                );
+                if let Some(auth) = auth {
+                    self.send_authentication(auth, cx);
+                }
+                return;
+            }
+            let Some(TeamAuthentication::Device(credentials)) = team.authentication.take() else {
+                return;
+            };
+            if let Some(configured) = &mut configured {
+                configured.host = Some(credentials);
+            }
+        }
         if configured
             .as_ref()
             .is_some_and(|credentials| credentials.ambiguous_identity)
@@ -237,6 +305,7 @@ impl Session {
         let allow_key = choice.methods.contains(&MethodKind::PublicKey);
         let allow_password = choice.methods.contains(&MethodKind::Password);
         let owner = security_key_window(window);
+        let username = self.active_target().username.clone();
         let work = self.runtime.spawn(async move {
             if let Some(configured) = configured {
                 let association = configured.association;
@@ -251,13 +320,15 @@ impl Session {
                             .map_err(|_| "load")?
                     }
                 }
-                .filter(|value| value.key.is_some() || value.password.is_some());
+                .and_then(|value| host_credentials_for_login(value, &username));
                 let from_host = host.is_some();
-                let credentials = host.or(configured.inherited);
-                if let Some(credentials) = credentials {
+                let credentials = host.or_else(|| configured.inherited.map(|value| (value, true)));
+                if let Some((credentials, password_matches)) = credentials {
                     let pin = (from_host && credentials.host_fingerprint.is_none())
                         .then(|| (association, credentials.clone()));
-                    let password = credentials.password.filter(|_| allow_password);
+                    let password = credentials
+                        .password
+                        .filter(|_| allow_password && password_matches);
                     let fingerprint = credentials.host_fingerprint;
                     let mut key_failed = false;
                     if allow_key && let Some(id) = credentials.key {
@@ -447,6 +518,9 @@ impl Session {
         verified: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        if let Some(team) = self.team_credentials.get_mut(&self.active_hop) {
+            team.authentication = None;
+        }
         if let Some((id, value)) = self.pin_after_connect.take() {
             let store = self.store.clone();
             let target = self.active_target().clone();
@@ -510,11 +584,17 @@ impl Session {
         cx: &mut Context<Self>,
     ) -> Phase {
         let input = cx.new(|cx| InputState::new(window, cx).masked(true));
+        let submit = cx.subscribe_in(&input, window, |this, _, event, _, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.submit(cx);
+            }
+        });
         Phase::Credential(Credential {
             name: String::new(),
             instructions: instructions.unwrap_or_default(),
             fields: vec![(title, input)],
             answer: Answer::Secret(answer),
+            _submit: Some(submit),
         })
     }
 
@@ -527,6 +607,9 @@ impl Session {
     }
 
     pub(super) fn submit(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.phase, Phase::Credential(_)) {
+            return;
+        }
         if let Phase::Credential(Credential { fields, answer, .. }) =
             std::mem::replace(&mut self.phase, Phase::Authenticating)
         {
@@ -590,5 +673,111 @@ impl Session {
             self.focus_current(window, cx);
         }
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_prompted_login_can_use_the_saved_key_without_reusing_an_unbound_password() {
+        let credentials = ProfileCredentials {
+            username: Some(String::new()),
+            key: Some(Uuid::new_v4()),
+            password: Some(Zeroizing::new("saved password".into())),
+            ..Default::default()
+        };
+        let (selected, password_matches) =
+            host_credentials_for_login(credentials.clone(), "entered-user").unwrap();
+        assert_eq!(selected.key, credentials.key);
+        assert!(!password_matches);
+        let bound = ProfileCredentials {
+            username: Some("original-user".into()),
+            ..credentials
+        };
+        assert!(host_credentials_for_login(bound, "entered-user").is_none());
+    }
+
+    fn shared_credentials() -> TeamHostCredentials<Zeroizing<String>> {
+        TeamHostCredentials {
+            host: "example.test".into(),
+            port: 22,
+            username: "shared".into(),
+            password: Some(Zeroizing::new("second-factor".into())),
+            key: Some(alumnus_sync_protocol::TeamPrivateKey {
+                secret: Zeroizing::new("fixture".into()),
+                passphrase: None,
+            }),
+            host_fingerprint: Some("host-key-fingerprint".into()),
+        }
+    }
+
+    #[test]
+    fn shared_password_is_used_after_the_key_and_keyboard_interactive_factors() {
+        let mut shared = shared_credentials();
+        assert!(matches!(
+            shared_authentication(
+                &mut shared,
+                &[MethodKind::PublicKey],
+                "Team Vault".into(),
+                None
+            ),
+            Some(Authentication::StoredKey {
+                fallback_password: None,
+                ..
+            })
+        ));
+        assert!(
+            shared_authentication(
+                &mut shared,
+                &[MethodKind::KeyboardInteractive],
+                "Team Vault".into(),
+                None
+            )
+            .is_none()
+        );
+        assert!(matches!(
+            shared_authentication(&mut shared, &[MethodKind::Password], "Team Vault".into(), None),
+            Some(Authentication::Password { password, host_fingerprint: Some(pin) })
+                if password.as_str() == "second-factor" && pin == "host-key-fingerprint"
+        ));
+        assert!(
+            shared_authentication(
+                &mut shared,
+                &[MethodKind::Password],
+                "Team Vault".into(),
+                None
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn shared_password_leaves_the_key_available_for_additional_authentication() {
+        let mut shared = shared_credentials();
+        assert!(matches!(
+            shared_authentication(
+                &mut shared,
+                &[MethodKind::Password],
+                "Team Vault".into(),
+                None
+            ),
+            Some(Authentication::Password { .. })
+        ));
+        assert!(matches!(
+            shared_authentication(&mut shared, &[MethodKind::PublicKey], "Team Vault".into(), None),
+            Some(Authentication::StoredKey { fallback_password: None, host_fingerprint: Some(pin), .. })
+                if pin == "host-key-fingerprint"
+        ));
+        assert!(
+            shared_authentication(
+                &mut shared,
+                &[MethodKind::Password, MethodKind::PublicKey],
+                "Team Vault".into(),
+                None
+            )
+            .is_none()
+        );
     }
 }

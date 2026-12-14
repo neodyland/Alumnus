@@ -58,10 +58,18 @@ impl State {
     }
 
     pub(super) fn documents(&self) -> Vec<Document> {
+        self.collect_documents(Entry::effective)
+    }
+
+    pub(super) fn remote_documents(&self) -> Vec<Document> {
+        self.collect_documents(|entry| entry.remote.as_ref().map(|change| &change.mutation))
+    }
+
+    fn collect_documents(&self, mutation: impl Fn(&Entry) -> Option<&Mutation>) -> Vec<Document> {
         let mut documents: Vec<_> = self
             .entries
             .iter()
-            .filter_map(|entry| match entry.effective() {
+            .filter_map(|entry| match mutation(entry) {
                 Some(Mutation::Put { document }) => Some(document.as_ref().clone()),
                 _ => None,
             })

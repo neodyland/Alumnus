@@ -7,7 +7,7 @@ use crate::{
     ui::{self, ERROR, MUTED},
 };
 use alumnus_client_core::{
-    ssh::TerminalType,
+    ssh::{ColorTerm, TerminalType},
     store::{AppearancePreferences, InterfaceTheme, Store, TerminalPreferences},
 };
 use gpui::{
@@ -26,7 +26,10 @@ use mf2::native::NativeI18n;
 use std::rc::Rc;
 use tokio::runtime::Handle;
 mod about;
+mod color_picker;
+mod data;
 mod highlighting;
+mod interface_theme;
 mod local_terminal;
 mod os_detection;
 mod shortcuts;

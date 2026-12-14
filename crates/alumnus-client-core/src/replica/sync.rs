@@ -8,6 +8,8 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use crate::{
+    credentials::profile_target_in,
+    ssh::Target,
     store::Store,
     sync_api::{self, SyncApi},
 };
@@ -146,34 +148,68 @@ impl Replica {
         Ok((state.documents(), state.sync_issues()))
     }
 
+    pub(crate) async fn has_synced_ssh_endpoint(
+        &self,
+        host: EntityKey,
+        target: &Target,
+    ) -> Result<bool, Error> {
+        let state = self.state().await?;
+        let unresolved = state.entries.iter().any(|entry| {
+            entry.key == host
+                && entry
+                    .draft
+                    .as_ref()
+                    .is_some_and(|draft| draft.blocked.is_some())
+        });
+        let matches_endpoint = |documents: &[Document]| {
+            documents
+                .iter()
+                .find(|document| document.key() == host)
+                .and_then(|document| profile_target_in(document, documents))
+                .is_some_and(|(_, saved)| saved.host == target.host && saved.port == target.port)
+        };
+        Ok(!unresolved
+            && matches_endpoint(&state.remote_documents())
+            && matches_endpoint(&state.documents()))
+    }
+
     pub async fn edit(&self, mutation: Mutation) -> Result<(), Error> {
         self.update(move |state| state.edit(mutation)).await
     }
 
+    /// Adds and updates the records of an import in one draft, failing with [`Error::Conflict`]
+    /// if an added key exists or an updated record or reused group changed.
     pub async fn import_hosts(
         &self,
-        documents: Vec<Document>,
+        changes: crate::host_import::Changes,
     ) -> Result<(Vec<Document>, Vec<SyncIssue>), Error> {
-        crate::host_import::validate_import(&documents)?;
         self.update(move |state| {
             if state
                 .entries
                 .iter()
                 .filter(|entry| matches!(entry.effective(), Some(Mutation::Put { .. })))
                 .count()
-                + documents.len()
+                + changes.added.len()
                 > MAX_VAULT_RECORDS
             {
                 return Err(Error::ImportExceedsVaultLimit);
             }
-            for document in documents {
-                if state
+            let documents = state.documents();
+            if changes.added.iter().any(|document| {
+                state
                     .entries
                     .iter()
                     .any(|entry| entry.key == document.key())
-                {
-                    return Err(Error::Conflict);
-                }
+            }) || !changes.matches_existing(&documents)
+            {
+                return Err(Error::Conflict);
+            }
+            crate::host_import::validate_import(&changes, &documents)?;
+            for document in changes
+                .added
+                .into_iter()
+                .chain(changes.updated.into_iter().map(|update| update.document))
+            {
                 state.edit(Mutation::put(document))?;
             }
             Ok((state.documents(), state.sync_issues()))

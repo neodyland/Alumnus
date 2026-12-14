@@ -24,12 +24,37 @@ Everything starts local on SQLite and your OS credential store. When you want mu
 | --- | --- |
 | Hosts & Groups | Nested groups with inherited defaults, OS detection badges, host chaining (up to 8 jump hosts), HTTP/SOCKS5 proxies, SSH agent forwarding, tags, and import from OpenSSH config, CSV, PuTTY, SecureCRT, and MobaXterm. |
 | Sessions | GPU-rendered SSH terminal, Mosh (direct UDP), local shell, serial console, and local, remote, or dynamic port forwarding bound to saved hosts. |
+| Terminal search | Search the active screen and scrollback with `Ctrl+Shift+F` (`Cmd+F` on macOS). Toggle case sensitivity or regular expressions, move between matches with `Enter` and `Shift+Enter`, and press `Esc` to close. |
 | Dual-Pane SFTP | Local-to-remote and remote-to-remote drag-and-drop transfers, live progress with cancellation, permissions editing, and local working-copy editing with atomic-save detection and one-click upload. |
 | Keychain & Passkeys | Generate or import Ed25519, ECDSA, and RSA keys, share Identities across hosts, manage Known Hosts, and authenticate with Windows Hello or FIDO2 WebAuthn hardware keys. |
 | Snippets | Save command snippets and packages in Local, Personal, or Team Vaults, run them against target hosts, and review shared commands before execution. |
 | Workspace | Quick-connect launcher (`+`) with `ssh user@host -p 2222` parsing, light and dark themes, custom UI and terminal fonts, configurable shortcuts, reduced-motion support, and an in-app log viewer. |
 
 ---
+
+## Terminal controls
+
+In **Settings → General → Terminal settings**, set **SSH color support (COLORTERM)** to
+`truecolor` or `24bit` to advertise RGB color support on new SSH connections. The default
+is **Don't send**. A host or group environment variable takes precedence. If the server
+ignores this request, check its SSH environment policy or set `COLORTERM` in the remote shell.
+
+Applications such as `htop` receive clicks, drags, and wheel events when they enable mouse tracking.
+Hold Shift to select text or scroll through terminal history. With right-click paste enabled,
+use Shift + right-click to paste while tracking is active.
+
+In the alternate screen, the wheel sends up and down keys when mouse tracking is off and
+alternate scrolling is enabled (DEC mode 1007). Applications can request focus events
+(DEC mode 1004), the Kitty keyboard protocol, or xterm `modifyOtherKeys`. These modes
+are negotiated per terminal. Kitty takes priority when both keyboard modes are active.
+
+Ctrl-click an underlined OSC 8 link (Cmd-click on macOS) to review the destination before
+opening it. Only HTTP and HTTPS links without embedded credentials are allowed.
+
+To let terminal applications copy text to your system clipboard, enable **Allow the focused
+terminal to copy text to the clipboard (OSC 52)** in **Settings → General → Terminal settings**.
+This permission is off by default and applies to the focused terminal in the active window.
+Only enable it for trusted workloads. Clipboard reads through OSC 52 are always blocked.
 
 ## Quick Start
 
@@ -159,6 +184,8 @@ docker compose up -d
 
 Open `http://127.0.0.1:8080/` on the server (or tunnel it with `ssh -L 8080:127.0.0.1:8080 user@server`) and unlock the admin console with `ALUMNUS_ADMIN_TOKEN` to create local users, disable or re-enable accounts, or configure OpenID Connect.
 
+**OIDC users** lists accounts that have used this sync server, identified by issuer and subject. It does not query the provider's user directory. Expand a user to see their teams and roles, or open **Teams** to inspect each team's membership, including archived teams and local members. Both views are read-only. Use **Refresh** to load recent changes.
+
 Publish the API behind an HTTPS reverse proxy, keeping `/` and `/admin/*` restricted to your management network on public hosts:
 
 ```caddyfile
@@ -173,7 +200,7 @@ In the desktop app, open **Cloud sync**, enter `https://sync.example.com`, sign 
 
 The desktop app and sync server ship in lockstep under the same `vX.Y.Z` tag. Stable releases publish `:X.Y.Z`, `:X.Y`, and `:latest` to `ghcr.io/neodyland/alumnus-server` (replacing SemVer `+` metadata with `_`), while prereleases publish only `:X.Y.Z-prerelease` without moving `:X.Y` or `:latest`. Air-gapped deployments can also load the `alumnus-server-linux.tar.gz` archive attached to each GitHub Release.
 
-Always update `alumnus-server` before updating desktop clients (`docker compose pull && docker compose up -d`). Releases within the same minor series (`0.1.x`) stay protocol-compatible, and SQLx migrations are append-only LF files.
+Always update `alumnus-server` before updating desktop clients (`docker compose pull && docker compose up -d`). The record API checks the numeric `Alumnus-Sync-Format` header on each request. Update both the server and desktop clients when a release changes the record format. Incompatible versions stop syncing, and current clients indicate which side needs an update. SQLx migrations are append-only LF files.
 
 <details>
 <summary>OpenID Connect (Keycloak, Pocket ID) and Team Vault API</summary>
@@ -184,7 +211,11 @@ In Keycloak, add `http://127.0.0.1/callback` as a valid redirect URI, enable Sta
 
 In Pocket ID, enable **Public client** and **PKCE**, add `http://127.0.0.1/callback`, create an API under **Administration -> APIs** (for example `https://sync.example.com`), grant **User-delegated access** to the client, and enter the resource URI without a trailing slash in both **Sync API audience** and **API resource** inside the Alumnus console ([callback wildcards](https://pocket-id.org/docs/advanced/callback-url-wildcards), [API setup](https://pocket-id.org/docs/guides/apis)).
 
-Team Vault owners can issue 7-day one-time invite links for `editor` or `viewer` roles, which recipients paste into **Cloud sync**. Members always connect using their own credentials; shared Team Vault host and group records are readable by the sync server. Owners can manage membership programmatically with `GET /v1/vaults/{vault}/members`, `PUT /v1/vaults/{vault}/members/{member}`, `DELETE /v1/vaults/{vault}/members/{member}`, and `DELETE /v1/vaults/{vault}/invites`. Server administrators can disable users from the console's **Disable / Enable** buttons or via `PUT /admin/users/{id}/disabled` with `{"disabled":true}`.
+Team Vault owners can issue 7-day one-time invite links for `editor` or `viewer` roles, which recipients paste into **Cloud sync**. Shared Team Vault host and group records are readable by the sync server. Owners can manage membership programmatically with `GET /v1/vaults/{vault}/members`, `PUT /v1/vaults/{vault}/members/{member}`, `DELETE /v1/vaults/{vault}/members/{member}`, and `DELETE /v1/vaults/{vault}/invites`. Server administrators can disable users from the console's **Disable / Enable** buttons or via `PUT /admin/users/{id}/disabled` with `{"disabled":true}`.
+
+Under a Team Vault host's **Credentials → Credential storage**, owners and editors can choose **Personal** or **Team Vault**. Credentials entered directly in Personal mode remain on the device. Personal Identities remain in each member's own vault and are restored after signing in and unlocking it. Shared usernames, passwords, and software SSH keys are available to all active members when they are online. To enable shared storage, generate 32 random bytes as Base64 with `openssl rand -base64 32` and set `ALUMNUS_TEAM_CREDENTIAL_KEY` on every server instance. The server encrypts shared credentials before writing them to PostgreSQL and decrypts them for authenticated members. Keep the key with your backups in separate, protected secret storage.
+
+Owners can archive a Team Vault from **Cloud sync** and view or restore it under **Archived Team Vaults**. Archiving hides the vault from regular lists, keeps its saved records available to the owner, and suspends editing and member access. Use `PUT /v1/vaults/{vault}/archive` with `{"archived":true}` or `{"archived":false}` to change the state and `GET /v1/vaults?include_archived=true` to include the caller's archived vaults.
 
 </details>
 
@@ -195,6 +226,7 @@ Team Vault owners can issue 7-day one-time invite links for `editor` or `viewer`
 | --- | --- |
 | `DATABASE_URL` | PostgreSQL connection URL (add `sslmode=verify-full` and a trusted CA for remote servers) |
 | `ALUMNUS_CURSOR_SECRET` | At least 32 random bytes encoded as standard Base64 |
+| `ALUMNUS_TEAM_CREDENTIAL_KEY` | Optional shared credential encryption key. Exactly 32 random bytes encoded as standard Base64 |
 | `ALUMNUS_SYNC_GENERATION` | UUID shared across all server instances using the same database |
 | `ALUMNUS_ADMIN_TOKEN` | Administrator key (at least 32 characters) enabling the web console at `/` |
 | `ALUMNUS_ADMIN_CONFIG` | Saved OIDC config file (defaults to `alumnus-oidc.json` or `/var/lib/alumnus/oidc.json` in the container; overrides OIDC env vars) |

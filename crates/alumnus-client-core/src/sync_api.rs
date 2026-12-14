@@ -1,10 +1,12 @@
 use std::time::Duration;
 
 use alumnus_sync_protocol::{
-    ApiError, Change, Changes, CreateVault, ErrorCode, InviteToVault, Operation, PasswordLogin,
-    PasswordRefresh, PasswordTokens, SignInConfiguration, Snapshot, TeamVault, VaultInvitation,
-    VaultMember, VaultRole,
+    ApiError, Change, Changes, CreateVault, ErrorCode, InterfaceThemeExchange,
+    InterfaceThemeSettings, InviteToVault, Operation, PasswordLogin, PasswordRefresh,
+    PasswordTokens, SetVaultArchive, SignInConfiguration, Snapshot, TeamCredentialEditRecord,
+    TeamCredentialRecord, TeamCredentialUpdate, TeamVault, VaultInvitation, VaultMember, VaultRole,
 };
+use alumnus_sync_protocol::{SYNC_FORMAT, SYNC_FORMAT_HEADER, SYNC_WRITE_CONTENT_TYPE};
 use reqwest::{Client, RequestBuilder, StatusCode, Url};
 use serde::de::DeserializeOwned;
 use uuid::Uuid;
@@ -24,6 +26,10 @@ pub enum Error {
     ResponseTooLarge,
     #[error("The sync server returned invalid JSON")]
     InvalidJson(#[source] serde_json::Error),
+    #[error("Update the Alumnus sync server to continue syncing")]
+    UpgradeServer,
+    #[error("Update the Alumnus desktop client to continue syncing")]
+    UpgradeClient,
     #[error("Sync server responded with {status}")]
     Server {
         status: StatusCode,
@@ -155,12 +161,41 @@ impl SyncApi {
         &self.namespace
     }
 
+    pub(crate) fn is_team(&self) -> bool {
+        self.vault.is_some()
+    }
+
     pub(crate) fn is_credentials(&self) -> bool {
         self.credentials
     }
 
     pub async fn teams(&self, token: &str) -> Result<Vec<TeamVault>, Error> {
         send(self.http.get(self.url("v1/vaults")?), token).await
+    }
+
+    pub async fn teams_with_archives(&self, token: &str) -> Result<Vec<TeamVault>, Error> {
+        send(
+            self.http
+                .get(self.url("v1/vaults")?)
+                .query(&[("include_archived", true)]),
+            token,
+        )
+        .await
+    }
+
+    pub async fn set_vault_archived(
+        &self,
+        token: &str,
+        id: Uuid,
+        archived: bool,
+    ) -> Result<TeamVault, Error> {
+        send(
+            self.http
+                .put(self.url(&format!("v1/vaults/{id}/archive"))?)
+                .json(&SetVaultArchive { archived }),
+            token,
+        )
+        .await
     }
 
     pub async fn create_team(&self, token: &str, name: String) -> Result<TeamVault, Error> {
@@ -195,6 +230,51 @@ impl SyncApi {
             token,
         )
         .await
+    }
+
+    pub async fn team_host_credentials(
+        &self,
+        token: &str,
+        vault: Uuid,
+        host: Uuid,
+    ) -> Result<Option<TeamCredentialRecord<Zeroizing<String>>>, Error> {
+        let url = self.url(&format!(
+            "v1/vaults/{vault}/hosts/{host}/credentials/connection"
+        ))?;
+        let request = self.http.get(url).bearer_auth(token);
+        match receive_up_to(request, alumnus_sync_protocol::MAX_TEAM_CREDENTIAL_REQUEST).await {
+            // An older server cannot verify that credentials still match its host.
+            Err(Error::Server {
+                status: StatusCode::NOT_FOUND,
+                ..
+            }) => Ok(None),
+            result => result,
+        }
+    }
+
+    pub async fn team_host_credential_record(
+        &self,
+        token: &str,
+        vault: Uuid,
+        host: Uuid,
+    ) -> Result<Option<TeamCredentialEditRecord<Zeroizing<String>>>, Error> {
+        let url = self.url(&format!("v1/vaults/{vault}/hosts/{host}/credentials/edit"))?;
+        receive_up_to(
+            self.http.get(url).bearer_auth(token),
+            alumnus_sync_protocol::MAX_TEAM_CREDENTIAL_REQUEST,
+        )
+        .await
+    }
+
+    pub async fn set_team_host_credentials(
+        &self,
+        token: &str,
+        vault: Uuid,
+        host: Uuid,
+        update: &TeamCredentialUpdate<Zeroizing<String>>,
+    ) -> Result<Option<Uuid>, Error> {
+        let url = self.url(&format!("v1/vaults/{vault}/hosts/{host}/credentials"))?;
+        send(self.http.put(url).json(update), token).await
     }
 
     pub async fn vault_members(&self, token: &str, vault: Uuid) -> Result<Vec<VaultMember>, Error> {
@@ -301,12 +381,12 @@ impl SyncApi {
 
     pub async fn snapshot(&self, token: &str) -> Result<Snapshot, Error> {
         let url = self.endpoint("snapshot")?;
-        receive_up_to(self.http.get(url).bearer_auth(token), 64 * 1024 * 1024).await
+        receive_sync(self.http.get(url).bearer_auth(token), 64 * 1024 * 1024).await
     }
 
     pub async fn changes(&self, token: &str, after: &str) -> Result<Changes, Error> {
         let url = self.endpoint("changes")?;
-        receive_up_to(
+        receive_sync(
             self.http
                 .get(url)
                 .query(&[("after", after)])
@@ -318,7 +398,24 @@ impl SyncApi {
 
     pub async fn apply(&self, token: &str, operation: &Operation) -> Result<Change, Error> {
         let url = self.endpoint("operations")?;
-        send(self.http.post(url).json(operation), token).await
+        receive_sync(
+            self.http
+                .post(url)
+                .header(reqwest::header::CONTENT_TYPE, SYNC_WRITE_CONTENT_TYPE)
+                .json(operation)
+                .bearer_auth(token),
+            256 * 1024,
+        )
+        .await
+    }
+
+    pub async fn exchange_interface_theme(
+        &self,
+        token: &str,
+        exchange: &InterfaceThemeExchange,
+    ) -> Result<InterfaceThemeSettings, Error> {
+        let url = self.url("v1/preferences/interface-theme")?;
+        send(self.http.post(url).json(exchange), token).await
     }
 
     fn endpoint(&self, path: &str) -> Result<Url, Error> {
@@ -339,6 +436,35 @@ impl SyncApi {
     }
 }
 
+async fn receive_sync<T: DeserializeOwned>(
+    request: RequestBuilder,
+    limit: usize,
+) -> Result<T, Error> {
+    let response = request
+        .header(SYNC_FORMAT_HEADER, SYNC_FORMAT.to_string())
+        .send()
+        .await
+        .map_err(transport)?;
+    let status = response.status();
+    if status.is_success()
+        || status == StatusCode::UPGRADE_REQUIRED
+        || status == StatusCode::UNSUPPORTED_MEDIA_TYPE
+    {
+        let supported = response
+            .headers()
+            .get(SYNC_FORMAT_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<u16>().ok())
+            .unwrap_or_default();
+        match supported.cmp(&SYNC_FORMAT) {
+            std::cmp::Ordering::Less => return Err(Error::UpgradeServer),
+            std::cmp::Ordering::Greater => return Err(Error::UpgradeClient),
+            std::cmp::Ordering::Equal => {}
+        }
+    }
+    decode(check_response(response).await?, limit).await
+}
+
 async fn send<T: DeserializeOwned>(request: RequestBuilder, token: &str) -> Result<T, Error> {
     receive(request.bearer_auth(token)).await
 }
@@ -351,7 +477,14 @@ async fn receive_up_to<T: DeserializeOwned>(
     request: RequestBuilder,
     limit: usize,
 ) -> Result<T, Error> {
-    let bytes = https::read(checked(request).await?, limit)
+    decode(checked(request).await?, limit).await
+}
+
+async fn decode<T: DeserializeOwned>(
+    response: reqwest::Response,
+    limit: usize,
+) -> Result<T, Error> {
+    let bytes = https::read(response, limit)
         .await
         .map_err(|error| match error {
             https::ResponseError::TooLarge => Error::ResponseTooLarge,
@@ -361,7 +494,10 @@ async fn receive_up_to<T: DeserializeOwned>(
 }
 
 async fn checked(request: RequestBuilder) -> Result<reqwest::Response, Error> {
-    let response = request.send().await.map_err(transport)?;
+    check_response(request.send().await.map_err(transport)?).await
+}
+
+async fn check_response(response: reqwest::Response) -> Result<reqwest::Response, Error> {
     let status = response.status();
     if status.is_success() {
         return Ok(response);

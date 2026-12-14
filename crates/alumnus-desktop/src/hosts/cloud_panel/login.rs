@@ -56,9 +56,8 @@ struct SignedIn {
 
 impl Hosts {
     pub(super) fn discover_sign_in(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if self.pending
-            || self.autosave.busy()
-            || self.cloud.signing_in()
+        if self.storage_busy()
+            || self.cloud.password_form.is_some()
             || self.library_store.database.is_none()
         {
             return;

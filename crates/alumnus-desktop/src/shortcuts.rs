@@ -1,7 +1,7 @@
 use alumnus_client_core::store::ShortcutPreferences;
 use gpui::{
     Action, App, Global, KeyBinding, KeyBindingContextPredicate, KeyBindingMetaIndex, Keystroke,
-    OperatingSystem, actions,
+    NoAction, OperatingSystem, actions,
 };
 use mf2::native::NativeI18n;
 
@@ -27,6 +27,7 @@ actions!(
         PreviousTab,
         ToggleTerminalPanel,
         CopyTerminal,
+        FindTerminal,
         PasteTerminal
     ]
 );
@@ -45,6 +46,7 @@ pub(crate) enum Shortcut {
     SwitchTab,
     Copy,
     Paste,
+    Find,
     Hosts,
     LocalTerminal,
     CloseTab,
@@ -84,10 +86,11 @@ impl Scope {
 }
 
 impl Shortcut {
-    pub(crate) const ALL: [Self; 18] = [
+    pub(crate) const ALL: [Self; 19] = [
         Self::SwitchTab,
         Self::Copy,
         Self::Paste,
+        Self::Find,
         Self::Hosts,
         Self::LocalTerminal,
         Self::CloseTab,
@@ -110,6 +113,7 @@ impl Shortcut {
             Self::SwitchTab => "switch_tab",
             Self::Copy => "terminal_copy",
             Self::Paste => "terminal_paste",
+            Self::Find => "terminal_find",
             Self::Hosts => "open_hosts",
             Self::LocalTerminal => "open_local_terminal",
             Self::CloseTab => "close_tab",
@@ -133,6 +137,7 @@ impl Shortcut {
             Self::SwitchTab => messages.format(&tr!("shortcut_switch_tab")),
             Self::Copy => messages.format(&tr!("shortcut_terminal_copy")),
             Self::Paste => messages.format(&tr!("shortcut_terminal_paste")),
+            Self::Find => messages.format(&tr!("terminal_find")),
             Self::Hosts => messages.format(&tr!("shortcut_open_hosts")),
             Self::LocalTerminal => messages.format(&tr!("open_local_terminal")),
             Self::CloseTab => messages.format(&tr!("close_tab")),
@@ -156,6 +161,7 @@ impl Shortcut {
             Self::SwitchTab => ("ctrl-alt-1", "cmd-alt-1"),
             Self::Copy => ("ctrl-shift-c", "cmd-c"),
             Self::Paste => ("ctrl-shift-v", "cmd-v"),
+            Self::Find => ("ctrl-shift-f", "cmd-f"),
             Self::Hosts => ("ctrl-1", "cmd-1"),
             Self::LocalTerminal => ("ctrl-l", "cmd-l"),
             Self::CloseTab => ("ctrl-shift-w", "cmd-w"),
@@ -174,7 +180,7 @@ impl Shortcut {
 
     fn scope(self, key: &Keystroke) -> Scope {
         match self {
-            Self::Copy | Self::Paste => Scope::Terminal,
+            Self::Copy | Self::Paste | Self::Find => Scope::Terminal,
             _ if !key.modifiers.shift
                 && !key.modifiers.platform
                 && (key.modifiers.control
@@ -200,6 +206,7 @@ impl Shortcut {
             Self::SwitchTab => Box::new(SwitchToTab(index)),
             Self::Copy => Box::new(CopyTerminal),
             Self::Paste => Box::new(PasteTerminal),
+            Self::Find => Box::new(FindTerminal),
             Self::Hosts => Box::new(OpenHosts),
             Self::LocalTerminal => Box::new(OpenLocalTerminal),
             Self::CloseTab => Box::new(CloseTab),
@@ -362,6 +369,16 @@ pub(crate) fn key_labels(shortcut: Shortcut, key: &Keystroke, os: OperatingSyste
         }
     });
     labels
+}
+
+pub(crate) fn init(cx: &mut App) {
+    let terminal = Some(Scope::Terminal.predicate());
+    // Let the terminal's key handler receive Tab before the default focus traversal runs.
+    cx.bind_keys([
+        KeyBinding::new("tab", NoAction, terminal),
+        KeyBinding::new("shift-tab", NoAction, terminal),
+    ]);
+    install(&ShortcutPreferences::default(), cx);
 }
 
 pub(crate) fn install(preferences: &ShortcutPreferences, cx: &mut App) {

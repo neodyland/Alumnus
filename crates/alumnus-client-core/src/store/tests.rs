@@ -44,6 +44,78 @@ async fn store() -> Store {
 }
 
 #[tokio::test]
+async fn cache_reset_archives_only_the_selected_connection() {
+    let store = store().await;
+    let connection = store
+        .save_cloud_connection(CloudSettings {
+            server: "https://example.test".into(),
+            identity: None,
+            display_name: None,
+            account: Some(crate::Account {
+                issuer: "issuer".into(),
+                subject: "selected".into(),
+            }),
+            teams: Vec::new(),
+        })
+        .await
+        .unwrap();
+    let namespaces = [
+        "https://example.test/",
+        "https://example.test/?credentials",
+        "https://example.test/?personal",
+        "https://example.test/?vault=team",
+    ];
+    let archived_state = "\"unreadable-encrypted-cache\"";
+    for (server, subject) in namespaces
+        .into_iter()
+        .map(|server| (server, "selected"))
+        .chain([
+            ("https://example.test/?personal", "other"),
+            ("https://other.test/?personal", "selected"),
+        ])
+    {
+        sqlx::query(
+            "INSERT INTO replicas (server, issuer, subject, state) VALUES (?, 'issuer', ?, ?)",
+        )
+        .bind(server)
+        .bind(subject)
+        .bind(archived_state)
+        .execute(&store.pool)
+        .await
+        .unwrap();
+    }
+
+    store.reset_cloud_cache(connection.id).await.unwrap();
+    store.reset_cloud_cache(connection.id).await.unwrap();
+
+    let restored: Vec<(String, String)> =
+        sqlx::query_as("SELECT server, subject FROM replicas ORDER BY server")
+            .fetch_all(&store.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        restored,
+        vec![
+            ("https://example.test/?personal".into(), "other".into()),
+            ("https://other.test/?personal".into(), "selected".into()),
+        ]
+    );
+    let archived: Vec<(String, String)> =
+        sqlx::query_as("SELECT server, state FROM replica_backups ORDER BY server")
+            .fetch_all(&store.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        archived,
+        namespaces.map(|server| (server.to_owned(), archived_state.to_owned()))
+    );
+    assert_eq!(
+        store.cloud_preferences().await.unwrap().connections[0].id,
+        connection.id
+    );
+}
+
+#[tokio::test]
 async fn cloud_accounts_keep_their_own_settings_across_sign_in_and_sign_out() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("cloud.sqlite3");
@@ -84,6 +156,13 @@ async fn cloud_accounts_keep_their_own_settings_across_sign_in_and_sign_out() {
             .await
             .unwrap();
     }
+    sqlx::query(
+        "INSERT INTO replica_backups (reset_id, server, issuer, subject, state)
+         SELECT 'previous-reset', server, issuer, subject, state FROM replicas",
+    )
+    .execute(&store.pool)
+    .await
+    .unwrap();
     let (colleague, personal) = tokio::join!(
         store.save_cloud_connection(settings("https://work.example/", "bob")),
         store.save_cloud_connection(settings("https://home.example/", "alice")),
@@ -94,6 +173,7 @@ async fn cloud_accounts_keep_their_own_settings_across_sign_in_and_sign_out() {
         id: Uuid::new_v4(),
         name: "Work".into(),
         role: alumnus_sync_protocol::VaultRole::Editor,
+        archived: false,
     };
     let (updated, changed_default) = tokio::join!(
         store.set_cloud_teams(colleague.id, vec![team.clone()]),
@@ -107,9 +187,45 @@ async fn cloud_accounts_keep_their_own_settings_across_sign_in_and_sign_out() {
         .unwrap();
     assert_eq!(signed_in_again.id, colleague.id);
     assert_eq!(signed_in_again.settings.teams, vec![team.clone()]);
+    let archived = alumnus_sync_protocol::TeamVault {
+        archived: true,
+        ..team.clone()
+    };
+    let unrelated = alumnus_sync_protocol::TeamVault {
+        id: Uuid::new_v4(),
+        ..team.clone()
+    };
+    store
+        .set_cloud_teams(colleague.id, vec![team.clone(), unrelated.clone()])
+        .await
+        .unwrap();
+    store
+        .save_cloud_team(colleague.id, archived.clone())
+        .await
+        .unwrap();
     let secrets = Arc::new(TestSecrets::default());
     let alice_scope =
         crate::credentials::identifier(&["https://work.example/", "password", "alice"]);
+    let host = crate::ssh::Target {
+        host: "router.example".into(),
+        port: 22,
+        username: "root".into(),
+    };
+    let profile = Uuid::new_v4();
+    let work_ssh = crate::ssh::compatibility::LegacyRsaHostKey::new(
+        &alice_scope,
+        profile,
+        &host,
+        Some(original.id),
+    );
+    let personal_ssh = crate::ssh::compatibility::LegacyRsaHostKey::new(
+        "personal",
+        profile,
+        &host,
+        Some(personal.id),
+    );
+    work_ssh.set_allowed(&store, true).await.unwrap();
+    personal_ssh.set_allowed(&store, true).await.unwrap();
     secrets
         .write("Alumnus private vault", &alice_scope, b"master-key")
         .unwrap();
@@ -117,6 +233,12 @@ async fn cloud_accounts_keep_their_own_settings_across_sign_in_and_sign_out() {
         .remove_cloud_connection_with_secrets(original.id, secrets.clone())
         .await
         .unwrap();
+    assert!(!work_ssh.is_allowed(&store).await.unwrap());
+    assert!(personal_ssh.is_allowed(&store).await.unwrap());
+    assert!(matches!(
+        work_ssh.set_allowed(&store, true).await,
+        Err(StoreError::MissingCloud)
+    ));
     assert!(matches!(
         secrets.read("Alumnus private vault", &alice_scope),
         Err(keyring::Error::NoEntry)
@@ -131,6 +253,15 @@ async fn cloud_accounts_keep_their_own_settings_across_sign_in_and_sign_out() {
         .await
         .unwrap();
         assert_eq!(present, survives, "{subject} {server}");
+        let backup: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM replica_backups WHERE server = ? AND subject = ?)",
+        )
+        .bind(server)
+        .bind(subject)
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+        assert_eq!(backup, survives, "backup for {subject} {server}");
     }
     drop(store);
 
@@ -143,7 +274,18 @@ async fn cloud_accounts_keep_their_own_settings_across_sign_in_and_sign_out() {
         .iter()
         .find(|connection| connection.id == colleague.id)
         .unwrap();
-    assert_eq!(work.settings.teams, vec![team]);
+    assert_eq!(work.settings.teams, vec![archived, unrelated.clone()]);
+    store
+        .save_cloud_team(colleague.id, team.clone())
+        .await
+        .unwrap();
+    let restored = store.cloud_preferences().await.unwrap();
+    let work = restored
+        .connections
+        .iter()
+        .find(|connection| connection.id == colleague.id)
+        .unwrap();
+    assert_eq!(work.settings.teams, vec![team, unrelated]);
     assert!(matches!(
         store.set_cloud_teams(original.id, Vec::new()).await,
         Err(StoreError::MissingCloud)
@@ -161,15 +303,20 @@ async fn cloud_accounts_keep_their_own_settings_across_sign_in_and_sign_out() {
 
 #[tokio::test]
 async fn appearance_and_terminal_settings_survive_reopening() {
+    use alumnus_sync_protocol::{InterfaceColor, InterfacePalette, InterfacePaletteBase};
+
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("appearance.sqlite3");
     let store = Store::open(&path).await.unwrap();
     let terminal = TerminalPreferences {
         autoreconnect: false,
         copy_on_selection: true,
+        allow_osc52_copy: true,
         bell_sound: true,
         bright_bold: false,
+        clear_snippet_inputs_on_success: false,
         emulation: crate::ssh::TerminalType::Vt100,
+        colorterm: crate::ssh::ColorTerm::Bit24,
         font_size: 17,
         theme: TerminalTheme::Midnight,
         keyword_highlighting: KeywordHighlighting {
@@ -190,6 +337,15 @@ async fn appearance_and_terminal_settings_survive_reopening() {
         ]
         .into(),
     };
+    let palette = InterfacePalette {
+        base: InterfacePaletteBase::Light,
+        colors: [(InterfaceColor::Accent, 0x264b79)].into(),
+    };
+    let theme_sync = ThemeSyncPreference {
+        connection: Uuid::new_v4(),
+        change: Uuid::new_v4(),
+        dirty: true,
+    };
     store
         .set_appearance(&AppearancePreferences {
             terminal,
@@ -197,6 +353,8 @@ async fn appearance_and_terminal_settings_survive_reopening() {
             terminal_font: Some("DejaVu Sans Mono".into()),
             reduce_motion: true,
             theme: InterfaceTheme::Light,
+            interface_palette: Some(palette.clone()),
+            theme_sync: Some(theme_sync),
             local_terminal_path: Some(std::path::PathBuf::from("shell")),
             shortcuts: shortcuts.clone(),
         })
@@ -214,6 +372,8 @@ async fn appearance_and_terminal_settings_survive_reopening() {
     assert_eq!(saved.terminal_font.as_deref(), Some("DejaVu Sans Mono"));
     assert!(saved.reduce_motion);
     assert_eq!(saved.theme, InterfaceTheme::Light);
+    assert_eq!(saved.interface_palette, Some(palette));
+    assert_eq!(saved.theme_sync, Some(theme_sync));
     assert_eq!(saved.local_terminal_path, Some("shell".into()));
     assert_eq!(saved.shortcuts.enabled, shortcuts.enabled);
     assert_eq!(saved.shortcuts.bindings, shortcuts.bindings);
@@ -236,7 +396,17 @@ fn saved_font_and_motion_preferences_gain_the_terminal_defaults() {
     assert!(saved.shortcuts.enabled);
     assert!(saved.shortcuts.bindings.is_empty());
     assert_eq!(saved.theme, InterfaceTheme::Auto);
+    assert!(saved.interface_palette.is_none());
+    assert!(saved.theme_sync.is_none());
     assert!(saved.reduce_motion);
+}
+
+#[test]
+fn older_terminal_preferences_gain_defaults_for_new_settings() {
+    let saved: TerminalPreferences =
+        serde_json::from_value(serde_json::json!({"autoreconnect": false})).unwrap();
+    assert!(saved.clear_snippet_inputs_on_success);
+    assert_eq!(saved.colorterm, crate::ssh::ColorTerm::Disabled);
 }
 
 #[tokio::test]

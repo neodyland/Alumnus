@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use crate::crypto;
 
@@ -119,6 +119,31 @@ pub struct IdentityLinkEdit {
 impl IdentityLinkEdit {
     pub fn into_documents(self) -> (Document, Document) {
         (self.previous, self.updated)
+    }
+
+    pub(crate) async fn rebind_associations(
+        &mut self,
+        associations: &HashMap<String, String>,
+    ) -> Result<(), Error> {
+        let key = self.vault.key(false).await?.ok_or(Error::Encryption)?;
+        let Credential::Identity(mut identity) = self.vault.open(&self.updated, &key)? else {
+            return Err(Error::Encryption);
+        };
+        let mut changed = false;
+        for link in &mut identity.links {
+            if let Some(association) = associations.get(&link.association) {
+                link.association.clone_from(association);
+                changed = true;
+            }
+        }
+        if changed {
+            let updated =
+                self.vault
+                    .seal(self.updated.key().id, &Credential::Identity(identity), &key)?;
+            updated.validate().map_err(crate::replica::Error::from)?;
+            self.updated = updated;
+        }
+        Ok(())
     }
 
     pub(crate) async fn apply(&self, tx: &mut sqlx::SqliteConnection) -> Result<(), Error> {

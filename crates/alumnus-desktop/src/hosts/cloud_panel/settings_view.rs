@@ -32,12 +32,14 @@ impl Hosts {
         let connections = account.map_or(self.cloud.connections.as_slice(), std::slice::from_ref);
         let states = || {
             connections.iter().flat_map(|connection| {
-                let hosts =
-                    if connection.sync_task.is_some() && !matches!(connection.status, SignIn) {
-                        Syncing
-                    } else {
-                        connection.status
-                    };
+                let hosts = if connection.sync_task.is_some()
+                    && !matches!(connection.status, SignIn)
+                    && !connection.status.requires_upgrade()
+                {
+                    Syncing
+                } else {
+                    connection.status
+                };
                 [
                     hosts,
                     keychain
@@ -51,7 +53,19 @@ impl Hosts {
                 connection.has_issue(kind) || keychain.personal_has_issue(connection.id, kind)
             })
         };
-        let (state, icon, color) = if states().any(|status| matches!(status, Syncing)) {
+        let (state, icon, color) = if states().any(|status| matches!(status, UpgradeServer)) {
+            (
+                self.text(tr!("sync_upgrade_server")),
+                IconName::Cloud,
+                ERROR,
+            )
+        } else if states().any(|status| matches!(status, UpgradeClient)) {
+            (
+                self.text(tr!("sync_upgrade_client")),
+                IconName::Cloud,
+                ERROR,
+            )
+        } else if states().any(|status| matches!(status, Syncing)) {
             (
                 self.text(tr!("sync_working")),
                 IconName::LoaderCircle,

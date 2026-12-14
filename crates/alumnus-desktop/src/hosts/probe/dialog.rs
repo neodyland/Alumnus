@@ -1,4 +1,5 @@
 use std::{
+    cell::RefCell,
     collections::{HashMap, HashSet},
     rc::Rc,
 };
@@ -6,7 +7,8 @@ use std::{
 use alumnus_client_core::ssh::probe::Outcome;
 use alumnus_sync_protocol::{Document, EntityKind};
 use gpui::{
-    Entity, FontWeight, ScrollHandle, Subscription, Task, WeakEntity, Window, div, prelude::*, px,
+    App, Entity, FontWeight, ScrollHandle, Subscription, Task, WeakEntity, Window, div, prelude::*,
+    px,
 };
 use gpui_component::{
     Disableable as _, WindowExt as _,
@@ -39,7 +41,6 @@ pub(in crate::hosts) struct ProbeDialog {
     started: bool,
     trust_new_host_keys: bool,
     probes: HashMap<usize, RunningProbe>,
-    removals: Vec<(Library, HashSet<Uuid>)>,
     scroll: ScrollHandle,
     _hosts_updates: Subscription,
 }
@@ -76,7 +77,6 @@ impl Hosts {
             started: false,
             trust_new_host_keys: false,
             probes: HashMap::new(),
-            removals: Vec::new(),
             scroll: ScrollHandle::new(),
         });
         window.open_dialog(cx, move |frame, window, _| {
@@ -88,6 +88,57 @@ impl Hosts {
                 .on_close(move |_, _, cx| closing.update(cx, |dialog, cx| dialog.stop(cx)))
                 .content(move |frame, _, _| frame.gap_0().child(content.clone()))
         });
+    }
+}
+
+/// The vault batches still to delete, shared with the callback of the batch in progress.
+type RemovalQueue = Rc<RefCell<Vec<(Library, HashSet<Uuid>)>>>;
+
+/// Deletes one vault's batch after another. The chain does not depend on the dialog, so the
+/// deletion finishes in the background when the dialog closes.
+fn remove_batches(
+    hosts: WeakEntity<Hosts>,
+    batches: RemovalQueue,
+    dialog: WeakEntity<ProbeDialog>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let Some((library, ids)) = batches.borrow_mut().pop() else {
+        return;
+    };
+    let (next_hosts, next_batches, next_dialog) = (hosts.clone(), batches.clone(), dialog.clone());
+    let started = hosts
+        .update(cx, |hosts, cx| {
+            hosts.remove_hosts(
+                library,
+                &ids,
+                window,
+                cx,
+                Box::new(move |_, removed, window, cx| {
+                    let removed: Option<HashSet<_>> = removed.map(|keys| {
+                        keys.into_iter()
+                            .filter(|key| key.kind == EntityKind::Profile)
+                            .map(|key| key.id)
+                            .collect()
+                    });
+                    // The next batch writes through `Hosts`, which is still updating here.
+                    window.defer(cx, move |window, cx| {
+                        let _ = next_dialog.update(cx, |dialog, cx| {
+                            dialog.run.finish_removal(library, removed.as_ref());
+                            cx.notify();
+                        });
+                        remove_batches(next_hosts, next_batches, next_dialog, window, cx);
+                    });
+                }),
+            )
+        })
+        .unwrap_or(false);
+    if !started {
+        let _ = dialog.update(cx, |dialog, cx| {
+            dialog.run.finish_removal(library, None);
+            cx.notify();
+        });
+        remove_batches(hosts, batches, dialog, window, cx);
     }
 }
 
@@ -191,47 +242,13 @@ impl ProbeDialog {
     }
 
     fn delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.removals = self.run.begin_removal();
-        self.remove_next(window, cx);
-        cx.notify();
-    }
-
-    fn remove_next(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((library, ids)) = self.removals.pop() else {
-            return;
-        };
+        let batches = Rc::new(RefCell::new(self.run.begin_removal()));
+        let hosts = self.hosts.clone();
         let dialog = cx.weak_entity();
-        let started = self
-            .hosts
-            .update(cx, |hosts, cx| {
-                hosts.remove_hosts(
-                    library,
-                    &ids,
-                    window,
-                    cx,
-                    Box::new(move |_, removed, window, cx| {
-                        let removed: Option<HashSet<_>> = removed.map(|keys| {
-                            keys.into_iter()
-                                .filter(|key| key.kind == EntityKind::Profile)
-                                .map(|key| key.id)
-                                .collect()
-                        });
-                        // The next batch writes through `Hosts`, which is still updating here.
-                        window.defer(cx, move |window, cx| {
-                            let _ = dialog.update(cx, |dialog, cx| {
-                                dialog.run.finish_removal(library, removed.as_ref());
-                                dialog.remove_next(window, cx);
-                                cx.notify();
-                            });
-                        });
-                    }),
-                )
-            })
-            .unwrap_or(false);
-        if !started {
-            self.run.finish_removal(library, None);
-            self.remove_next(window, cx);
-        }
+        window.defer(cx, move |window, cx| {
+            remove_batches(hosts, batches, dialog, window, cx);
+        });
+        cx.notify();
     }
 
     fn status_label(&self, host: &ProbeHost) -> String {

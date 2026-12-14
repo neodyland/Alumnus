@@ -265,7 +265,7 @@ impl Session {
                 cx.emit(SessionEvent::PlatformDetected);
                 return;
             }
-            Event::Output(_) => return,
+            Event::Probed { .. } | Event::Output(_) => return,
             Event::Closed(_) if self.key_export_completed().is_some() => {
                 self.cancellation.take();
                 return;

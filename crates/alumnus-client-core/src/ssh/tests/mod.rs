@@ -13,6 +13,7 @@ use tokio::{
 };
 mod forwarding;
 mod key_export;
+mod probe;
 
 mod authentication;
 mod fixtures;

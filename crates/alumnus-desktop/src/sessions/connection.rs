@@ -623,6 +623,7 @@ impl Session {
                         SessionMode::KeyExport { config, .. } => Some(config.clone()),
                         _ => None,
                     },
+                    probe: false,
                 },
             )
         };

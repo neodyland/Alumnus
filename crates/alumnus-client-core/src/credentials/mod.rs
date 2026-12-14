@@ -15,6 +15,9 @@ pub use movement::{
 };
 pub use removal::{RecordRemoval, RemovalError, RemovalOutcome};
 
+pub(crate) mod local_secrets;
 mod storage;
+
+pub use local_secrets::use_local_secrets;
 
 pub use storage::*;

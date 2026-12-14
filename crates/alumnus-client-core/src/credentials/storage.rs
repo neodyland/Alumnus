@@ -214,18 +214,21 @@ pub fn get_optional(category: &str, id: &str) -> keyring::Result<Option<Zeroizin
 }
 
 pub fn get(category: &str, id: &str) -> keyring::Result<Zeroizing<String>> {
-    entry(category, id)?.get_password().map(Zeroizing::new)
+    let mut value = SystemSecretStore.read(category, id)?;
+    String::from_utf8(std::mem::take(&mut *value))
+        .map(Zeroizing::new)
+        .map_err(|error| {
+            drop(Zeroizing::new(error.into_bytes()));
+            keyring::Error::Invalid("secret".into(), "The saved secret is not text".into())
+        })
 }
 
 pub fn set(category: &str, id: &str, value: &str) -> keyring::Result<()> {
-    entry(category, id)?.set_password(value)
+    SystemSecretStore.write(category, id, value.as_bytes())
 }
 
 pub fn forget(category: &str, id: &str) -> keyring::Result<()> {
-    match entry(category, id)?.delete_credential() {
-        Err(keyring::Error::NoEntry) => Ok(()),
-        result => result,
-    }
+    SystemSecretStore.remove(category, id)
 }
 
 static DEVICE_PROFILE: std::sync::OnceLock<Uuid> = std::sync::OnceLock::new();
@@ -247,9 +250,27 @@ pub trait SecretStore: Send + Sync {
     fn remove(&self, category: &str, id: &str) -> keyring::Result<()>;
 }
 
+/// The secrets of this process, kept by [`use_local_secrets`].
 pub struct SystemSecretStore;
 
 impl SecretStore for SystemSecretStore {
+    fn read(&self, category: &str, id: &str) -> keyring::Result<Zeroizing<Vec<u8>>> {
+        super::local_secrets::installed()?.read(category, id)
+    }
+
+    fn write(&self, category: &str, id: &str, value: &[u8]) -> keyring::Result<()> {
+        super::local_secrets::installed()?.write(category, id, value)
+    }
+
+    fn remove(&self, category: &str, id: &str) -> keyring::Result<()> {
+        super::local_secrets::installed()?.remove(category, id)
+    }
+}
+
+/// The OS keychain, which holds the master key and the items written before it existed.
+pub(super) struct SystemKeychain;
+
+impl SecretStore for SystemKeychain {
     fn read(&self, category: &str, id: &str) -> keyring::Result<Zeroizing<Vec<u8>>> {
         entry(category, id)?.get_secret().map(Zeroizing::new)
     }
@@ -259,7 +280,10 @@ impl SecretStore for SystemSecretStore {
     }
 
     fn remove(&self, category: &str, id: &str) -> keyring::Result<()> {
-        forget(category, id)
+        match entry(category, id)?.delete_credential() {
+            Err(keyring::Error::NoEntry) => Ok(()),
+            result => result,
+        }
     }
 }
 

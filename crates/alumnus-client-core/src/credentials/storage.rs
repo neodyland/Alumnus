@@ -46,6 +46,44 @@ impl ProfileCredentials {
             .await
     }
 
+    /// Makes `key` the profile's sign-in key and keeps the rest of its saved credentials.
+    pub async fn save_key_for_connection(
+        store: &crate::store::Store,
+        connection: Option<Uuid>,
+        id: String,
+        key: Uuid,
+        host_fingerprint: Option<String>,
+    ) -> Result<(), crate::store::StoreError> {
+        store
+            .write_ssh_secret(
+                connection,
+                crate::credentials::SshSecret::Profile,
+                id,
+                move |id| {
+                    let Ok(_guard) = PROFILE_WRITES.lock() else {
+                        return false;
+                    };
+                    Self::load(id).is_ok_and(|current| {
+                        current
+                            .unwrap_or_default()
+                            .with_key(key, host_fingerprint)
+                            .is_none_or(|value| value.write(id))
+                    })
+                },
+            )
+            .await
+    }
+
+    /// These credentials with `key` as the sign-in key, or `None` when it already is. A
+    /// pinned host fingerprint stays; an unpinned record is pinned to `host_fingerprint`.
+    pub(super) fn with_key(self, key: Uuid, host_fingerprint: Option<String>) -> Option<Self> {
+        (self.key != Some(key)).then(|| Self {
+            key: Some(key),
+            host_fingerprint: self.host_fingerprint.or(host_fingerprint),
+            ..self
+        })
+    }
+
     pub fn load(id: &str) -> Result<Option<Self>, CredentialError> {
         let Some(raw) = get_optional(PROFILE_CREDENTIALS, id)? else {
             return Ok(None);
@@ -253,4 +291,43 @@ pub(super) fn remove_passwords(ids: impl Iterator<Item = String>) -> bool {
         clean &= forget(SSH_PASSWORD, &id).is_ok();
     }
     clean
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_chosen_key_replaces_only_the_saved_key() {
+        let old = Uuid::from_u128(1);
+        let chosen = Uuid::from_u128(2);
+        let saved = ProfileCredentials {
+            username: Some("deploy".into()),
+            password: Some(Zeroizing::new("hunter2".into())),
+            key: Some(old),
+            host_fingerprint: Some("pinned".into()),
+        };
+        let updated = saved.clone().with_key(chosen, Some("current".into()));
+        assert!(
+            updated
+                == Some(ProfileCredentials {
+                    key: Some(chosen),
+                    ..saved.clone()
+                })
+        );
+        assert!(updated.unwrap().with_key(chosen, None).is_none());
+    }
+
+    #[test]
+    fn a_first_saved_key_pins_the_host() {
+        let chosen = Uuid::from_u128(2);
+        assert!(
+            ProfileCredentials::default().with_key(chosen, Some("current".into()))
+                == Some(ProfileCredentials {
+                    key: Some(chosen),
+                    host_fingerprint: Some("current".into()),
+                    ..ProfileCredentials::default()
+                })
+        );
+    }
 }

@@ -170,6 +170,7 @@ impl Session {
         if self.auth_work.is_some() || !choice.can_continue(self.keychain.read(cx), cx) {
             return;
         }
+        self.pending_key = None;
         let auth = match choice.selected {
             MethodKind::Password => {
                 let Some((input, _)) = &choice.password else {
@@ -188,7 +189,16 @@ impl Session {
             }
             MethodKind::PublicKey => match &choice.key {
                 Some(KeyChoice::Saved(id)) => {
-                    self.open_saved_key(*id, None, None, window, cx);
+                    let id = *id;
+                    self.pending_key = self
+                        .jumps
+                        .get(self.active_hop)
+                        .map_or(self.profile.as_ref(), |hop| hop.profile.as_ref())
+                        .map(|(scope, profile)| {
+                            let target = self.active_target();
+                            (credentials::profile_id(scope, *profile, target), id)
+                        });
+                    self.open_saved_key(id, None, None, window, cx);
                     return;
                 }
                 Some(KeyChoice::File(path)) => Authentication::PrivateKey {
@@ -241,6 +251,7 @@ impl Session {
                 {
                     this.send_authentication(auth, cx);
                 } else {
+                    this.pending_key = None;
                     this.notice = Some(this.text(tr!("keychain_open_error")));
                 }
                 this.refresh_after_auth_work(window, cx);
@@ -520,6 +531,40 @@ impl Session {
     ) {
         if let Some(team) = self.team_credentials.get_mut(&self.active_hop) {
             team.authentication = None;
+        }
+        if let Some((association, key)) = self.pending_key.take() {
+            let connection = self.cloud_connection;
+            let store = self.store.clone();
+            let target = self.active_target().clone();
+            let verified = verified.clone();
+            let save = self.runtime.spawn(async move {
+                let fingerprint = match verified {
+                    Some(fingerprint) => Some(fingerprint),
+                    None => store
+                        .saved_host_key(&target.host, target.port)
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|key| key.fingerprint),
+                };
+                ProfileCredentials::save_key_for_connection(
+                    &store,
+                    connection,
+                    association,
+                    key,
+                    fingerprint,
+                )
+                .await
+            });
+            cx.spawn(async move |this, cx| {
+                if !matches!(save.await, Ok(Ok(()))) {
+                    let _ = this.update(cx, |this, cx| {
+                        this.notice = Some(this.text(tr!("login_key_save_failed")));
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
         }
         if let Some((id, value)) = self.pin_after_connect.take() {
             let store = self.store.clone();

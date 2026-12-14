@@ -305,6 +305,7 @@ save_password = Save password on this device
 use_saved_password = Use saved password
 saved_password_unavailable = No password is available for this connection. Enter it to continue.
 password_save_failed = The password could not be saved to this device's credential store.
+login_key_save_failed = Signed in, but could not save this key for the host.
 private_key = Private key
 interactive = Keyboard interactive
 interactive_tab = Interactive

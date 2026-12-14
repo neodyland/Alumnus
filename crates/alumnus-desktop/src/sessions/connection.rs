@@ -97,6 +97,9 @@ pub struct Session {
     pub(super) compatibility: Option<crate::ui::ssh_compatibility::Editor>,
     pub(super) active: bool,
     pub(super) pending_password: Option<(String, Zeroizing<String>)>,
+    /// The saved key chosen at the login prompt, with the credentials id of the host it signs in
+    /// to. Saved as that host's key once the login succeeds.
+    pub(super) pending_key: Option<(String, Uuid)>,
     pub(super) notice: Option<String>,
     pub(super) _username_enter: Option<Subscription>,
     pub(super) identity_search: Entity<InputState>,
@@ -335,6 +338,7 @@ impl Session {
             compatibility: None,
             active: true,
             pending_password: None,
+            pending_key: None,
             notice: None,
             _username_enter: username_enter,
             identity_search,
@@ -724,6 +728,7 @@ impl Session {
         self.auth_work.take();
         self.notice = None;
         self.pending_password = None;
+        self.pending_key = None;
         self.pin_after_connect = None;
         self.identities.clear();
         for credentials in self.team_credentials.values_mut() {

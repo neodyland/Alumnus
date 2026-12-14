@@ -84,6 +84,7 @@ impl Session {
                 }
                 if !more_required {
                     self.pin_after_connect = None;
+                    self.pending_key = None;
                     if self.last_method == Some(MethodKind::Password) {
                         self.pending_password = None;
                     }

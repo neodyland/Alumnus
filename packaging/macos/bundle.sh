@@ -47,16 +47,13 @@ plutil -replace CFBundleShortVersionString -string "$bundle_version" "$app/Conte
 plutil -replace CFBundleGetInfoString -string "Alumnus $version" "$app/Contents/Info.plist"
 plutil -lint "$app/Contents/Info.plist"
 
-if [[ -n $identity ]]; then
-    codesign --force --options runtime --timestamp --sign "$identity" "$app"
-    codesign --verify --strict "$app"
-    ditto -c -k --keepParent "$app" "$work_dir/notarization.zip"
-    status="$work_dir/notarization.json"
-    notary_args=(--keychain-profile "$notary_profile")
+notarize() {
+    local status="$work_dir/notarization.json"
+    local notary_args=(--keychain-profile "$notary_profile")
     if [[ -n ${ALUMNUS_MACOS_NOTARY_KEYCHAIN:-} ]]; then
         notary_args+=(--keychain "$ALUMNUS_MACOS_NOTARY_KEYCHAIN")
     fi
-    if ! xcrun notarytool submit "$work_dir/notarization.zip" \
+    if ! xcrun notarytool submit "$1" \
         "${notary_args[@]}" --wait --output-format json > "$status"; then
         cat "$status" >&2
         exit 1
@@ -65,6 +62,13 @@ if [[ -n $identity ]]; then
         cat "$status" >&2
         exit 1
     fi
+}
+
+if [[ -n $identity ]]; then
+    codesign --force --options runtime --timestamp --sign "$identity" "$app"
+    codesign --verify --strict "$app"
+    ditto -c -k --keepParent "$app" "$work_dir/notarization.zip"
+    notarize "$work_dir/notarization.zip"
     xcrun stapler staple "$app"
     xcrun stapler validate "$app"
     syspolicy_check distribution "$app"
@@ -74,6 +78,22 @@ fi
 
 codesign --verify --strict "$app"
 ditto -c -k --keepParent "$app" "$work_dir/$archive.zip"
+
+dmg_root="$work_dir/dmg"
+mkdir -p "$dmg_root"
+ditto "$app" "$dmg_root/Alumnus.app"
+ln -s /Applications "$dmg_root/Applications"
+hdiutil create -volname Alumnus -srcfolder "$dmg_root" -fs HFS+ -format UDZO -ov \
+    "$work_dir/$archive.dmg"
+if [[ -n $identity ]]; then
+    codesign --force --timestamp --sign "$identity" "$work_dir/$archive.dmg"
+    notarize "$work_dir/$archive.dmg"
+    xcrun stapler staple "$work_dir/$archive.dmg"
+    xcrun stapler validate "$work_dir/$archive.dmg"
+fi
+hdiutil verify "$work_dir/$archive.dmg"
+
 mkdir -p "$output"
 mv "$work_dir/$archive.zip" "$output/$archive.zip"
-printf '%s\n' "$output/$archive.zip"
+mv "$work_dir/$archive.dmg" "$output/$archive.dmg"
+printf '%s\n' "$output/$archive.zip" "$output/$archive.dmg"

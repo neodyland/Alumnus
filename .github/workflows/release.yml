@@ -437,17 +437,17 @@ jobs:
           case "$ALUMNUS_RELEASE_MODE" in
             signed)
               windows="$prefix-windows-x64-setup.exe"
-              macos="$prefix-macos-arm64.zip"
+              macos="$prefix-macos-arm64"
               notes="$(printf 'Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/). See the [code signing policy](https://github.com/neodyland/Alumnus#code-signing-policy).\n\nServer container image (`linux/amd64`, `linux/arm64`): `%s`' "$image")"
               ;;
             preview)
               windows="$prefix-windows-x64-unsigned-setup.exe"
-              macos="$prefix-macos-arm64-development.zip"
+              macos="$prefix-macos-arm64-development"
               notes="$(printf 'The Windows installer is unsigned. The macOS app uses ad hoc signing and has not been notarized.\n\nServer container image (`linux/amd64`, `linux/arm64`): `%s`' "$image")"
               ;;
             *) printf 'Invalid release mode.\n' >&2; exit 1 ;;
           esac
-          assets=("$windows" "$macos" "$prefix-linux-x64.tar.gz" alumnus-server-linux.tar.gz)
+          assets=("$windows" "$macos.dmg" "$macos.zip" "$prefix-linux-x64.tar.gz" alumnus-server-linux.tar.gz)
           for asset in "${assets[@]}"; do
             if [[ ! -s $asset ]]; then printf 'Missing release asset: %s\n' "$asset" >&2; exit 1; fi
           done

@@ -164,7 +164,7 @@ impl Hosts {
                 .flex()
                 .items_center()
                 .flex_shrink_0()
-                .h(px(50.))
+                .h(px(ui::TAB_BAR_HEIGHT))
                 .pl(px(9.))
                 .bg(CHROME.rgb())
                 .border_b_1()
@@ -214,7 +214,7 @@ impl Hosts {
         } else {
             let weak = cx.entity().downgrade();
             TitleBar::new()
-                .h(px(50.))
+                .h(px(ui::TAB_BAR_HEIGHT))
                 .bg(CHROME.rgb())
                 .pl(px(if cfg!(target_os = "macos") { 80. } else { 9. }))
                 .on_close_window(move |_, window, cx| {

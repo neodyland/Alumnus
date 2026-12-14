@@ -140,6 +140,14 @@ fn run() -> Result<(), Box<dyn Error>> {
                 icon: linux_window_icon(),
                 ..TitleBar::window_options()
             };
+            #[cfg(target_os = "macos")]
+            let options = WindowOptions {
+                titlebar: Some(gpui::TitlebarOptions {
+                    traffic_light_position: Some(traffic_light_position()),
+                    ..TitleBar::title_bar_options()
+                }),
+                ..options
+            };
             let opened = cx.open_window(options, |window, cx| {
                 window.set_window_title(&messages.format(&tr!("app_name")));
                 ui::observe_system_theme(window, cx);
@@ -248,6 +256,14 @@ fn linux_window_icon() -> Option<std::sync::Arc<image::RgbaImage>> {
     image::load_from_memory_with_format(png, image::ImageFormat::Png)
         .ok()
         .map(|icon| std::sync::Arc::new(icon.into_rgba8()))
+}
+
+/// Centres the window buttons in the tab bar. gpui places them `y` below the top of a container
+/// `y` taller than them on each side, and AppKit's standard window buttons are 16 points tall.
+#[cfg(target_os = "macos")]
+fn traffic_light_position() -> gpui::Point<gpui::Pixels> {
+    const BUTTON_HEIGHT: f32 = 16.;
+    gpui::point(px(9.), px((ui::TAB_BAR_HEIGHT - BUTTON_HEIGHT) / 2.))
 }
 
 #[cfg(test)]

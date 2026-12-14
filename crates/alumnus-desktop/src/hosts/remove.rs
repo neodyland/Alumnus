@@ -145,6 +145,36 @@ impl Hosts {
                 || replica.is_some_and(|replica| self.cloud.is_current(library, replica)))
     }
 
+    /// For callers that already confirmed the removal. `finished` receives `None` when it failed.
+    pub(super) fn remove_hosts(
+        &mut self,
+        library: Library,
+        ids: &HashSet<Uuid>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        finished: RemovalFinished,
+    ) -> bool {
+        let replica = self.cloud.replica(library).cloned();
+        if self.delete.is_some() || !self.can_remove(library, replica.as_ref()) {
+            return false;
+        }
+        let records: Vec<_> = self
+            .library_documents(library)
+            .iter()
+            .filter(|document| matches!(document, Document::Profile { id, .. } if ids.contains(id)))
+            .cloned()
+            .collect();
+        !records.is_empty()
+            && self.execute_removal(
+                library,
+                RecordRemoval::Selection(records),
+                replica,
+                window,
+                cx,
+                finished,
+            )
+    }
+
     pub(super) fn request_delete(
         &mut self,
         library: Library,

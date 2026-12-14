@@ -46,7 +46,7 @@ impl Hosts {
         }
     }
 
-    fn matching_profiles(&self, cx: &App) -> Vec<(Library, &Document)> {
+    pub(in crate::hosts) fn matching_profiles(&self, cx: &App) -> Vec<(Library, &Document)> {
         let query = self.search.read(cx).value().trim().to_lowercase();
         let mut profiles: Vec<_> = self
             .filtered_documents()
@@ -96,6 +96,7 @@ impl Hosts {
     pub(super) fn toolbar(
         &self,
         has_single_match: bool,
+        can_probe: bool,
         can_select: bool,
         narrow: bool,
         cx: &Context<Self>,
@@ -189,6 +190,17 @@ impl Hosts {
                                 .h(px(ui::BUTTON_HEIGHT))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.open_serial_setup(window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("probe-hosts")
+                                .label(self.text(tr!("probe_hosts")))
+                                .icon(ui::icon(IconName::Network, 15.))
+                                .ghost()
+                                .h(px(ui::BUTTON_HEIGHT))
+                                .disabled(!ready || !can_probe)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_probe(window, cx);
                                 })),
                         )
                         .when(group.is_some(), |toolbar| {
@@ -457,6 +469,7 @@ impl Hosts {
             .child(
                 self.toolbar(
                     profiles.len() == 1,
+                    !profiles.is_empty(),
                     profiles
                         .iter()
                         .any(|(library, _)| self.can_select_hosts(*library)),

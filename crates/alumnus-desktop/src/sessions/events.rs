@@ -66,6 +66,11 @@ impl Session {
                 return;
             }
             Event::ConfirmHost { key, answer } => {
+                // Core reports a changed key as an error, so only a new key reaches this answer.
+                if let Some(trust) = self.probe_host_key_answer() {
+                    let _ = answer.send(trust);
+                    return;
+                }
                 self.progress.advance(Stage::Verify);
                 Phase::Verify(key, answer)
             }
@@ -265,7 +270,13 @@ impl Session {
                 cx.emit(SessionEvent::PlatformDetected);
                 return;
             }
-            Event::Probed { .. } | Event::Output(_) => return,
+            Event::Probed { platform } => {
+                if let SessionMode::Probe { reached, .. } = &mut self.mode {
+                    *reached = Some(platform);
+                }
+                return;
+            }
+            Event::Output(_) => return,
             Event::Closed(_) if self.key_export_completed().is_some() => {
                 self.cancellation.take();
                 return;

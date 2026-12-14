@@ -17,6 +17,10 @@ pub(super) enum SessionMode {
         config: ssh::key_export::KeyExport,
         phase: ExportPhase,
     },
+    Probe {
+        trust_new_host_keys: bool,
+        reached: Option<Option<ssh::RemotePlatform>>,
+    },
 }
 
 #[derive(Default)]
@@ -71,6 +75,43 @@ impl Session {
             config: export,
             phase: ExportPhase::Waiting,
         };
+    }
+
+    pub(crate) fn use_probe(&mut self, trust_new_host_keys: bool) {
+        self.mode = SessionMode::Probe {
+            trust_new_host_keys,
+            reached: None,
+        };
+        // A probe is never shown, so it must not take focus from the window.
+        self.active = false;
+    }
+
+    pub(super) fn probe_host_key_answer(&self) -> Option<bool> {
+        match self.mode {
+            SessionMode::Probe {
+                trust_new_host_keys,
+                ..
+            } => Some(trust_new_host_keys),
+            _ => None,
+        }
+    }
+
+    /// The probe result once the connection finished or stopped at a step that needs the user.
+    pub(crate) fn probe_outcome(&self) -> Option<ssh::probe::Outcome> {
+        use ssh::probe::Outcome;
+        let SessionMode::Probe { reached, .. } = &self.mode else {
+            return None;
+        };
+        if let Some(platform) = reached {
+            return Some(Outcome::Reached(*platform));
+        }
+        match &self.phase {
+            Phase::Closed(Err(error)) => Some(Outcome::from_error(error)),
+            Phase::Closed(Ok(_)) => Some(Outcome::Failed),
+            Phase::Username(_) | Phase::Credential(_) => Some(Outcome::NeedsSignIn),
+            Phase::Choose(_) if self.auth_work.is_none() => Some(Outcome::NeedsSignIn),
+            _ => None,
+        }
     }
 
     pub(super) fn is_key_export(&self) -> bool {

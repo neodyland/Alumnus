@@ -1183,3 +1183,41 @@ forwarding_remove_description = Removing this rule stops its connection and remo
 forwarding_invalid = Enter a valid IP address for binding and a port from 1 to 65535.
 forwarding_listen_failed = Could not open the listening port. {$detail}
 forwarding_request_failed = The SSH server rejected remote port forwarding.
+probe_hosts = Probe
+probe_hosts_title = Probe hosts
+probe_hosts_intro =
+  .input {$count :integer}
+  .match $count
+  one {{Alumnus will sign in to 1 host with its saved credentials and detect its operating system.}}
+  * {{Alumnus will sign in to {$count} hosts with their saved credentials and detect each operating system.}}
+probe_hosts_unattended = Hosts that ask for a password, a passphrase, or another prompt are skipped.
+probe_trust_new_host_keys = Automatically trust new host keys
+probe_trust_new_host_keys_detail = A host key that changed is never trusted.
+probe_start = Start
+probe_stop = Stop
+probe_progress = {$done} of {$total}
+probe_waiting = Waiting
+probe_running = Probing…
+probe_reached_unknown = Connected, OS unknown
+probe_unreachable = Unreachable
+probe_needs_sign_in = Needs sign-in
+probe_needs_verification = Needs host key verification
+probe_failed = Failed
+probe_stopped = Not probed
+probe_deleted = Deleted
+probe_delete_failed = Not deleted
+probe_detected_summary =
+  .input {$count :integer}
+  .match $count
+  one {{Detected the operating system of 1 host.}}
+  * {{Detected the operating system of {$count} hosts.}}
+probe_unreachable_heading = Unreachable
+probe_unreachable_detail = The name did not resolve, or the connection was refused or timed out.
+probe_attention_heading = Needs attention
+probe_attention_detail = These hosts need sign-in or host key verification, or failed for another reason.
+probe_nothing_to_delete = No hosts need attention.
+probe_delete =
+  .input {$count :integer}
+  .match $count
+  one {{Delete 1 host}}
+  * {{Delete {$count} hosts}}

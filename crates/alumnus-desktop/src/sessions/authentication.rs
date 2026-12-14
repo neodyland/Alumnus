@@ -15,8 +15,8 @@ use crate::{
     tr,
 };
 
-use super::team_credentials::TeamAuthentication;
 use super::*;
+use super::{mode::SessionMode, team_credentials::TeamAuthentication};
 
 fn stored_key(
     entry: KeyEntry,
@@ -394,7 +394,9 @@ impl Session {
                 this.auth_work = None;
                 match result {
                     Ok(Some((method, pin))) => {
-                        this.pin_after_connect = pin;
+                        if !matches!(this.mode, SessionMode::Probe { .. }) {
+                            this.pin_after_connect = pin;
+                        }
                         this.send_authentication(method, cx);
                     }
                     Ok(None) => {}

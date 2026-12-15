@@ -1,5 +1,8 @@
+use std::collections::HashMap;
+
 use gpui::{Div, FontWeight, Pixels, SharedString, Window, div, prelude::*, px};
 use gpui_component::{
+    Disableable as _,
     button::{Button, ButtonVariants as _},
     input::Input,
     menu::ContextMenuExt as _,
@@ -12,6 +15,54 @@ use crate::{
     tr,
     ui::{self, MUTED, SURFACE},
 };
+
+type Row<'a> = (Library, &'a Document);
+
+#[derive(Default)]
+struct SnippetList<'a> {
+    packages: Vec<Row<'a>>,
+    snippets: Vec<Row<'a>>,
+    counts: HashMap<(Library, Uuid), u64>,
+}
+
+impl<'a> SnippetList<'a> {
+    fn collect(
+        documents: impl Iterator<Item = Row<'a>>,
+        selected: Option<(Library, Uuid)>,
+        query: &str,
+    ) -> Self {
+        let mut list = Self::default();
+        for (library, record) in documents {
+            match record {
+                Document::SnippetPackage { .. }
+                    if selected.is_none() && snippet_matches(record, query) =>
+                {
+                    list.packages.push((library, record));
+                }
+                Document::Snippet { package_id, .. } => {
+                    let package = package_id.map(|id| (library, id));
+                    if selected.is_some() && package != selected {
+                        continue;
+                    }
+                    // Counts describe the full package even when search hides some members.
+                    if selected.is_none()
+                        && let Some(key) = package
+                    {
+                        *list.counts.entry(key).or_default() += 1;
+                    }
+                    if snippet_matches(record, query) {
+                        list.snippets.push((library, record));
+                    }
+                }
+                _ => {}
+            }
+        }
+        for rows in [&mut list.packages, &mut list.snippets] {
+            rows.sort_by_cached_key(|(_, record)| snippet_name(record).to_lowercase());
+        }
+        list
+    }
+}
 
 impl Hosts {
     pub(in crate::hosts) fn snippets_workspace(
@@ -206,36 +257,18 @@ impl Hosts {
             .as_ref()
             .filter(|editor| self.snippets.show_editor && editor.original.is_none())
             .map(|editor| (editor.library, editor.document(cx)));
-        let mut documents: Vec<_> = self.snippet_documents().collect();
-        if let Some((library, document)) = &draft
-            && self
-                .snippet_document(*library, document.key().id, document.key().kind)
-                .is_none()
-        {
-            documents.push((*library, document));
-        }
-        let mut packages: Vec<_> = documents
-            .iter()
-            .copied()
-            .filter(|(_, doc)| {
-                selected.is_none()
-                    && matches!(doc, Document::SnippetPackage { .. })
-                    && snippet_matches(doc, &query)
+        let draft = draft
+            .as_ref()
+            .filter(|(library, record)| {
+                let key = record.key();
+                self.snippet_document(*library, key.id, key.kind).is_none()
             })
-            .collect();
-        let mut snippets: Vec<_> = documents
-            .into_iter()
-            .filter(|(library, doc)| {
-                let Document::Snippet { package_id, .. } = doc else {
-                    return false;
-                };
-                snippet_matches(doc, &query)
-                    && selected
-                        .is_none_or(|(scope, id)| *library == scope && *package_id == Some(id))
-            })
-            .collect();
-        packages.sort_by_cached_key(|(_, record)| snippet_name(record).to_lowercase());
-        snippets.sort_by_cached_key(|(_, record)| snippet_name(record).to_lowercase());
+            .map(|(library, record)| (*library, record));
+        let SnippetList {
+            packages,
+            snippets,
+            counts,
+        } = SnippetList::collect(self.snippet_documents().chain(draft), selected, &query);
         let empty = packages.is_empty() && snippets.is_empty();
 
         ui::vertical_scroll(div().id("snippet-library"), &self.snippets.scroll)
@@ -274,12 +307,19 @@ impl Hosts {
                 list.child(self.snippet_rows(
                     self.text(tr!("snippet_packages")),
                     packages,
+                    &counts,
                     inset,
                     cx,
                 ))
             })
             .when(!snippets.is_empty(), |list| {
-                list.child(self.snippet_rows(self.text(tr!("snippets")), snippets, inset, cx))
+                list.child(self.snippet_rows(
+                    self.text(tr!("snippets")),
+                    snippets,
+                    &counts,
+                    inset,
+                    cx,
+                ))
             })
             .when(empty, |list| {
                 list.child(
@@ -328,7 +368,8 @@ impl Hosts {
     fn snippet_rows(
         &self,
         title: String,
-        rows: Vec<(Library, &Document)>,
+        rows: Vec<Row<'_>>,
+        counts: &HashMap<(Library, Uuid), u64>,
         inset: Pixels,
         cx: &Context<Self>,
     ) -> Div {
@@ -348,8 +389,9 @@ impl Hosts {
                 ui::record_rows(list)
                     .when(!list, |grid| grid.gap_2())
                     .children(
-                        rows.into_iter()
-                            .map(|(library, doc)| self.snippet_card(library, doc, inset, cx)),
+                        rows.into_iter().map(|(library, doc)| {
+                            self.snippet_card(library, doc, counts, inset, cx)
+                        }),
                     ),
             )
     }
@@ -358,6 +400,7 @@ impl Hosts {
         &self,
         library: Library,
         record: &Document,
+        counts: &HashMap<(Library, Uuid), u64>,
         inset: Pixels,
         cx: &Context<Self>,
     ) -> impl IntoElement {
@@ -393,23 +436,20 @@ impl Hosts {
         } else {
             ui::visible_text(snippet_name(record), false)
         };
-        let subtitle = is_package.then(|| self.package_count(library, id));
+        let subtitle = is_package.then(|| {
+            let count = counts.get(&(library, id)).copied().unwrap_or_default();
+            self.text(tr!("snippet_count", count = count))
+        });
         let list = self.snippets.list;
         let content = ui::record_card_content(glyph, label.clone(), subtitle);
-        let card = div()
-            .id(SharedString::from(format!(
-                "snippet-card-{library:?}-{:?}-{id}",
-                record.key().kind
-            )))
-            .group("snippet-card")
-            .flex()
-            .items_center()
-            .when(list, |row| {
-                ui::record_list_frame(row, inset, selected, true)
-            })
-            .when(!list, |card| {
-                ui::record_card(card, selected).w(px(ui::RECORD_WIDTH))
-            });
+        let enabled = !self.pending && !self.moving_storage;
+        let card = ui::editable_record_frame(
+            SharedString::from(format!("snippet-card-{library:?}-{:?}-{id}", key.kind)),
+            list,
+            inset,
+            selected,
+            enabled,
+        );
         self.membership_card(card, library, record, cx)
             .when(selection, |card| {
                 card.track_focus(&self.snippets.selection_focus)
@@ -427,14 +467,11 @@ impl Hosts {
             .child(
                 ui::record_card_button(Button::new("snippet-card-main"), list, selected, cx)
                     .accessibility_label(label)
+                    .disabled(!enabled)
                     .child(content)
                     .on_click(
                         cx.listener(move |hosts, event: &gpui::ClickEvent, window, cx| {
-                            if hosts.snippets.editor.as_ref().is_some_and(|editor| {
-                                editor.id == id
-                                    && editor.library == library
-                                    && editor.original.is_none()
-                            }) {
+                            if hosts.is_new_snippet_draft(library, key) {
                                 return;
                             }
                             if is_package {
@@ -456,45 +493,17 @@ impl Hosts {
                         }),
                     ),
             )
-            .child(
-                div()
-                    .id("edit-snippet-action")
-                    .flex_shrink_0()
-                    .when(list, |action| {
-                        action
-                            .invisible()
-                            .group_hover("snippet-card", |style| style.visible())
-                    })
-                    .when(!list, |action| {
-                        action
-                            .opacity(0.)
-                            .group_hover("snippet-card", |style| style.opacity(1.))
-                            .pr_2()
-                    })
-                    .child(
-                        ui::icon_button(
-                            "edit-snippet-card",
-                            IconName::Pencil,
-                            self.text(tr!("edit")),
-                        )
-                        .ghost()
-                        .on_click(cx.listener(
-                            move |hosts, _, window, cx| {
-                                hosts.edit_snippet_card(library, key, window, cx)
-                            },
-                        )),
-                    ),
-            )
+            .child(ui::record_edit_action(
+                list,
+                self.text(tr!("edit")),
+                enabled,
+                cx.listener(move |hosts, _, window, cx| {
+                    hosts.edit_snippet_card(library, key, window, cx)
+                }),
+            ))
             .context_menu(move |menu, window, cx| {
                 super::context_menu::build(&owner, library, key, menu, window, cx)
             })
-    }
-
-    pub(super) fn package_count(&self, library: Library, id: Uuid) -> String {
-        let count = self.library_documents(library).iter()
-            .filter(|doc| matches!(doc, Document::Snippet { package_id: Some(package), .. } if *package == id))
-            .count();
-        self.text(tr!("snippet_count", count = count as u64))
     }
 
     pub(super) fn open_snippet_editor(
@@ -524,5 +533,63 @@ impl Hosts {
             }
             hosts.new_snippet(package, script, window, cx);
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn member(package: Uuid, script: &str) -> Document {
+        Document::Snippet {
+            id: Uuid::new_v4(),
+            name: String::new(),
+            script: script.into(),
+            inputs: Vec::new(),
+            package_id: Some(package),
+            targets: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn search_counts_all_members_within_each_library() {
+        let id = Uuid::new_v4();
+        let cloud = Library::Cloud(Uuid::new_v4());
+        let package = Document::SnippetPackage {
+            id,
+            name: "Checks".into(),
+        };
+        let first = member(id, "echo check");
+        let second = member(id, "uptime");
+        let rows = [
+            (Library::Local, &first),
+            (Library::Local, &package),
+            (Library::Local, &second),
+            (cloud, &package),
+            (cloud, &second),
+        ];
+        let list = SnippetList::collect(rows.into_iter(), None, "check");
+        assert_eq!(list.packages.len(), 2);
+        assert_eq!(list.snippets, [(Library::Local, &first)]);
+        assert_eq!(list.counts[&(Library::Local, id)], 2);
+        assert_eq!(list.counts[&(cloud, id)], 1);
+    }
+
+    #[test]
+    fn selected_package_excludes_other_libraries_and_sorts_unnamed_commands() {
+        let id = Uuid::new_v4();
+        let first = member(id, "uptime");
+        let second = member(id, "df -h");
+        let rows = [
+            (Library::Local, &first),
+            (Library::Cloud(Uuid::new_v4()), &first),
+            (Library::Local, &second),
+        ];
+        let list = SnippetList::collect(rows.into_iter(), Some((Library::Local, id)), "");
+        assert!(list.packages.is_empty());
+        assert_eq!(
+            list.snippets,
+            [(Library::Local, &second), (Library::Local, &first)]
+        );
     }
 }

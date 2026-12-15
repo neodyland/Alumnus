@@ -811,23 +811,13 @@ impl Hosts {
         } else {
             "host"
         };
-        let frame = div()
-            .id(SharedString::from(format!(
-                "editable-card-frame-{kind}-{library:?}-{id}"
-            )))
-            .group("editable-card")
-            .flex()
-            .items_center()
-            .when(self.list_view, |row| {
-                ui::record_list_frame(row, inset, selected, !self.pending)
-            })
-            .when(!self.list_view, |card| {
-                ui::record_card(card, selected).w(px(ui::RECORD_WIDTH))
-            })
-            .max_w_full()
-            .when(!self.list_view && !selected && !self.pending, |card| {
-                card.hover(|style| style.bg(SELECTED.rgb()))
-            });
+        let frame = ui::editable_record_frame(
+            SharedString::from(format!("editable-card-frame-{kind}-{library:?}-{id}")),
+            self.list_view,
+            inset,
+            selected,
+            !self.pending,
+        );
         let frame = self
             .membership_card(frame, library, &record, cx)
             .child(
@@ -835,22 +825,14 @@ impl Hosts {
                     .disabled(self.pending || (is_host && !self.selection_allows(library))),
             )
             .when(self.selection.is_none(), |frame| {
-                frame.child(
-                    div()
-                        .id("edit-card-action")
-                        .flex_shrink_0()
-                        .when(!self.list_view, |action| action.mr(px(10.)))
-                        .invisible()
-                        .group_hover("editable-card", |style| style.visible())
-                        .child(
-                            ui::icon_button("edit-card", IconName::Pencil, label)
-                                .ghost()
-                                .disabled(self.pending)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.edit_record_card(library, &record, window, cx)
-                                })),
-                        ),
-                )
+                frame.child(ui::record_edit_action(
+                    self.list_view,
+                    label,
+                    !self.pending,
+                    cx.listener(move |this, _, window, cx| {
+                        this.edit_record_card(library, &record, window, cx)
+                    }),
+                ))
             })
             .font_weight(FontWeight::SEMIBOLD);
         if self.selection.is_some() {

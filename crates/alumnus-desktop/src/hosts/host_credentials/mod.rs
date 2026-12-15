@@ -20,6 +20,7 @@ use mf2::native::NativeI18n;
 use std::collections::VecDeque;
 use uuid::Uuid;
 use zeroize::Zeroizing;
+mod fields;
 mod identity_picker;
 mod inheritance;
 mod team;

@@ -165,7 +165,11 @@ impl Hosts {
         let key = record.key();
         if self.selection.is_some()
             || !self.membership_move_available(library, key.kind)
-            || self.membership_record(library, key) != Some(record)
+            // The snippet list borrows saved records directly, except for its single new draft.
+            || match key.kind {
+                EntityKind::Snippet | EntityKind::SnippetPackage => self.is_new_snippet_draft(library, key),
+                _ => self.membership_record(library, key) != Some(record),
+            }
         {
             return card;
         }

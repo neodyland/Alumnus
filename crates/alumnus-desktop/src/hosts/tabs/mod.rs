@@ -27,6 +27,7 @@ use gpui_kit_assets::IconName;
 use std::rc::Rc;
 mod actions;
 mod route;
+mod sessions;
 mod strip;
 mod switcher;
 pub(super) use crate::shortcuts::{
@@ -40,4 +41,5 @@ mod launcher;
 mod state;
 
 use launcher::Launcher;
-pub(in crate::hosts) use state::{RecentHost, ServiceSession, Tab, TabPane};
+pub(in crate::hosts) use sessions::ServiceSession;
+pub(in crate::hosts) use state::{RecentHost, Tab, TabPane};

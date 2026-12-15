@@ -1,3 +1,4 @@
+use alacritty_terminal::vte::ansi::{Color, NamedColor, Rgb};
 use alumnus_client_core::store::TerminalPreferences;
 use alumnus_sync_protocol::TerminalTheme;
 use gpui::{Div, ElementId, FontWeight, ScrollHandle, Stateful, Window, div, prelude::*, px, rgb};
@@ -81,6 +82,56 @@ fn colors(theme: TerminalTheme) -> TerminalColors {
         cursor,
         selection,
         ansi,
+    }
+}
+
+pub(super) fn color(
+    color: Color,
+    palette: &alacritty_terminal::term::color::Colors,
+    bold: bool,
+    colors: &TerminalColors,
+) -> u32 {
+    let index = match color {
+        Color::Spec(rgb) => return packed_color(rgb),
+        Color::Indexed(index) => index as usize,
+        Color::Named(color) if bold && (color as usize) < 8 => color as usize + 8,
+        Color::Named(color) => color as usize,
+    };
+    palette[index].map_or_else(|| index_color(index, colors), packed_color)
+}
+
+fn packed_color(rgb: Rgb) -> u32 {
+    u32::from_be_bytes([0, rgb.r, rgb.g, rgb.b])
+}
+
+pub(super) fn rgb_channels(color: u32) -> Rgb {
+    let [_, r, g, b] = color.to_be_bytes();
+    Rgb { r, g, b }
+}
+
+pub(super) fn index_color(index: usize, colors: &TerminalColors) -> u32 {
+    match index {
+        0..=15 => colors.ansi[index],
+        16..=231 => {
+            let cube = index - 16;
+            let level = |n| if n == 0 { 0 } else { 55 + n * 40 };
+            packed_color(Rgb {
+                r: level((cube / 36) as u8),
+                g: level(((cube / 6) % 6) as u8),
+                b: level((cube % 6) as u8),
+            })
+        }
+        232..=255 => {
+            let gray = 8 + (index as u8 - 232) * 10;
+            packed_color(Rgb {
+                r: gray,
+                g: gray,
+                b: gray,
+            })
+        }
+        index if index == NamedColor::Background as usize => colors.background,
+        index if index == NamedColor::Cursor as usize => colors.cursor,
+        _ => colors.foreground,
     }
 }
 

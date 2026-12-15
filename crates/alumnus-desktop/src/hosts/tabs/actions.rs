@@ -38,14 +38,11 @@ impl Hosts {
             return menu;
         };
         let item = |label, icon, action: fn(&mut Self, Uuid, &mut Window, &mut Context<Self>)| {
-            let owner = owner.clone();
-            ui::popup_menu_item(label, icon).on_click(move |_, window, cx| {
-                let owner = owner.clone();
-                // Let the popup restore focus before a new tab or editor takes it.
-                window.defer(cx, move |window, cx| {
-                    let _ = owner.update(cx, |hosts, cx| action(hosts, id, window, cx));
-                });
-            })
+            ui::menu_action(
+                ui::popup_menu_item(label, icon),
+                owner.clone(),
+                move |hosts, window, cx| action(hosts, id, window, cx),
+            )
         };
         menu.min_w(px(180.))
             .item(

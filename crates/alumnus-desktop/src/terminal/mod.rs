@@ -1,6 +1,7 @@
 pub(crate) mod appearance;
 mod emulator;
 pub(crate) mod encoding;
+mod frame;
 pub(crate) mod highlighting;
 pub(crate) mod history;
 mod ime;

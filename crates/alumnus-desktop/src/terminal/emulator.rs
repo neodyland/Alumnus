@@ -25,12 +25,11 @@ use mf2::native::NativeI18n;
 use tokio::sync::{mpsc, oneshot};
 
 use super::{
-    appearance::TerminalAppearance,
+    appearance::{TerminalAppearance, index_color, rgb_channels},
     encoding::TerminalCodec,
     keyboard::Keyboard,
     keys::encode_key,
     mouse::Mouse,
-    render::{index_color, rgb_channels},
 };
 
 fn select_buffer(term: &mut Term<Replies>) {

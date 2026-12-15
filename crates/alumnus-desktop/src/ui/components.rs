@@ -177,6 +177,21 @@ pub fn popup_menu_item_with_hint(label: String, icon: IconName, hint: String) ->
     .icon(popup_menu_icon(icon))
 }
 
+pub fn menu_action<V: 'static>(
+    item: PopupMenuItem,
+    owner: WeakEntity<V>,
+    action: impl Fn(&mut V, &mut Window, &mut Context<V>) + Clone + 'static,
+) -> PopupMenuItem {
+    item.on_click(move |_, window, cx| {
+        let owner = owner.clone();
+        let action = action.clone();
+        // Let the popup restore focus before the action opens another view.
+        window.defer(cx, move |window, cx| {
+            let _ = owner.update(cx, |view, cx| action(view, window, cx));
+        });
+    })
+}
+
 pub struct OpenPopup<T> {
     pub(super) target: T,
     pub(super) popup: WeakEntity<PopupMenu>,
@@ -516,6 +531,47 @@ pub fn record_rows(list: bool) -> Div {
         .flex()
         .when(list, |rows| rows.flex_col())
         .when(!list, |rows| rows.flex_wrap().gap_3())
+}
+
+pub fn editable_record_frame(
+    id: impl Into<ElementId>,
+    list: bool,
+    inset: Pixels,
+    selected: bool,
+    enabled: bool,
+) -> Stateful<Div> {
+    let frame = div().id(id).group("editable-card").max_w_full();
+    if list {
+        record_list_frame(frame, inset, selected, enabled)
+    } else {
+        record_card(frame, selected)
+            .flex()
+            .items_center()
+            .w(px(RECORD_WIDTH))
+            .when(!selected && enabled, |card| {
+                card.hover(|style| style.bg(SELECTED.rgb()))
+            })
+    }
+}
+
+pub fn record_edit_action(
+    list: bool,
+    label: String,
+    enabled: bool,
+    edit: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    div()
+        .id("edit-card-action")
+        .flex_shrink_0()
+        .when(!list, |action| action.mr(px(10.)))
+        .invisible()
+        .group_hover("editable-card", |style| style.visible())
+        .child(
+            icon_button("edit-card", IconName::Pencil, label)
+                .ghost()
+                .disabled(!enabled)
+                .on_click(edit),
+        )
 }
 
 pub fn record_list_frame(

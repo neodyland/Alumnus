@@ -16,6 +16,7 @@ use gpui_component::{
 use std::collections::HashMap;
 mod context_menu;
 mod editor;
+mod execution;
 mod inputs;
 mod run_inputs;
 mod storage;
@@ -27,5 +28,6 @@ pub(super) use tools::TerminalPanel;
 
 mod library;
 
-use library::{SnippetAction, SnippetEditor};
+use execution::SnippetAction;
+use library::SnippetEditor;
 pub(in crate::hosts) use library::{Snippets, TerminalTools, snippet_matches, snippet_name};

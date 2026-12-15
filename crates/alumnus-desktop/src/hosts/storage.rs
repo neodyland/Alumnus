@@ -111,7 +111,7 @@ impl Library {
                 .unwrap_or_default()
                 .to_owned(),
         };
-        self.with_account_label(hosts, label)
+        crate::ui::visible_text(&self.with_account_label(hosts, label), false)
     }
 
     pub(super) fn with_account_label(self, hosts: &Hosts, label: String) -> String {

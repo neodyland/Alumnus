@@ -1,4 +1,7 @@
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    rc::Rc,
+};
 
 use gpui::{
     AnyElement, App, Div, Entity, FontWeight, ScrollHandle, SharedString, Subscription, Task,
@@ -97,6 +100,58 @@ impl SnippetRail {
         if !toggles.remove(&key) {
             toggles.insert(key);
         }
+    }
+}
+
+#[derive(Clone)]
+enum Command {
+    Snippet(Library, Rc<Document>),
+    History(Rc<str>),
+}
+
+#[derive(Clone, Copy)]
+enum TerminalAction {
+    Run,
+    Paste,
+}
+
+impl Command {
+    fn terminal_button(
+        &self,
+        id: &'static str,
+        label: String,
+        action: TerminalAction,
+        active: Option<Uuid>,
+        cx: &Context<Hosts>,
+    ) -> Button {
+        let command = self.clone();
+        Button::new(id)
+            .secondary()
+            .h(px(22.))
+            .px_1()
+            .text_size(px(ui::TEXT_XS))
+            .label(label)
+            .on_click(cx.listener(move |hosts, _, window, cx| {
+                let Some(tab) = active.filter(|&id| hosts.shell.active_tab == Some(id)) else {
+                    return;
+                };
+                hosts.error = None;
+                match &command {
+                    Command::Snippet(library, record) => {
+                        let action = match action {
+                            TerminalAction::Run => SnippetAction::Run(Some(tab)),
+                            TerminalAction::Paste => SnippetAction::Paste(tab),
+                        };
+                        hosts.use_snippet(*library, record, action, window, cx);
+                    }
+                    Command::History(script) => match action {
+                        TerminalAction::Run => hosts.run_history_command(tab, script, window, cx),
+                        TerminalAction::Paste => {
+                            hosts.paste_in_snippet_tab(tab, script, window, cx)
+                        }
+                    },
+                }
+            }))
     }
 }
 
@@ -451,6 +506,7 @@ impl Hosts {
         searching: bool,
         cx: &Context<Self>,
     ) -> Div {
+        let name = ui::visible_text(name, false);
         let expanded = self.snippets.rail.package_expanded(key, searching);
         let (library, id) = key;
         div()
@@ -465,7 +521,7 @@ impl Hosts {
                 .px_1()
                 .h(px(36.))
                 .aria_expanded(expanded)
-                .accessibility_label(name.to_owned())
+                .accessibility_label(name.clone())
                 .tooltip(self.text(if expanded {
                     tr!("collapse_snippet_package")
                 } else {
@@ -479,7 +535,7 @@ impl Hosts {
                         .gap_2()
                         .text_color(MUTED.rgb())
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child(div().flex_1().truncate().child(name.to_owned()))
+                        .child(div().flex_1().truncate().child(name))
                         .child(
                             div().flex_shrink_0().text_size(px(ui::TEXT_SM)).child(
                                 self.text(tr!("snippet_count", count = records.len() as u64)),
@@ -528,10 +584,10 @@ impl Hosts {
         };
         Some(self.command_row(
             *id,
-            snippet_name(record).to_owned(),
-            script.clone(),
+            snippet_name(record),
+            Some(script),
             true,
-            Some((library, record.clone())),
+            Command::Snippet(library, Rc::new(record.clone())),
             cx,
         ))
     }
@@ -559,10 +615,10 @@ impl Hosts {
         .children(history.entries.iter().enumerate().map(|(i, script)| {
             self.command_row(
                 Uuid::from_u128(i as u128),
-                script.lines().next().unwrap_or("").to_owned(),
-                script.clone(),
-                in_terminal,
+                script.lines().next().unwrap_or(""),
                 None,
+                in_terminal,
+                Command::History(Rc::from(script.as_str())),
                 cx,
             )
         }))
@@ -571,39 +627,17 @@ impl Hosts {
     fn command_row(
         &self,
         id: Uuid,
-        label: String,
-        script: String,
+        label: &str,
+        preview: Option<&str>,
         in_terminal: bool,
-        record: Option<(Library, Document)>,
+        command: Command,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        let payload = script.clone();
-        let paste = script.clone();
-        let action = script.clone();
-        let run_record = record.clone();
-        let paste_record = record.clone();
-        let copy_record = record.clone();
-        let can_edit = record.is_some();
-        let copied = self
-            .snippets
-            .history_copy
-            .as_ref()
-            .is_some_and(|(entry, _)| *entry == id);
-        let first = script
-            .lines()
-            .find(|line| !line.trim().is_empty())
-            .unwrap_or_default()
-            .trim();
-        let lines = script
-            .trim_end_matches(['\r', '\n'])
-            .replace("\r\n", "\n")
-            .split(['\r', '\n'])
-            .count();
-        let preview = ui::visible_text(first, false);
-        let show_preview = can_edit && in_terminal;
-        let row_id = match &record {
-            Some((library, _)) => format!("snippet-command-{library:?}-{id}"),
-            None => format!("shell-history-command-{id}"),
+        let can_edit = matches!(command, Command::Snippet(..));
+        let show_preview = preview.is_some();
+        let row_id = match &command {
+            Command::Snippet(library, _) => format!("snippet-command-{library:?}-{id}"),
+            Command::History(_) => format!("shell-history-command-{id}"),
         };
         div()
             .id(SharedString::from(row_id))
@@ -629,7 +663,7 @@ impl Hosts {
                             .min_w_0()
                             .truncate()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(ui::visible_text(&label, false)),
+                            .child(ui::visible_text(label, false)),
                     )
                     .child(
                         div()
@@ -640,109 +674,70 @@ impl Hosts {
                             .group_hover("snippet-command", |style| style.opacity(1.))
                             .when(in_terminal, |actions| {
                                 actions
-                                    .child(
-                                        Button::new("snippet-rail-run")
-                                            .secondary()
-                                            .h(px(22.))
-                                            .px_1()
-                                            .text_size(px(ui::TEXT_XS))
-                                            .label(self.text(tr!("snippet_run")))
-                                            .on_click(cx.listener(move |hosts, _, window, cx| {
-                                                if let Some(tab) = hosts.shell.active_tab {
-                                                    hosts.error = None;
-                                                    if let Some((library, document)) = &run_record {
-                                                        hosts.use_snippet(
-                                                            *library,
-                                                            document,
-                                                            SnippetAction::Run(Some(tab)),
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    } else {
-                                                        hosts.run_history_command(
-                                                            tab, &action, window, cx,
-                                                        );
-                                                    }
-                                                }
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("snippet-rail-paste")
-                                            .secondary()
-                                            .h(px(22.))
-                                            .px_1()
-                                            .text_size(px(ui::TEXT_XS))
-                                            .label(self.text(tr!("paste")))
-                                            .on_click(cx.listener(move |hosts, _, window, cx| {
-                                                if let Some(tab) = hosts.shell.active_tab {
-                                                    if let Some((library, document)) = &paste_record
-                                                    {
-                                                        hosts.use_snippet(
-                                                            *library,
-                                                            document,
-                                                            SnippetAction::Paste(tab),
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    } else {
-                                                        hosts.paste_in_snippet_tab(
-                                                            tab, &paste, window, cx,
-                                                        );
-                                                    }
-                                                }
-                                            })),
-                                    )
-                                    .when_some(copy_record, |actions, (library, document)| {
-                                        let copied =
-                                            self.snippets.snippet_copy.as_ref().is_some_and(
-                                                |(scope, entry, _)| {
-                                                    *scope == library && *entry == id
-                                                },
-                                            );
-                                        actions.child(
-                                            ui::copy_button(
-                                                "copy-rail-snippet",
-                                                copied,
-                                                self.text(tr!("copy")),
-                                                &self.messages,
-                                            )
-                                            .on_click(
-                                                cx.listener(move |hosts, _, window, cx| {
-                                                    hosts.use_snippet(
-                                                        library,
-                                                        &document,
-                                                        SnippetAction::Copy,
-                                                        window,
-                                                        cx,
-                                                    );
-                                                }),
-                                            ),
-                                        )
-                                    })
+                                    .child(command.terminal_button(
+                                        "snippet-rail-run",
+                                        self.text(tr!("snippet_run")),
+                                        TerminalAction::Run,
+                                        self.shell.active_tab,
+                                        cx,
+                                    ))
+                                    .child(command.terminal_button(
+                                        "snippet-rail-paste",
+                                        self.text(tr!("paste")),
+                                        TerminalAction::Paste,
+                                        self.shell.active_tab,
+                                        cx,
+                                    ))
                             })
-                            .when(!in_terminal, |actions| {
-                                actions.child(
-                                    ui::icon_button(
+                            .when(can_edit || !in_terminal, |actions| {
+                                let (button_id, copied) = match &command {
+                                    Command::Snippet(library, _) => (
+                                        "copy-rail-snippet",
+                                        self.snippets.snippet_copy.as_ref().is_some_and(
+                                            |(scope, entry, _)| scope == library && *entry == id,
+                                        ),
+                                    ),
+                                    Command::History(_) => (
                                         "copy-history-command",
-                                        if copied {
-                                            IconName::Check
-                                        } else {
-                                            IconName::Copy
-                                        },
-                                        self.text(if copied { tr!("copied") } else { tr!("copy") }),
+                                        self.snippets
+                                            .history_copy
+                                            .as_ref()
+                                            .is_some_and(|(entry, _)| *entry == id),
+                                    ),
+                                };
+                                let copy = command.clone();
+                                actions.child(
+                                    ui::copy_button(
+                                        button_id,
+                                        copied,
+                                        self.text(tr!("copy")),
+                                        &self.messages,
                                     )
-                                    .ghost()
+                                    .when(!can_edit, |button| button.ghost())
                                     .on_click(cx.listener(
-                                        move |hosts, _, _, cx| {
-                                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                                payload.clone(),
-                                            ));
-                                            hosts.snippets.history_copy = Some((
-                                                id,
-                                                ui::copy_feedback(cx, |hosts| {
-                                                    hosts.snippets.history_copy = None
-                                                }),
-                                            ));
+                                        move |hosts, _, window, cx| match &copy {
+                                            Command::Snippet(library, document) => {
+                                                hosts.use_snippet(
+                                                    *library,
+                                                    document,
+                                                    SnippetAction::Copy,
+                                                    window,
+                                                    cx,
+                                                )
+                                            }
+                                            Command::History(script) => {
+                                                cx.write_to_clipboard(
+                                                    gpui::ClipboardItem::new_string(
+                                                        script.to_string(),
+                                                    ),
+                                                );
+                                                hosts.snippets.history_copy = Some((
+                                                    id,
+                                                    ui::copy_feedback(cx, |hosts| {
+                                                        hosts.snippets.history_copy = None
+                                                    }),
+                                                ));
+                                            }
                                         },
                                     )),
                                 )
@@ -763,28 +758,38 @@ impl Hosts {
                                 )
                                 .ghost()
                                 .on_click(cx.listener(
-                                    move |hosts, _, window, cx| {
-                                        if let Some((library, document)) = &record {
+                                    move |hosts, _, window, cx| match &command {
+                                        Command::Snippet(library, record) => {
                                             hosts.open_snippet_editor(
                                                 *library,
-                                                document.clone(),
+                                                (**record).clone(),
                                                 window,
                                                 cx,
-                                            );
-                                        } else {
-                                            hosts.open_new_snippet(
-                                                false,
-                                                Some(script.clone()),
-                                                window,
-                                                cx,
-                                            );
+                                            )
                                         }
+                                        Command::History(script) => hosts.open_new_snippet(
+                                            false,
+                                            Some(script.to_string()),
+                                            window,
+                                            cx,
+                                        ),
                                     },
                                 )),
                             ),
                     ),
             )
-            .when(show_preview, |row| {
+            .when_some(preview, |row, script| {
+                let first = script
+                    .lines()
+                    .find(|line| !line.trim().is_empty())
+                    .unwrap_or_default()
+                    .trim();
+                let preview = ui::visible_text(first, false);
+                let lines = script
+                    .trim_end_matches(['\r', '\n'])
+                    .lines()
+                    .map(|line| 1 + line.matches('\r').count())
+                    .sum::<usize>();
                 row.child(
                     div()
                         .pb_2()
@@ -819,11 +824,12 @@ impl Hosts {
     pub(super) fn run_button(
         &self,
         library: Library,
-        document: Document,
+        target: super::context_menu::Target,
         valid: bool,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let targets = matches!(&document, Document::Snippet { targets, .. } if !targets.is_empty());
+        let targets =
+            matches!(&*target.document, Document::Snippet { targets, .. } if !targets.is_empty());
         let button = Button::new("run-snippet")
             .primary()
             .flex_1()
@@ -833,12 +839,17 @@ impl Hosts {
                 .disabled(!valid)
                 .on_click(cx.listener(move |hosts, _, window, cx| {
                     hosts.flush_snippet(cx);
-                    hosts.use_snippet(library, &document, SnippetAction::Run(None), window, cx);
+                    hosts.use_snippet(
+                        library,
+                        &target.document,
+                        SnippetAction::Run(None),
+                        window,
+                        cx,
+                    );
                 }))
                 .into_any_element();
         }
         let open = self.snippet_run_tabs(cx);
-        let target = super::context_menu::Target::new(cx.weak_entity(), library, document);
         button
             .disabled(!valid || open.is_empty())
             .dropdown_menu(move |menu, _, _| target.tab_menu(menu, &open))

@@ -15,7 +15,25 @@ use crate::{
 pub(super) struct Target {
     owner: WeakEntity<Hosts>,
     library: Library,
-    document: Rc<Document>,
+    pub(super) document: Rc<Document>,
+}
+
+struct Destination {
+    label: String,
+    icon: IconName,
+    library: Library,
+    package: Option<Uuid>,
+}
+
+impl Destination {
+    fn choice(&self, action: fn(Library, Option<Uuid>) -> Action, disabled: bool) -> Choice {
+        Choice {
+            label: self.label.clone(),
+            icon: self.icon,
+            action: action(self.library, self.package),
+            disabled,
+        }
+    }
 }
 
 struct Choice {
@@ -78,13 +96,8 @@ impl Target {
 
     fn bind(&self, item: PopupMenuItem, action: Action) -> PopupMenuItem {
         let target = self.clone();
-        item.on_click(move |_, window, cx| {
-            let target = target.clone();
-            window.defer(cx, move |window, cx| {
-                let _ = target
-                    .owner
-                    .update(cx, |hosts, cx| target.apply(hosts, action, window, cx));
-            });
+        ui::menu_action(item, self.owner.clone(), move |hosts, window, cx| {
+            target.apply(hosts, action, window, cx)
         })
     }
 
@@ -100,18 +113,35 @@ impl Target {
         let saved = self.saved(hosts);
         let snippet = matches!(&*self.document, Document::Snippet { .. });
         let valid = self.document.validate().is_ok();
-        let share = snippet.then(|| (hosts.text(tr!("snippet_share")), self.share_items(hosts)));
+        let destinations = self.destinations(hosts);
+        let share = snippet.then(|| {
+            (
+                hosts.text(tr!("snippet_share")),
+                self.share_items(hosts, &destinations, valid),
+            )
+        });
         let copy = snippet.then(|| {
             (
                 hosts.text(tr!("snippet_copy_to")),
-                self.destinations(hosts, false, cx),
+                destinations
+                    .iter()
+                    .map(|dest| dest.choice(Action::Copy, !valid))
+                    .collect(),
             )
         });
         let moves = writable.then(|| {
-            (
-                hosts.text(tr!("record_move_to")),
-                self.destinations(hosts, true, cx),
-            )
+            let unavailable = !saved || hosts.storage_busy();
+            let storage_blocked = !hosts.can_open_snippet_move(cx);
+            let items = destinations
+                .iter()
+                .map(|dest| {
+                    dest.choice(
+                        Action::Move,
+                        unavailable || dest.library != self.library && storage_blocked,
+                    )
+                })
+                .collect();
+            (hosts.text(tr!("record_move_to")), items)
         });
         let duplicate = self
             .item(
@@ -135,8 +165,12 @@ impl Target {
         let mut menu = menu.min_w(px(230.));
         if let Document::Snippet { targets, .. } = &*self.document {
             let run = hosts.text(tr!("snippet_run"));
-            let tabs = hosts.snippet_run_tabs(cx);
-            menu = if valid && targets.is_empty() && !tabs.is_empty() {
+            let tabs = if valid && targets.is_empty() {
+                hosts.snippet_run_tabs(cx)
+            } else {
+                Vec::new()
+            };
+            menu = if !tabs.is_empty() {
                 let target = self.clone();
                 menu.submenu_with_icon(
                     Some(ui::popup_menu_icon(IconName::Play)),
@@ -215,10 +249,49 @@ impl Target {
     }
 
     pub(super) fn share_menu(&self, hosts: &Hosts, menu: PopupMenu) -> PopupMenu {
-        self.choices(menu, &self.share_items(hosts))
+        let teams: Vec<_> = self
+            .storage_choices(hosts)
+            .filter(|dest| matches!(dest.library, Library::Team(..)))
+            .collect();
+        self.choices(menu, &self.share_items(hosts, &teams, true))
     }
 
-    fn share_items(&self, hosts: &Hosts) -> Vec<Choice> {
+    fn storage_choices<'a>(&self, hosts: &'a Hosts) -> impl Iterator<Item = Destination> + 'a {
+        hosts
+            .storage_destinations(self.library)
+            .map(|library| Destination {
+                label: library.label(hosts),
+                icon: library.icon(),
+                library,
+                package: None,
+            })
+    }
+
+    fn destinations(&self, hosts: &Hosts) -> Vec<Destination> {
+        let mut destinations: Vec<_> = self.storage_choices(hosts).collect();
+        if hosts.cloud.can_write(self.library)
+            && let Document::Snippet { package_id, .. } = &*self.document
+        {
+            destinations.extend(
+                hosts
+                    .package_options(self.library)
+                    .filter(|(id, _)| id != package_id)
+                    .map(|(package, label)| Destination {
+                        label,
+                        icon: if package.is_some() {
+                            IconName::Package
+                        } else {
+                            IconName::LayoutGrid
+                        },
+                        library: self.library,
+                        package,
+                    }),
+            );
+        }
+        destinations
+    }
+
+    fn share_items(&self, hosts: &Hosts, storage: &[Destination], valid: bool) -> Vec<Choice> {
         let mut items = Vec::new();
         if matches!(self.library, Library::Team(..)) {
             items.push(Choice {
@@ -228,57 +301,14 @@ impl Target {
                 disabled: false,
             });
         }
-        let invalid = self.document.validate().is_err();
-        for dest in hosts
-            .storage_destinations(self.library)
-            .filter(|dest| matches!(dest, Library::Team(..)))
-        {
-            items.push(Choice {
-                label: dest.label(hosts),
-                icon: dest.icon(),
-                action: Action::Copy(dest, None),
-                disabled: invalid,
-            });
-        }
-        items
-    }
-
-    fn destinations(&self, hosts: &Hosts, moving: bool, cx: &App) -> Vec<Choice> {
-        let mut items = Vec::new();
-        let blocked = if moving {
-            !self.saved(hosts) || hosts.storage_busy()
-        } else {
-            self.document.validate().is_err()
-        };
-        let action = if moving { Action::Move } else { Action::Copy };
-        let storage_blocked = blocked || moving && !hosts.can_open_snippet_move(cx);
-        for dest in hosts.storage_destinations(self.library) {
-            items.push(Choice {
-                label: dest.label(hosts),
-                icon: dest.icon(),
-                action: action(dest, None),
-                disabled: storage_blocked,
-            });
-        }
-        if let Document::Snippet { package_id, .. } = &*self.document
-            && hosts.cloud.can_write(self.library)
-        {
-            for (id, label) in hosts
-                .package_options(self.library)
-                .filter(|(id, _)| id != package_id)
-            {
-                items.push(Choice {
-                    label,
-                    icon: if id.is_some() {
-                        IconName::Package
-                    } else {
-                        IconName::LayoutGrid
-                    },
-                    action: action(self.library, id),
-                    disabled: blocked,
-                });
-            }
-        }
+        items.extend(
+            storage
+                .iter()
+                .filter(|dest| {
+                    dest.library != self.library && matches!(dest.library, Library::Team(..))
+                })
+                .map(|dest| dest.choice(Action::Copy, !valid)),
+        );
         items
     }
 
@@ -316,7 +346,10 @@ impl Target {
                     .snippet_card_document(target.library, target.document.key(), cx)
                     .as_ref()
                     != Some(&*target.document)
-                || (dest != target.library && hosts.cloud.same_vault(target.library, dest))
+                || (dest != target.library
+                    && !hosts
+                        .storage_destinations(target.library)
+                        .any(|candidate| candidate == dest))
                 || package.is_some_and(|id| {
                     hosts
                         .snippet_document(dest, id, EntityKind::SnippetPackage)
@@ -353,18 +386,12 @@ impl Target {
         let key = self.document.key();
         // A sync can replace the script or its execution targets while a menu is open.
         if hosts.snippet_card_document(self.library, key, cx).as_ref() != Some(&*self.document) {
+            hosts.snippet_changed(cx);
             return;
         }
         let writable = hosts.cloud.can_write(self.library);
         match action {
             Action::Run(tab) => {
-                if let Some(id) = tab
-                    && !hosts.snippet_run_tabs(cx).iter().any(|(tab, _)| *tab == id)
-                {
-                    hosts.error = Some(hosts.text(tr!("snippet_terminal_busy")));
-                    cx.notify();
-                    return;
-                }
                 hosts.flush_snippet(cx);
                 hosts.use_snippet(
                     self.library,

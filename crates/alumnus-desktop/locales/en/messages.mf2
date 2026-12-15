@@ -440,6 +440,7 @@ remove_snippet_description = Remove this item from the snippet library?
 share_snippet = Share this snippet
 snippet_manage_sharing = Manage Team Vault access
 snippet_select_target = Select a target or open a terminal to run this snippet.
+snippet_changed = The snippet or its destination changed or is no longer available. Review it and try again.
 snippet_target_missing = A selected host is no longer available.
 snippet_terminal_busy = Clear the current input and return to the shell prompt before running a snippet.
 snippet_paste_unavailable = This terminal cannot paste the snippet without running it.

@@ -148,13 +148,15 @@ impl Hosts {
                             }),
                     )
                     .when(!package, |body| {
+                        let target =
+                            super::context_menu::Target::new(cx.weak_entity(), library, document);
                         body.when(writable || !editor.inputs.is_empty(), |body| {
                             body.child(self.snippet_inputs_editor(editor, writable, cx))
                         })
-                        .child(self.share_snippet(editor, valid, cx))
+                        .child(self.share_snippet(library, target.clone(), valid, cx))
                         .child(self.snippet_targets(editor, writable, cx))
                         .child({
-                            let copy = document.clone();
+                            let copy = target.document.clone();
                             let copied = self.snippets.snippet_copy.as_ref().is_some_and(
                                 |(scope, id, _)| *scope == library && *id == editor.id,
                             );
@@ -162,7 +164,7 @@ impl Hosts {
                                 .flex()
                                 .items_center()
                                 .gap_2()
-                                .child(self.run_button(library, document, valid, cx))
+                                .child(self.run_button(library, target, valid, cx))
                                 .child(
                                     ui::copy_button(
                                         "copy-snippet",
@@ -382,14 +384,18 @@ impl Hosts {
             )
     }
 
-    fn share_snippet(&self, editor: &SnippetEditor, valid: bool, cx: &Context<Self>) -> Div {
-        let enabled = matches!(editor.library, Library::Team(..))
+    fn share_snippet(
+        &self,
+        library: Library,
+        target: super::context_menu::Target,
+        valid: bool,
+        cx: &Context<Self>,
+    ) -> Div {
+        let enabled = matches!(library, Library::Team(..))
             || self
-                .storage_destinations(editor.library)
+                .storage_destinations(library)
                 .any(|dest| matches!(dest, Library::Team(..)));
         let owner = cx.weak_entity();
-        let target =
-            super::context_menu::Target::new(owner.clone(), editor.library, editor.document(cx));
         ui::section_surface().child(
             Button::new("share-snippet")
                 .ghost()

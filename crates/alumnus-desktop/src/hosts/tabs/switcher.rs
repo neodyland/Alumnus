@@ -119,14 +119,14 @@ impl Hosts {
             });
         }
         rows.extend(self.shell.tabs.iter().filter_map(|tab| {
-            let (icon, matches_host) = match &tab.pane {
-                TabPane::Launcher(_) => (IconName::Plus, false),
-                TabPane::Local { .. } if !tab.is_serial(cx) => (IconName::SquareTerminal, false),
-                TabPane::Local { .. } | TabPane::SerialSetup { .. } => (SERIAL_ICON, false),
-                TabPane::Session { hostname, .. } => (IconName::Server, matches(hostname)),
+            let icon = match &tab.pane {
+                TabPane::Launcher(_) => IconName::Plus,
+                TabPane::Local { .. } if !tab.is_serial(cx) => IconName::SquareTerminal,
+                TabPane::Local { .. } | TabPane::SerialSetup { .. } => SERIAL_ICON,
+                TabPane::Session { .. } => IconName::Server,
             };
             let name = tab.label(cx);
-            (matches(&name) || matches_host).then_some(Row {
+            tab.matches_query(&name, &query, cx).then_some(Row {
                 destination: Destination::Tab(tab.id),
                 name,
                 icon,

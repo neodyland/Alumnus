@@ -2,6 +2,7 @@ use gpui::{Div, FontWeight, Pixels, SharedString, Window, div, prelude::*, px};
 use gpui_component::{
     button::{Button, ButtonVariants as _},
     input::Input,
+    menu::ContextMenuExt as _,
 };
 use gpui_kit_assets::IconName;
 
@@ -360,21 +361,29 @@ impl Hosts {
         inset: Pixels,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        let id = record.key().id;
+        let key = record.key();
+        let id = key.id;
         let is_package = matches!(record, Document::SnippetPackage { .. });
         let glyph = if is_package {
             IconName::Package
         } else {
             IconName::Braces
         };
-        let selected = self.snippets.show_editor
-            && self
-                .snippets
-                .editor
-                .as_ref()
-                .is_some_and(|editor| editor.id == id && editor.library == library);
-        let document = record.clone();
-        let edit = document.clone();
+        let owner = cx.weak_entity();
+        let selection = self.snippets.selected == Some((library, id)) && !is_package;
+        let selected =
+            if let Some(target) = self.snippets.menu.as_ref().and_then(ui::OpenPopup::target) {
+                target == (library, key)
+            } else if self.snippets.selected.is_some() {
+                selection
+            } else {
+                self.snippets.show_editor
+                    && self
+                        .snippets
+                        .editor
+                        .as_ref()
+                        .is_some_and(|editor| editor.id == id && editor.library == library)
+            };
         let label = if snippet_name(record).is_empty() {
             self.text(if is_package {
                 tr!("set_snippet_package_name")
@@ -402,29 +411,50 @@ impl Hosts {
                 ui::record_card(card, selected).w(px(ui::RECORD_WIDTH))
             });
         self.membership_card(card, library, record, cx)
+            .when(selection, |card| {
+                card.track_focus(&self.snippets.selection_focus)
+                    .on_key_down(cx.listener(move |hosts, event, window, cx| {
+                        hosts.snippet_card_key(library, key, event, window, cx);
+                    }))
+                    .when_some(self.snippets.run_menu.clone(), |card, menu| {
+                        card.relative().child(ui::field_popup_with_offset(
+                            "snippet-run-tabs",
+                            px(4.),
+                            div().flex().flex_col().child(menu),
+                        ))
+                    })
+            })
             .child(
                 ui::record_card_button(Button::new("snippet-card-main"), list, selected, cx)
                     .accessibility_label(label)
                     .child(content)
-                    .on_click(cx.listener(move |hosts, _, window, cx| {
-                        if hosts.snippets.editor.as_ref().is_some_and(|editor| {
-                            editor.id == id
-                                && editor.library == library
-                                && editor.original.is_none()
-                        }) {
-                            return;
-                        }
-                        if is_package {
-                            hosts.open_new_inspector(window, cx, move |hosts, _, cx| {
-                                hosts.close_snippet_editor(cx);
-                                hosts.snippets.package = Some((library, id));
-                                cx.notify();
-                            });
-                        } else {
-                            hosts.open_snippet_editor(library, document.clone(), window, cx);
-                        }
-                        cx.notify();
-                    })),
+                    .on_click(
+                        cx.listener(move |hosts, event: &gpui::ClickEvent, window, cx| {
+                            if hosts.snippets.editor.as_ref().is_some_and(|editor| {
+                                editor.id == id
+                                    && editor.library == library
+                                    && editor.original.is_none()
+                            }) {
+                                return;
+                            }
+                            if is_package {
+                                hosts.open_new_inspector(window, cx, move |hosts, _, cx| {
+                                    hosts.close_snippet_editor(cx);
+                                    hosts.snippets.package = Some((library, id));
+                                    cx.notify();
+                                });
+                            } else {
+                                let current = hosts.snippets.selected == Some((library, id));
+                                hosts.snippets.run_menu = None;
+                                hosts.snippets.selected = Some((library, id));
+                                hosts.snippets.selection_focus.focus(window, cx);
+                                if current && event.click_count() == 2 {
+                                    hosts.run_snippet_card(library, key, window, cx);
+                                }
+                            }
+                            cx.notify();
+                        }),
+                    ),
             )
             .child(
                 div()
@@ -450,11 +480,14 @@ impl Hosts {
                         .ghost()
                         .on_click(cx.listener(
                             move |hosts, _, window, cx| {
-                                hosts.open_snippet_editor(library, edit.clone(), window, cx)
+                                hosts.edit_snippet_card(library, key, window, cx)
                             },
                         )),
                     ),
             )
+            .context_menu(move |menu, window, cx| {
+                super::context_menu::build(&owner, library, key, menu, window, cx)
+            })
     }
 
     pub(super) fn package_count(&self, library: Library, id: Uuid) -> String {
@@ -473,8 +506,6 @@ impl Hosts {
     ) {
         self.switch_workspace_then(Workspace::Snippets, window, cx, move |hosts, window, cx| {
             hosts.open_new_inspector(window, cx, move |hosts, window, cx| {
-                hosts.snippets.history_open = false;
-                hosts.snippets.history_motion.set_open(false);
                 hosts.edit_snippet(library, document, true, window, cx);
             });
         });
@@ -491,8 +522,6 @@ impl Hosts {
             if hosts.shell.workspace != Workspace::Snippets || hosts.shell.active_tab.is_some() {
                 hosts.switch_workspace(Workspace::Snippets, window, cx);
             }
-            hosts.snippets.history_open = false;
-            hosts.snippets.history_motion.set_open(false);
             hosts.new_snippet(package, script, window, cx);
         });
     }

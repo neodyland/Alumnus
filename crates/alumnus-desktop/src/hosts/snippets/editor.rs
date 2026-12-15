@@ -11,7 +11,6 @@ use super::{
     Document, EntityKind, Hosts, Library, SnippetAction, SnippetEditor, Uuid, snippet_name,
 };
 use crate::{
-    hosts::Workspace,
     tr,
     ui::{self, MUTED, value_menu},
 };
@@ -260,15 +259,7 @@ impl Hosts {
             self.snippet_document(library, id, EntityKind::SnippetPackage)
                 .is_some()
         });
-        let options = std::iter::once((None, self.text(tr!("snippet_no_package")))).chain(
-            self.library_documents(library).iter().filter_map(|doc| {
-                if let Document::SnippetPackage { id, name } = doc {
-                    Some((Some(*id), name.clone()))
-                } else {
-                    None
-                }
-            }),
-        );
+        let options = self.package_options(library);
         let hosts = cx.weak_entity();
         let menu = value_menu::open(
             window,
@@ -392,74 +383,25 @@ impl Hosts {
     }
 
     fn share_snippet(&self, editor: &SnippetEditor, valid: bool, cx: &Context<Self>) -> Div {
-        let source = editor.library;
-        let document = editor.document(cx);
-        let teams: Vec<_> = self
-            .cloud
-            .libraries()
-            .filter(|&library| {
-                matches!(library, Library::Team(..))
-                    && library != source
-                    && self.cloud.can_write(library)
-            })
-            .map(|library| (library, library.label(self)))
-            .collect();
-        let manage = matches!(source, Library::Team(..));
-        let manage_label = self.text(tr!("snippet_manage_sharing"));
-        let weak = cx.weak_entity();
+        let enabled = matches!(editor.library, Library::Team(..))
+            || self
+                .storage_destinations(editor.library)
+                .any(|dest| matches!(dest, Library::Team(..)));
+        let owner = cx.weak_entity();
+        let target =
+            super::context_menu::Target::new(owner.clone(), editor.library, editor.document(cx));
         ui::section_surface().child(
             Button::new("share-snippet")
                 .ghost()
                 .w_full()
                 .label(self.text(tr!("share_snippet")))
                 .icon(ui::icon(IconName::Users, 14.))
-                .disabled(!valid || teams.is_empty() && !manage)
-                .dropdown_menu(move |mut menu, _, _| {
-                    if manage {
-                        let weak = weak.clone();
-                        menu = menu.item(PopupMenuItem::new(manage_label.clone()).on_click(
-                            move |_, window, cx| {
-                                let _ = weak.update(cx, |hosts, cx| {
-                                    hosts.switch_workspace(Workspace::CloudSync, window, cx)
-                                });
-                            },
-                        ));
-                    }
-                    teams.iter().fold(menu, |menu, (library, label)| {
-                        let library = *library;
-                        let weak = weak.clone();
-                        let document = document.clone();
-                        menu.item(PopupMenuItem::new(label.clone()).on_click(
-                            move |_, window, cx| {
-                                let _ = weak.update(cx, |hosts, cx| {
-                                    if let Document::Snippet {
-                                        name,
-                                        script,
-                                        inputs,
-                                        ..
-                                    } = &document
-                                        && hosts.cloud.can_write(library)
-                                    {
-                                        hosts.edit_snippet(
-                                            library,
-                                            Document::Snippet {
-                                                id: Uuid::new_v4(),
-                                                name: name.clone(),
-                                                script: script.clone(),
-                                                inputs: inputs.clone(),
-                                                package_id: None,
-                                                targets: Vec::new(),
-                                            },
-                                            false,
-                                            window,
-                                            cx,
-                                        );
-                                        hosts.flush_snippet(cx);
-                                    }
-                                });
-                            },
-                        ))
-                    })
+                .disabled(!valid || !enabled)
+                .dropdown_menu(move |menu, _, cx| {
+                    let Some(view) = owner.upgrade() else {
+                        return menu;
+                    };
+                    target.share_menu(view.read(cx), menu)
                 }),
         )
     }

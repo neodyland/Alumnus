@@ -1,14 +1,14 @@
 use std::collections::{HashMap, HashSet};
 
 use gpui::{
-    AnyElement, Div, Entity, FontWeight, ScrollHandle, SharedString, Subscription, Task, Window,
-    div, point, prelude::*, px,
+    AnyElement, App, Div, Entity, FontWeight, ScrollHandle, SharedString, Subscription, Task,
+    Window, div, point, prelude::*, px,
 };
 use gpui_component::{
     ActiveTheme as _, Disableable as _,
     button::{Button, ButtonVariants as _},
     input::{Input, InputEvent, InputState},
-    menu::{DropdownMenu as _, PopupMenuItem},
+    menu::DropdownMenu as _,
 };
 use gpui_kit_assets::IconName;
 
@@ -804,6 +804,18 @@ impl Hosts {
             })
     }
 
+    pub(super) fn snippet_run_tabs(&self, cx: &App) -> Vec<(Uuid, String)> {
+        self.shell
+            .tabs
+            .iter()
+            .filter(|tab| {
+                tab.snippet_terminal(cx)
+                    .is_some_and(|terminal| terminal.read(cx).can_run_snippet())
+            })
+            .map(|tab| (tab.id, tab.target_label()))
+            .collect()
+    }
+
     pub(super) fn run_button(
         &self,
         library: Library,
@@ -825,40 +837,11 @@ impl Hosts {
                 }))
                 .into_any_element();
         }
-        let open: Vec<_> = self
-            .shell
-            .tabs
-            .iter()
-            .filter(|tab| {
-                tab.snippet_terminal(cx)
-                    .is_some_and(|terminal| terminal.read(cx).can_run_snippet())
-            })
-            .map(|tab| (tab.id, tab.name.clone()))
-            .collect();
-        let weak = cx.weak_entity();
+        let open = self.snippet_run_tabs(cx);
+        let target = super::context_menu::Target::new(cx.weak_entity(), library, document);
         button
             .disabled(!valid || open.is_empty())
-            .dropdown_menu(move |menu, _, _| {
-                open.iter().fold(menu.min_w(px(190.)), |menu, (id, label)| {
-                    let id = *id;
-                    let weak = weak.clone();
-                    let document = document.clone();
-                    menu.item(
-                        PopupMenuItem::new(label.clone()).on_click(move |_, window, cx| {
-                            let _ = weak.update(cx, |hosts, cx| {
-                                hosts.flush_snippet(cx);
-                                hosts.use_snippet(
-                                    library,
-                                    &document,
-                                    SnippetAction::Run(Some(id)),
-                                    window,
-                                    cx,
-                                );
-                            });
-                        }),
-                    )
-                })
-            })
+            .dropdown_menu(move |menu, _, _| target.tab_menu(menu, &open))
             .into_any_element()
     }
 }

@@ -219,6 +219,28 @@ impl Hosts {
         )
     }
 
+    pub(super) fn move_to_package(
+        &mut self,
+        library: Library,
+        record: &Document,
+        package: Option<Uuid>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Document::Snippet { package_id, .. } = record {
+            self.apply_membership_move(
+                MembershipMove {
+                    library,
+                    key: record.key(),
+                    from: *package_id,
+                    to: package,
+                    restore_group_credentials: false,
+                },
+                false,
+                cx,
+            );
+        }
+    }
+
     fn can_apply_membership_move(&self, movement: MembershipMove, cx: &App) -> bool {
         if !self.membership_move_available(movement.library, movement.key.kind)
             || movement.from == movement.to

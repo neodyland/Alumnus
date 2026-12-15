@@ -4,7 +4,8 @@ use super::*;
 
 pub(in crate::hosts) struct Tab {
     pub id: Uuid,
-    pub name: String,
+    pub(super) name: String,
+    pub(super) title: actions::TabTitle,
     pub pane: TabPane,
     pub(super) width: strip::TabWidth,
     pub(in crate::hosts) terminal_panel: TerminalPanel,
@@ -23,7 +24,6 @@ pub(in crate::hosts) enum TabPane {
     Session {
         session: Entity<Session>,
         profile: Option<RecentHost>,
-        hostname: String,
         _events: Subscription,
         _status_updates: Subscription,
     },
@@ -31,6 +31,29 @@ pub(in crate::hosts) enum TabPane {
 
 impl Tab {
     pub(super) fn label(&self, cx: &App) -> String {
+        if let Some(title) = &self.title.custom {
+            return title.clone();
+        }
+        self.default_label(cx)
+    }
+
+    pub(in crate::hosts) fn target_label(&self) -> String {
+        match &self.title.custom {
+            Some(title) => format!("{title} · {}", self.name),
+            None => self.name.clone(),
+        }
+    }
+
+    pub(super) fn matches_query(&self, label: &str, query: &str, cx: &App) -> bool {
+        let matches = |value: &str| value.to_lowercase().contains(query);
+        matches(label)
+            || (self.title.custom.is_some() && matches(&self.name))
+            || self
+                .session()
+                .is_some_and(|session| matches(&session.read(cx).target().host))
+    }
+
+    pub(super) fn default_label(&self, cx: &App) -> String {
         if let Some(terminal) = self.panel_terminal(cx)
             && let Some(title) = terminal.read(cx).shell_title()
             && title != self.name
@@ -38,6 +61,12 @@ impl Tab {
             return format!("{} · {title}", self.name);
         }
         self.name.clone()
+    }
+
+    pub(super) fn can_close(&self, cx: &App) -> bool {
+        !self
+            .session()
+            .is_some_and(|session| session.read(cx).compatibility_saving(cx))
     }
 
     pub(super) fn is_serial(&self, cx: &App) -> bool {
@@ -100,6 +129,23 @@ struct ProfileSession {
     credentials: GroupCredentials,
 }
 
+impl ProfileSession {
+    fn direct(target: Target) -> Self {
+        Self {
+            profile: None,
+            plan: ConnectionPlan {
+                name: target.host.clone(),
+                target,
+                proxy: None,
+                hops: Ok(Vec::new()),
+                backspace: BackspaceMode::Default,
+                terminal: TerminalSettings::default(),
+            },
+            credentials: GroupCredentials::default(),
+        }
+    }
+}
+
 impl GroupCredentials {
     pub(super) fn new(document: &Document, identity: Option<Uuid>) -> Self {
         Self {
@@ -141,6 +187,7 @@ impl Hosts {
         self.shell.tabs.push(Tab {
             id,
             name: self.text(tr!("local_terminal")),
+            title: Default::default(),
             width: Default::default(),
             terminal_panel: TerminalPanel::default(),
             pane: TabPane::Local {
@@ -172,6 +219,7 @@ impl Hosts {
         self.shell.tabs.push(Tab {
             id,
             name: self.text(tr!("serial")),
+            title: Default::default(),
             width: Default::default(),
             terminal_panel: TerminalPanel::default(),
             pane: TabPane::SerialSetup {
@@ -293,7 +341,7 @@ impl Hosts {
         cx: &mut Context<Self>,
     ) -> Option<Uuid> {
         let connection = self.profile_session(library, document, cx)?;
-        self.add_session_tab(connection, window, cx)
+        self.add_session_tab(connection, self.active_launcher(), window, cx)
     }
 
     fn profile_session(
@@ -397,22 +445,82 @@ impl Hosts {
         cx: &mut Context<Self>,
     ) {
         if let Some(id) = self.add_session_tab(
-            ProfileSession {
-                profile: None,
-                plan: ConnectionPlan {
-                    name: target.host.clone(),
-                    target,
-                    proxy: None,
-                    hops: Ok(Vec::new()),
-                    backspace: BackspaceMode::Default,
-                    terminal: TerminalSettings::default(),
-                },
-                credentials: GroupCredentials::default(),
-            },
+            ProfileSession::direct(target),
+            self.active_launcher(),
             window,
             cx,
         ) {
             self.switch_tab(Some(id), window, cx);
+        }
+    }
+
+    fn active_launcher(&self) -> Option<Uuid> {
+        self.active_tab()
+            .filter(|tab| matches!(tab.pane, TabPane::Launcher(_)))
+            .map(|tab| tab.id)
+    }
+
+    pub(super) fn duplicate_tab(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.shell.tabs.iter().find(|tab| tab.id == id) else {
+            return;
+        };
+        if !self.can_duplicate_tab(tab, cx) {
+            return;
+        }
+        let connection = match &tab.pane {
+            TabPane::Launcher(launcher) => {
+                let query = launcher.input.read(cx).value().to_string();
+                self.open_launcher(query, window, cx);
+                return;
+            }
+            TabPane::Local { .. } => return self.open_local_terminal(window, cx),
+            TabPane::SerialSetup { .. } => return,
+            TabPane::Session {
+                profile: Some(host),
+                ..
+            } => {
+                let Some(plan) = self
+                    .saved_host(*host)
+                    .and_then(|doc| self.profile_session(host.library, doc, cx))
+                else {
+                    return;
+                };
+                plan
+            }
+            TabPane::Session {
+                session,
+                profile: None,
+                ..
+            } => ProfileSession::direct(session.read(cx).target().clone()),
+        };
+        // A background tab's duplicate must not replace an unrelated active launcher.
+        if let Some(id) = self.add_session_tab(connection, None, window, cx) {
+            self.switch_tab(Some(id), window, cx);
+        }
+    }
+
+    pub(super) fn can_duplicate_tab(&self, tab: &Tab, cx: &App) -> bool {
+        match &tab.pane {
+            TabPane::Launcher(_) => true,
+            TabPane::Local { .. } => {
+                !tab.is_serial(cx) && self.appearance.read(cx).local_terminal_ready()
+            }
+            TabPane::SerialSetup { .. } => false,
+            TabPane::Session {
+                session, profile, ..
+            } => {
+                self.library_store.database.is_some()
+                    && profile.is_none_or(|host| {
+                        self.saved_host(host)
+                            .and_then(|doc| self.effective_profile_target(host.library, doc))
+                            .is_some_and(|(_, target)| {
+                                session
+                                    .read(cx)
+                                    .target()
+                                    .matches_endpoint(&target.host, target.port)
+                            })
+                    })
+            }
         }
     }
 
@@ -430,6 +538,7 @@ impl Hosts {
     fn add_session_tab(
         &mut self,
         connection: ProfileSession,
+        replace: Option<Uuid>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Uuid> {
@@ -439,12 +548,7 @@ impl Hosts {
             credentials,
         } = connection;
         let services = self.session_services()?;
-        let replace = self
-            .active_tab()
-            .filter(|tab| matches!(tab.pane, TabPane::Launcher(_)))
-            .map(|tab| tab.id);
         let id = replace.unwrap_or_else(Uuid::new_v4);
-        let hostname = plan.target.host.clone();
         let name = plan.name.clone();
         let configured = profile.and_then(|profile| {
             self.session_credentials(profile, &mut plan.target, credentials, cx)
@@ -542,12 +646,12 @@ impl Hosts {
         let tab = Tab {
             id,
             name,
+            title: Default::default(),
             width: Default::default(),
             terminal_panel: TerminalPanel::default(),
             pane: TabPane::Session {
                 session,
                 profile,
-                hostname,
                 _events: events,
                 _status_updates: status_updates,
             },
@@ -773,10 +877,7 @@ impl Hosts {
         let Some(index) = self.shell.tabs.iter().position(|tab| tab.id == id) else {
             return;
         };
-        if self.shell.tabs[index]
-            .session()
-            .is_some_and(|session| session.read(cx).compatibility_saving(cx))
-        {
+        if !self.shell.tabs[index].can_close(cx) {
             return;
         }
         self.snippets.remove_pending_run(id);

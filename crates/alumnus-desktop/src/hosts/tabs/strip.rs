@@ -8,7 +8,10 @@ use gpui::{
     Animation, AnimationExt as _, Bounds, Div, PathBuilder, Pixels, Point, Role, ScrollHandle,
     SharedString, Window, canvas, div, point, prelude::*, px,
 };
-use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::{
+    button::{Button, ButtonVariants as _},
+    menu::ContextMenuExt as _,
+};
 use gpui_kit_assets::IconName;
 
 use super::{Hosts, SERIAL_ICON, Tab, TabPane, Uuid};
@@ -202,7 +205,8 @@ impl Hosts {
                     ))
             },
         );
-        div()
+        let owner = cx.weak_entity();
+        let frame = div()
             .id(SharedString::from(format!("strip-tab-{id}")))
             .role(Role::Group)
             .when_some(status_text, |tab, status| tab.aria_description(status))
@@ -224,7 +228,11 @@ impl Hosts {
                 close_button.ghost().on_click(
                     cx.listener(move |this, _, window, cx| this.close_tab(id, window, cx)),
                 ),
-            ))
+            ));
+        if let Some(editor) = self.tab_name_input(tab, cx) {
+            return frame.child(editor).into_any_element();
+        }
+        frame
             .child(
                 Button::new(SharedString::from(format!("session-{id}")))
                     .ghost()
@@ -234,7 +242,11 @@ impl Hosts {
                     .pl_1()
                     .pr_2()
                     .accessibility_label(label.clone())
-                    .tooltip(label.clone())
+                    .tooltip(if tab.title.custom.is_some() {
+                        format!("{label} · {}", tab.default_label(cx))
+                    } else {
+                        label.clone()
+                    })
                     .child(
                         div()
                             .w_full()
@@ -246,6 +258,8 @@ impl Hosts {
                         this.switch_tab(Some(id), window, cx)
                     })),
             )
+            .context_menu(move |menu, _, cx| Self::tab_menu(&owner, id, menu, cx))
+            .into_any_element()
     }
 }
 

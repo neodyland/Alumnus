@@ -14,6 +14,7 @@ use gpui_component::{
     menu::PopupMenu,
 };
 use std::collections::HashMap;
+mod context_menu;
 mod editor;
 mod inputs;
 mod run_inputs;

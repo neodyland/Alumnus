@@ -365,6 +365,10 @@ impl Session {
         self.messages.format(&message)
     }
 
+    pub(crate) fn target(&self) -> &Target {
+        &self.target
+    }
+
     pub(super) fn active_target(&self) -> &Target {
         self.jumps
             .get(self.active_hop)

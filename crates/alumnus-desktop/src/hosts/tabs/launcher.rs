@@ -25,9 +25,22 @@ pub(super) struct SearchResult {
 
 impl Hosts {
     pub(in crate::hosts) fn new_launcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_launcher(String::new(), window, cx);
+    }
+
+    pub(super) fn open_launcher(
+        &mut self,
+        query: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let id = Uuid::new_v4();
         let placeholder = self.text(tr!("launcher_search"));
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(placeholder)
+                .default_value(query)
+        });
         let updates = cx.subscribe_in(&input, window, move |this, _, event, window, cx| {
             if this.shell.active_tab != Some(id) {
                 return;
@@ -51,6 +64,7 @@ impl Hosts {
         self.shell.tabs.push(Tab {
             id,
             name: self.text(tr!("new_tab")),
+            title: Default::default(),
             width: Default::default(),
             terminal_panel: TerminalPanel::default(),
             pane: TabPane::Launcher(Launcher {
@@ -134,24 +148,18 @@ impl Hosts {
         }
         results.extend(self.shell.tabs.iter().filter_map(|tab| {
             let name = tab.label(cx);
-            let (matches, detail) = match &tab.pane {
-                TabPane::Session { hostname, .. } => (
-                    [name.as_str(), hostname]
-                        .into_iter()
-                        .any(|value| value.to_lowercase().contains(&lower)),
-                    self.text(tr!("open_ssh_tab")),
-                ),
-                TabPane::Local { .. } | TabPane::SerialSetup { .. } => (
-                    name.to_lowercase().contains(&lower),
+            let detail = match &tab.pane {
+                TabPane::Session { .. } => self.text(tr!("open_ssh_tab")),
+                TabPane::Local { .. } | TabPane::SerialSetup { .. } => {
                     if tab.is_serial(cx) {
                         self.text(tr!("serial"))
                     } else {
                         self.text(tr!("local_terminal"))
-                    },
-                ),
+                    }
+                }
                 TabPane::Launcher(_) => return None,
             };
-            matches.then(|| SearchResult {
+            tab.matches_query(&name, &lower, cx).then(|| SearchResult {
                 name,
                 detail,
                 icon: if tab.is_serial(cx) {

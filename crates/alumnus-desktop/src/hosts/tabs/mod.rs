@@ -25,6 +25,7 @@ use gpui_component::{
 };
 use gpui_kit_assets::IconName;
 use std::rc::Rc;
+mod actions;
 mod route;
 mod strip;
 mod switcher;

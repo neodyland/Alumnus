@@ -33,6 +33,10 @@ struct ResolvedSnippet {
 
 pub(in crate::hosts) struct Snippets {
     pub(in crate::hosts) history: Entity<ShellHistory>,
+    pub(super) menu: Option<ui::OpenPopup<(Library, super::super::EntityKey)>>,
+    pub(super) selected: Option<(Library, Uuid)>,
+    pub(super) selection_focus: FocusHandle,
+    pub(super) run_menu: Option<Entity<PopupMenu>>,
     pub(super) search: Entity<InputState>,
     pub(super) search_open: bool,
     pub(super) list: bool,
@@ -84,6 +88,10 @@ impl Snippets {
         ];
         Self {
             history,
+            menu: None,
+            selected: None,
+            selection_focus: cx.focus_handle(),
+            run_menu: None,
             search,
             search_open: false,
             list: false,
@@ -103,6 +111,11 @@ impl Snippets {
             run_inputs: RecentRunInputs::default(),
             _updates,
         }
+    }
+
+    pub(super) fn clear_selection(&mut self) {
+        self.selected = None;
+        self.run_menu = None;
     }
 
     pub(in crate::hosts) fn remove_pending_run(&mut self, tab: Uuid) {
@@ -237,6 +250,24 @@ impl Hosts {
             .find(|record| record.key().id == id && record.key().kind == kind)
     }
 
+    pub(super) fn package_options(
+        &self,
+        library: Library,
+    ) -> impl Iterator<Item = (Option<Uuid>, String)> {
+        let mut packages: Vec<_> = self
+            .library_documents(library)
+            .iter()
+            .filter_map(|doc| match doc {
+                Document::SnippetPackage { id, name } => {
+                    Some((Some(*id), ui::visible_text(name, false)))
+                }
+                _ => None,
+            })
+            .collect();
+        packages.sort_by_cached_key(|(_, name)| name.to_lowercase());
+        std::iter::once((None, self.text(tr!("snippet_no_package")))).chain(packages)
+    }
+
     pub(super) fn new_snippet(
         &mut self,
         package: bool,
@@ -289,6 +320,9 @@ impl Hosts {
             return;
         }
         self.flush_snippet(cx);
+        self.snippets.clear_selection();
+        self.snippets.history_open = false;
+        self.snippets.history_motion.set_open(false);
         self.snippets.show_editor = true;
         self.snippets.inspector_motion.set_open(true);
         let original = existing.then(|| document.clone());
@@ -372,6 +406,7 @@ impl Hosts {
             editor.package_menu = None;
             editor.move_to = None;
         }
+        self.snippets.clear_selection();
         self.snippets.show_editor = false;
         self.snippets.inspector_motion.set_open(false);
         cx.notify();
@@ -406,6 +441,13 @@ impl Hosts {
         cx: &mut Context<Self>,
     ) {
         self.snippets.run_inputs.forget_connection(connection);
+        if self
+            .snippets
+            .selected
+            .is_some_and(|(library, _)| library.connection() == Some(connection))
+        {
+            self.snippets.clear_selection();
+        }
         if self
             .snippets
             .editor
@@ -475,6 +517,9 @@ impl Hosts {
             self.snippets.timer = None;
             self.snippets.editor = None;
             self.snippets.show_editor = false;
+        }
+        if self.snippets.selected == Some((library, id)) {
+            self.snippets.clear_selection();
         }
         if self.snippets.package == Some((library, id)) {
             self.snippets.package = None;
@@ -715,7 +760,12 @@ impl Hosts {
     fn snippet_tab_description(&self, id: Uuid) -> String {
         self.shell.tabs.iter().find(|tab| tab.id == id).map_or_else(
             || self.text(tr!("snippet_confirm_command")),
-            |tab| self.text(tr!("snippet_confirm_tab", target = tab.name.as_str())),
+            |tab| {
+                self.text(tr!(
+                    "snippet_confirm_tab",
+                    target = tab.target_label().as_str()
+                ))
+            },
         )
     }
 

@@ -143,14 +143,35 @@ pub fn popup_menu_icon(name: IconName) -> Icon {
 }
 
 pub fn popup_menu_item(label: String, icon: IconName) -> PopupMenuItem {
+    popup_menu_item_with_hint(label, icon, String::new())
+}
+
+pub fn popup_menu_item_with_hint(label: String, icon: IconName, hint: String) -> PopupMenuItem {
     let accessible_label = label.clone();
     PopupMenuItem::element(move |_, _| {
-        div()
+        let text = div()
             .flex_1()
             .min_w_0()
             .truncate()
             .font_weight(FontWeight::SEMIBOLD)
-            .child(label.clone())
+            .child(label.clone());
+        if hint.is_empty() {
+            return text;
+        }
+        div()
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .items_center()
+            .gap_2()
+            .child(text)
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(TEXT_XS))
+                    .text_color(MUTED.rgb())
+                    .child(hint.clone()),
+            )
     })
     .accessibility_label(accessible_label)
     .icon(popup_menu_icon(icon))

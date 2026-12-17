@@ -62,10 +62,14 @@ impl Hosts {
         {
             return;
         }
-        let Some(input) = &self.cloud.server_input else {
+        let server = if let Some(server) = SyncApi::restricted_server() {
+            server.to_string()
+        } else if let Some(input) = &self.cloud.server_input {
+            input.read(cx).value().trim().to_owned()
+        } else {
             return;
         };
-        let Ok(api) = SyncApi::new(input.read(cx).value().trim()) else {
+        let Ok(api) = SyncApi::new(&server) else {
             self.error = Some(self.text(tr!("sync_server_url_invalid")));
             cx.notify();
             return;

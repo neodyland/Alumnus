@@ -188,18 +188,13 @@ impl Hosts {
             .credential_scope(library)
             .map(|scope| (scope, profile.id));
         Some(cx.new(|cx| {
-            let mut session = Session::new(
-                plan,
-                services,
-                scope,
-                library.connection(),
-                configured,
-                window,
-                cx,
-            );
+            let mut session =
+                Session::new(plan, services, scope, Some(library), configured, window, cx);
             match service {
                 ServiceSession::Sftp => session.use_sftp(),
-                ServiceSession::Forwarding(forwarding) => session.use_forwarding(forwarding),
+                ServiceSession::Forwarding(id, forwarding) => {
+                    session.use_forwarding(id, forwarding)
+                }
                 ServiceSession::KeyExport(export) => session.use_key_export(export),
                 ServiceSession::Probe {
                     trust_new_host_keys,
@@ -325,7 +320,7 @@ impl Hosts {
                     self.credential_scope(profile.library)
                         .map(|scope| (scope, profile.id))
                 }),
-                profile.and_then(|profile| profile.library.connection()),
+                profile.map(|profile| profile.library),
                 configured,
                 window,
                 cx,
@@ -523,6 +518,7 @@ impl Hosts {
         {
             target.username = username;
             return Some(ConfiguredCredentials {
+                identity: self.keychain.read(cx).linked_identity_usage(&association),
                 association,
                 team,
                 host: Some(credentials),
@@ -550,6 +546,11 @@ impl Hosts {
                 crate::keychain::Keychain::identity_credentials(identity, Some(&association))
             });
         Some(ConfiguredCredentials {
+            identity: inherited.as_ref().and(group.identity).and_then(|id| {
+                self.keychain
+                    .read(cx)
+                    .identity_usage(profile.library.connection(), id)
+            }),
             team,
             ambiguous_identity: !preferred
                 && self
@@ -602,7 +603,7 @@ impl Hosts {
 
 pub(in crate::hosts) enum ServiceSession {
     Sftp,
-    Forwarding(Forwarding),
+    Forwarding(Uuid, Forwarding),
     KeyExport(alumnus_client_core::ssh::key_export::KeyExport),
     Probe { trust_new_host_keys: bool },
 }

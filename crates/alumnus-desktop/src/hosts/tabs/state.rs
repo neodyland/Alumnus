@@ -203,8 +203,7 @@ impl Hosts {
         &mut self,
         id: Uuid,
         port_name: &str,
-        port: serial2_tokio::SerialPort,
-        encoding: TerminalEncoding,
+        source: Source,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -218,7 +217,7 @@ impl Hosts {
         };
         let terminal = cx.new(|cx| {
             LocalTerminal::new(
-                Source::Serial(port, encoding),
+                source,
                 &self.runtime,
                 Rc::clone(&self.messages),
                 self.appearance.clone(),
@@ -259,6 +258,10 @@ impl Hosts {
             terminal.update(cx, |terminal, _| terminal.deactivate());
         }
         self.shell.active_tab = id;
+        let visible = id.is_none() && self.shell.workspace == Workspace::SessionLogs;
+        self.session_logs.update(cx, |logs, cx| {
+            logs.set_visible(visible, self.library_store.database.clone(), cx)
+        });
         let logs_visible = id.is_none() && self.shell.workspace == Workspace::Logs;
         self.logs
             .update(cx, |logs, cx| logs.set_visible(logs_visible, cx));

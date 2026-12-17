@@ -13,9 +13,18 @@ use crate::ui::{
 };
 
 impl Keychain {
-    pub(super) fn identities(&self, inset: Pixels, cx: &Context<Self>) -> Div {
+    pub(super) fn identities(
+        &self,
+        inset: Pixels,
+        sort: &crate::library_usage::Sort<'_>,
+        cx: &Context<Self>,
+    ) -> Div {
         let mut records = self.private.identities.iter().collect::<Vec<_>>();
-        records.sort_by_cached_key(|record| record.identity.label.to_lowercase());
+        sort.by(
+            &mut records,
+            |record| record.identity.label.to_lowercase(),
+            |record| record.usage_item(),
+        );
         div()
             .flex()
             .flex_col()

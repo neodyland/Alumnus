@@ -1,3 +1,7 @@
+use crate::{
+    appearance::Appearance,
+    library_usage::{Page, Sort},
+};
 use alumnus_client_core::keys::{EcdsaCurve, MlDsaParameterSet};
 use gpui::{
     Div, ElementId, ExternalPaths, FontWeight, Pixels, SharedString, Stateful, Window, div,
@@ -82,6 +86,14 @@ impl Render for Keychain {
 
 impl Keychain {
     fn library(&self, compact: bool, cx: &Context<Self>) -> Div {
+        let sort = Sort::new(&self.appearance, Page::Keychain, cx);
+        let usage = self.key_usage_lookup();
+        let mut entries: Vec<_> = self.entries.iter().collect();
+        sort.by(
+            &mut entries,
+            |entry| entry.label.to_lowercase(),
+            |entry| usage(entry.id),
+        );
         let inset = ui::record_list_inset(compact);
         let pad = |content: Div| content.when(self.list_view, |content| content.px(inset));
         let entity = cx.entity().downgrade();
@@ -98,6 +110,11 @@ impl Keychain {
             .min_w_0()
             .child(
                 ui::library_toolbar()
+                    .h_auto()
+                    .min_h(px(ui::TOOLBAR_HEIGHT))
+                    .flex_wrap()
+                    .content_center()
+                    .py_2()
                     .child(ui::library_toolbar_split(
                         ui::library_toolbar_action(
                             "new-key",
@@ -185,7 +202,12 @@ impl Keychain {
                             this.list_view = !this.list_view;
                             cx.notify();
                         })),
-                    ),
+                    )
+                    .child(Appearance::sort_button(
+                        &self.appearance,
+                        Page::Keychain,
+                        cx,
+                    )),
             )
             .child(
                 ui::vertical_scroll(div().id("keychain-cards"), &self.library_scroll)
@@ -275,7 +297,7 @@ impl Keychain {
                                     cx,
                                 ))
                             }))
-                            .children(self.entries.iter().map(|entry| {
+                            .children(entries.into_iter().map(|entry| {
                                 let id = entry.id;
                                 let selected = if let Some(action_key) = action_key {
                                     action_key == id
@@ -310,14 +332,13 @@ impl Keychain {
                                 )
                             })),
                     )
-                    .child(self.identities(inset, cx)),
+                    .child(self.identities(inset, &sort, cx)),
             )
     }
 
     #[cfg(all(windows, any(feature = "windows-hello", feature = "fido2")))]
     fn authenticator_action(&self, id: &'static str, icon: IconName, label: String) -> Button {
         ui::library_toolbar_action(id, icon, label)
-            .min_w_0()
             .ghost()
             .ml_2()
             .rounded(px(ui::CONTROL_RADIUS))

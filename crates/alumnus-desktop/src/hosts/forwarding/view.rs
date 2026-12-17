@@ -10,6 +10,10 @@ use gpui_kit_assets::IconName;
 use super::state::{RuleKey, host_label};
 use crate::hosts::Hosts;
 use crate::{
+    appearance::Appearance,
+    library_usage::{Page, Sort},
+};
+use crate::{
     tr,
     ui::{self, CONTROL, ERROR, MUTED, SUCCESS},
 };
@@ -72,7 +76,11 @@ impl Hosts {
                 Some(((library, *id), name, *ssh_host, forwarding, document))
             })
             .collect();
-        records.sort_by_cached_key(|(_, name, _, _, _)| name.to_lowercase());
+        Sort::new(&self.appearance, Page::Forwarding, cx).by(
+            &mut records,
+            |(_, name, _, _, _)| name.to_lowercase(),
+            |((library, _), _, _, _, document)| library.usage_item(document.key()),
+        );
         let draft = self
             .forwarding
             .editor
@@ -96,7 +104,16 @@ impl Hosts {
                     cx.stop_propagation();
                 }
             }))
-            .child(ui::library_toolbar().child(self.forwarding_new_button(cx)))
+            .child(
+                ui::library_toolbar()
+                    .child(self.forwarding_new_button(cx))
+                    .child(div().flex_1())
+                    .child(Appearance::sort_button(
+                        &self.appearance,
+                        Page::Forwarding,
+                        cx,
+                    )),
+            )
             .when_some(
                 self.forwarding
                     .error

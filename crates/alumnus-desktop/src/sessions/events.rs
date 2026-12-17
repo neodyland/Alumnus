@@ -83,6 +83,7 @@ impl Session {
             } => {
                 self.progress.authenticate();
                 let more_required = matches!(notice, Some(AuthNotice::MoreRequired));
+                self.usage.finish_factor(more_required);
                 if matches!(notice, Some(AuthNotice::CredentialsHostChanged))
                     && let Some(team) = self.team_credentials.get_mut(&self.active_hop)
                 {
@@ -127,6 +128,7 @@ impl Session {
                 }
             }
             Event::AuthenticationContinues(method) => {
+                self.usage.finish_factor(true);
                 self.last_method = Some(method);
                 self.notice = None;
                 self.history
@@ -163,6 +165,7 @@ impl Session {
             }
             Event::Connected { host_fingerprint } => {
                 tracing::info!("SSH shell opened");
+                self.recording.connected();
                 self.notice = None;
                 self.configured = None;
                 self.identities.clear();
@@ -291,6 +294,9 @@ impl Session {
                 Phase::Closed(result)
             }
         };
+        if matches!(self.phase, Phase::Closed(_)) {
+            self.recording.finish(Some(self.status()));
+        }
         self.try_configured(window, cx);
         let status = match &self.phase {
             Phase::Closed(Err(error)) => self.failure_reason(error),

@@ -3,6 +3,7 @@ use std::{
     rc::Rc,
 };
 
+use crate::library_usage::{Page, Sort};
 use gpui::{
     AnyElement, App, Div, Entity, FontWeight, ScrollHandle, SharedString, Subscription, Task,
     Window, div, point, prelude::*, px,
@@ -147,7 +148,7 @@ impl Command {
                     Command::History(script) => match action {
                         TerminalAction::Run => hosts.run_history_command(tab, script, window, cx),
                         TerminalAction::Paste => {
-                            hosts.paste_in_snippet_tab(tab, script, window, cx)
+                            hosts.paste_in_snippet_tab(tab, script, window, cx);
                         }
                     },
                 }
@@ -396,8 +397,15 @@ impl Hosts {
                 ungrouped.push((library, record));
             }
         }
-        packages.sort_by_cached_key(|(_, document)| snippet_name(document).to_lowercase());
-        ungrouped.sort_by_cached_key(|(_, document)| snippet_name(document).to_lowercase());
+        let sort =
+            Sort::new(&self.appearance, Page::Snippets, cx).with_members(self.snippet_documents());
+        for rows in [&mut packages, &mut ungrouped] {
+            sort.by(
+                rows,
+                |(_, record)| snippet_name(record).to_lowercase(),
+                |(library, record)| library.usage_item(record.key()),
+            );
+        }
         let groups: Vec<_> = packages
             .into_iter()
             .filter_map(|(library, package)| {
@@ -409,7 +417,11 @@ impl Hosts {
                         return None;
                     }
                 }
-                records.sort_by_cached_key(|record| snippet_name(record).to_lowercase());
+                sort.by(
+                    &mut records,
+                    |record| snippet_name(record).to_lowercase(),
+                    |record| library.usage_item(record.key()),
+                );
                 Some((library, id, snippet_name(package), records))
             })
             .collect();

@@ -11,6 +11,7 @@ use gpui_kit_assets::IconName;
 use super::{KnownHosts, Notice};
 use crate::{
     hosts::Workspace,
+    library_usage::Item,
     tr,
     ui::{
         self,
@@ -29,6 +30,18 @@ pub(in crate::hosts) struct WriteFinished {
 
 impl gpui::EventEmitter<WriteFinished> for KnownHosts {}
 
+async fn load_entries(store: &Store) -> Result<Vec<(KnownHost, Item)>, StoreError> {
+    Ok(store
+        .known_hosts()
+        .await?
+        .into_iter()
+        .map(|entry| {
+            let item = Item::known_host(&entry.host, entry.port);
+            (entry, item)
+        })
+        .collect())
+}
+
 impl KnownHosts {
     pub(in crate::hosts) fn refresh_known_hosts(&mut self, cx: &mut Context<Self>) {
         if self.busy {
@@ -39,7 +52,9 @@ impl KnownHosts {
         };
         self.busy = true;
         cx.notify();
-        let work = self.runtime.spawn(async move { store.known_hosts().await });
+        let work = self
+            .runtime
+            .spawn(async move { load_entries(&store).await });
         cx.spawn(async move |session, cx| {
             let result = work.await;
             let _ = session.update(cx, |hosts, cx| {
@@ -79,7 +94,7 @@ impl KnownHosts {
             .chain(
                 self.entries
                     .iter()
-                    .map(|entry| (entry.host.clone(), entry.port)),
+                    .map(|(entry, _)| (entry.host.clone(), entry.port)),
             )
             .collect::<HashSet<_>>()
             .into_iter()
@@ -215,7 +230,9 @@ impl KnownHosts {
     }
 
     fn can_act_on_known_host(&self, entry: &KnownHost, cx: &gpui::App) -> bool {
-        self.is_visible(cx) && !self.action_pending() && self.entries.contains(entry)
+        self.is_visible(cx)
+            && !self.action_pending()
+            && self.entries.iter().any(|(host, _)| host == entry)
     }
 
     fn request_forget_known_host(
@@ -303,7 +320,7 @@ impl KnownHosts {
         cx.notify();
         let work = self.runtime.spawn(async move {
             let outcome = write.await?;
-            Ok::<_, StoreError>((outcome, store.known_hosts().await?))
+            Ok::<_, StoreError>((outcome, load_entries(&store).await?))
         });
         cx.spawn(async move |session, cx| {
             let result = work.await;

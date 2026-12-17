@@ -65,6 +65,8 @@ pub struct Session {
     pub(super) log_scroll: gpui::ScrollHandle,
     pub(super) appearance_scroll: gpui::ScrollHandle,
     pub(super) profile: Option<(String, Uuid)>,
+    pub(super) library: Option<crate::hosts::Library>,
+    pub(super) usage: super::usage::AuthUsage,
     pub(super) cloud_connection: Option<Uuid>,
     pub(super) configured: Option<ConfiguredCredentials>,
     pub(super) destination_credentials: Option<ConfiguredCredentials>,
@@ -109,6 +111,7 @@ pub struct Session {
     _identity_search_updates: Subscription,
     pub(super) show_log: bool,
     pub(super) history: Vec<String>,
+    pub(super) recording: crate::session_logs::Recording,
     pub(super) appearance: TerminalAppearance,
     pub(super) show_font_settings: bool,
 }
@@ -123,6 +126,7 @@ pub(crate) struct SessionHop {
 
 #[derive(Clone)]
 pub(crate) struct ConfiguredCredentials {
+    pub identity: Option<crate::library_usage::Item>,
     pub association: String,
     pub team: Option<TeamCredentialAccess>,
     pub host: Option<ProfileCredentials>,
@@ -238,7 +242,7 @@ impl Session {
         plan: ConnectionPlan,
         services: SessionServices,
         profile: Option<(String, Uuid)>,
-        cloud_connection: Option<Uuid>,
+        library: Option<crate::hosts::Library>,
         configured: Option<ConfiguredCredentials>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -304,7 +308,9 @@ impl Session {
             log_scroll: gpui::ScrollHandle::new(),
             appearance_scroll: gpui::ScrollHandle::new(),
             profile,
-            cloud_connection,
+            cloud_connection: library.and_then(crate::hosts::Library::connection),
+            library,
+            usage: Default::default(),
             configured: None,
             destination_credentials: configured,
             team_credentials: HashMap::new(),
@@ -353,6 +359,7 @@ impl Session {
             _identity_search_updates: identity_search_updates,
             show_log: false,
             history: Vec::new(),
+            recording: Default::default(),
             appearance: TerminalAppearance {
                 theme: terminal.theme.unwrap_or(preferences.theme),
                 font_size: preferences.font_size,
@@ -523,6 +530,22 @@ impl Session {
     }
 
     pub(super) fn connect_ready(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if let Some(shell) = self.shell() {
+            let protocol = if shell.mosh { "Mosh" } else { "SSH" };
+            let target = &self.target;
+            let endpoint = if target.host.contains(':') {
+                format!("[{}]:{}", target.host, target.port)
+            } else {
+                format!("{}:{}", target.host, target.port)
+            };
+            let address = format!("{}@{endpoint}", target.username);
+            let label = if self.name == target.host || self.name.is_empty() {
+                address
+            } else {
+                format!("{} · {address}", self.name)
+            };
+            self.recording = crate::session_logs::Recording::start(protocol, label, cx);
+        }
         self.progress = ConnectionProgress::default();
         if let SessionMode::KeyExport { phase, .. } = &mut self.mode {
             self.progress.set_destination(Stage::KeyExport);
@@ -533,6 +556,7 @@ impl Session {
             tracing::warn!("SSH connection could not start because a jump host is missing");
             self.progress.fail();
             self.phase = Phase::Closed(Err(ssh::Error::MissingJumpHost));
+            self.recording.finish(Some(self.status()));
             cx.emit(SessionEvent::ConnectionEnded);
             cx.notify();
             return;
@@ -546,6 +570,7 @@ impl Session {
             shell.transition = None;
         }
         self.last_method = None;
+        self.usage = Default::default();
         self.active_hop = 0;
         tracing::info!(jump_hosts = self.jumps.len(), "Starting SSH connection");
         self.configured = self
@@ -582,6 +607,7 @@ impl Session {
                     self.reset_connection_state(cx);
                     self.phase = Phase::Closed(Err(error.into()));
                     let status = self.status();
+                    self.recording.finish(Some(status.clone()));
                     tracing::warn!(reason = %status, "Mosh connection could not start");
                     self.history.push(status);
                     cx.notify();
@@ -625,7 +651,7 @@ impl Session {
                     mosh,
                     sftp: matches!(self.mode, SessionMode::Sftp(_)),
                     forwarding: match &self.mode {
-                        SessionMode::Forwarding(rule) => Some(rule.clone()),
+                        SessionMode::Forwarding(_, rule) => Some(rule.clone()),
                         _ => None,
                     },
                     key_export: match &self.mode {
@@ -666,10 +692,15 @@ impl Session {
                         let mut state_changed = false;
                         for event in batch.drain(..) {
                             if let Event::Output(bytes) = event {
-                                if let Some(terminal) = this.snippet_terminal() {
+                                if let Some(terminal) = this.snippet_terminal().cloned() {
                                     terminal.update(cx, |terminal, cx| {
-                                        state_changed |=
-                                            terminal.receive(&bytes, &mut responses, window, cx);
+                                        state_changed |= terminal.receive(
+                                            &bytes,
+                                            &mut responses,
+                                            Some(&mut this.recording),
+                                            window,
+                                            cx,
+                                        );
                                         cx.notify();
                                     });
                                 }
@@ -707,6 +738,7 @@ impl Session {
     }
 
     pub fn disconnect(&mut self, cx: &mut Context<Self>) {
+        self.recording.finish(None);
         if !matches!(
             self.phase,
             Phase::Closed(_) | Phase::Ready | Phase::Username(_)

@@ -4,7 +4,9 @@ mod appearance;
 mod device_data;
 mod hosts;
 mod keychain;
+mod library_usage;
 mod logs;
+mod session_logs;
 mod sessions;
 mod sftp;
 mod shortcuts;
@@ -21,8 +23,8 @@ use std::{
 };
 
 use alumnus_client_core::ssh::Sessions;
-use alumnus_client_core::{cloud, credentials};
-use directories::ProjectDirs;
+use alumnus_client_core::{cloud, credentials, sync_api::SyncApi};
+use device_data::AppProfile;
 use gpui::{AppContext as _, Bounds, WindowBounds, WindowOptions, px, size};
 use gpui_component::{Root, TitleBar};
 use mf2::native::NativeI18n;
@@ -96,14 +98,15 @@ fn attach_version_console() {
 }
 
 fn run() -> Result<(), Box<dyn Error>> {
-    let root = match std::env::var_os("ALUMNUS_DATA_DIR") {
-        Some(path) => PathBuf::from(path),
-        None => ProjectDirs::from("", "Alumnus", "Alumnus")
-            .ok_or("The local user data directory is unavailable")?
-            .data_local_dir()
-            .to_owned(),
-    };
-    let device = device_data::DeviceData::open(root)?;
+    let app = AppProfile::current()?;
+    if app == AppProfile::Dev {
+        let server = std::env::var_os("ALUMNUS_DEV_SYNC_SERVER")
+            .unwrap_or_else(|| "https://localhost:8443".into());
+        SyncApi::restrict_to_server(server.to_str().ok_or("Invalid ALUMNUS_DEV_SYNC_SERVER")?)
+            .map_err(|_| "ALUMNUS_DEV_SYNC_SERVER must be a valid HTTPS sync server URL")?;
+    }
+    let root = app.root(std::env::var_os("ALUMNUS_DATA_DIR").map(PathBuf::from))?;
+    let device = device_data::DeviceData::open(root, app)?;
     let data_dir = device.directory.clone();
     if let Some(profile) = device.profile {
         credentials::set_device_profile(profile);
@@ -132,6 +135,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     gpui::Application::with_platform(platform)
         .with_assets(gpui_kit_assets::AllAssets)
         .run(move |cx| {
+            cx.set_global(app);
             cx.set_global(reset_on_exit);
             gpui_component::init(cx);
             ui::init(cx);
@@ -142,7 +146,13 @@ fn run() -> Result<(), Box<dyn Error>> {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(620.), px(480.))),
                 #[cfg(target_os = "linux")]
-                app_id: Some("alumnus".into()),
+                app_id: Some(
+                    match app {
+                        AppProfile::Dev => "alumnus-dev",
+                        AppProfile::Release => "alumnus",
+                    }
+                    .into(),
+                ),
                 #[cfg(target_os = "linux")]
                 icon: linux_window_icon(),
                 ..TitleBar::window_options()
@@ -155,8 +165,12 @@ fn run() -> Result<(), Box<dyn Error>> {
                 }),
                 ..options
             };
-            let opened = cx.open_window(options, |window, cx| {
-                window.set_window_title(&messages.format(&tr!("app_name")));
+            let opened = cx.open_window(options, move |window, cx| {
+                let title = match app {
+                    AppProfile::Dev => tr!("app_name_dev"),
+                    AppProfile::Release => tr!("app_name"),
+                };
+                window.set_window_title(&messages.format(&title));
                 ui::observe_system_theme(window, cx);
                 let view =
                     cx.new(|cx| hosts::Hosts::new(handle, ssh, data_dir, messages, window, cx));
@@ -164,6 +178,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             });
             cx.on_window_closed(move |cx, _| {
                 if cx.windows().is_empty() {
+                    session_logs::shutdown(cx);
                     // AppKit may terminate the process without returning from Application::run.
                     if let Some(action) = reset.0.take() {
                         stop_background_runtime(&closing_backend);

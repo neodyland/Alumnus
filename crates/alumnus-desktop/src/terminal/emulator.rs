@@ -384,7 +384,7 @@ impl Terminal {
             let _ = terminal.update_in(cx, |terminal, window, cx| {
                 terminal.sync_timer = None;
                 let mut replies = Vec::new();
-                if terminal.receive(&[], &mut replies, window, cx) {
+                if terminal.receive(&[], &mut replies, None, window, cx) {
                     cx.refresh_windows();
                 }
                 if !replies.is_empty() {
@@ -399,6 +399,7 @@ impl Terminal {
         &mut self,
         bytes: &[u8],
         response: &mut Vec<u8>,
+        recording: Option<&mut crate::session_logs::Recording>,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -412,19 +413,22 @@ impl Terminal {
             Instant::now(),
             self.scrollback_limit,
         );
-        self.keyboard
-            .advance(self.codec.decode(bytes), |chunk, reply, control| {
-                self.shell.advance(
-                    &mut self.term,
-                    &mut self.parser,
-                    chunk,
-                    control,
-                    self.scrollback_limit,
-                );
-                if let Some(reply) = reply {
-                    self.replies.send_event(Event::PtyWrite(reply));
-                }
-            });
+        let decoded = self.codec.decode(bytes);
+        if let Some(recording) = recording {
+            recording.output(decoded, cx);
+        }
+        self.keyboard.advance(decoded, |chunk, reply, control| {
+            self.shell.advance(
+                &mut self.term,
+                &mut self.parser,
+                chunk,
+                control,
+                self.scrollback_limit,
+            );
+            if let Some(reply) = reply {
+                self.replies.send_event(Event::PtyWrite(reply));
+            }
+        });
         self.schedule_sync_timeout(window, cx);
         self.update_keypad_tracker();
         if cursor != (self.term.grid().cursor.point, self.term.cursor_style()) {

@@ -187,6 +187,10 @@ impl Hosts {
                           cx: &mut Context<Self>| match action {
             SnippetAction::Copy => {
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(resolved.script));
+                crate::library_usage::record(
+                    vec![library.usage_item(resolved.plan.document.key())],
+                    cx,
+                );
                 hosts.snippets.snippet_copy = Some((
                     library,
                     id,
@@ -194,7 +198,12 @@ impl Hosts {
                 ));
             }
             SnippetAction::Paste(tab) => {
-                hosts.paste_in_snippet_tab(tab, &resolved.script, window, cx)
+                if hosts.paste_in_snippet_tab(tab, &resolved.script, window, cx) {
+                    crate::library_usage::record(
+                        vec![library.usage_item(resolved.plan.document.key())],
+                        cx,
+                    );
+                }
             }
             SnippetAction::Run(tab) => hosts.run_resolved_snippet(resolved, tab, window, cx),
         };
@@ -407,7 +416,7 @@ impl Hosts {
             {
                 self.switch_tab(Some(tab), window, cx);
             }
-            self.run_in_snippet_tab(tab, &resolved.script, resolved.attempt, window, cx);
+            self.run_in_snippet_tab(tab, &resolved.script, Some(resolved), window, cx);
             return;
         }
         let targets = &resolved.plan.hosts;
@@ -431,7 +440,7 @@ impl Hosts {
                 })
                 .map(|tab| tab.id)
             {
-                self.run_in_snippet_tab(tab, &resolved.script, resolved.attempt, window, cx);
+                self.run_in_snippet_tab(tab, &resolved.script, Some(resolved), window, cx);
                 first.get_or_insert(tab);
             } else if let Some(record) = self.saved_host(*host).cloned()
                 && let Some(tab) = self.add_profile_tab(host.library, &record, window, cx)
@@ -463,7 +472,7 @@ impl Hosts {
         script: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let terminal = self.snippet_terminal_for(tab, cx);
         let pasted = terminal.is_some_and(|terminal| {
             terminal.update(cx, |terminal, cx| {
@@ -473,23 +482,28 @@ impl Hosts {
         });
         self.error = (!pasted).then(|| self.text(tr!("snippet_paste_unavailable")));
         cx.notify();
+        pasted
     }
 
     fn run_in_snippet_tab(
         &mut self,
         tab: Uuid,
         script: &str,
-        attempt: Option<RunAttempt>,
+        resolved: Option<&ResolvedSnippet>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let terminal = self.snippet_terminal_for(tab, cx);
         if let Some(terminal) = terminal {
             let active = self.shell.active_tab == Some(tab);
-            let (written, receipt) = attempt
-                .map(|attempt| {
+            let (written, receipt) = resolved
+                .map(|resolved| {
                     let (written, receipt) = oneshot::channel();
-                    (written, (attempt, receipt))
+                    let item = resolved
+                        .plan
+                        .library
+                        .usage_item(resolved.plan.document.key());
+                    (written, (item, resolved.attempt, receipt))
                 })
                 .unzip();
             let sent = terminal.update(cx, |terminal, cx| {
@@ -501,10 +515,12 @@ impl Hosts {
             });
             if !sent {
                 self.error = Some(self.text(tr!("snippet_terminal_busy")));
-            } else if let Some((attempt, receipt)) = receipt {
+            } else if let Some((item, attempt, receipt)) = receipt {
                 cx.spawn(async move |hosts, cx| {
                     if receipt.await.is_ok() {
                         let _ = hosts.update(cx, |hosts, cx| {
+                            crate::library_usage::record(vec![item], cx);
+                            let Some(attempt) = attempt else { return };
                             let clear = crate::appearance::terminal_preferences(cx)
                                 .clear_snippet_inputs_on_success;
                             hosts
@@ -532,7 +548,7 @@ impl Hosts {
             return false;
         };
         if resolved.plan.check(self, cx) {
-            self.run_in_snippet_tab(tab, &resolved.script, resolved.attempt, window, cx);
+            self.run_in_snippet_tab(tab, &resolved.script, Some(&resolved), window, cx);
         }
         true
     }

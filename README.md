@@ -32,6 +32,24 @@ Everything starts local on SQLite and your OS credential store. When you want mu
 
 ---
 
+## Session logs
+
+Open **Session Logs** in the sidebar to search SSH, Mosh, local shell, and serial
+connections by host, user, or protocol. Select a session to see when it started,
+how it ended, and any recorded output. Use the trash icon to delete a finished
+session and its output. Connection details, including hostnames and usernames,
+are stored in the local SQLite database. Logs and their settings never sync.
+
+**Settings → Data → Session Logs** defaults to 30 days. Enter 1–3650 days or
+`0` to disable automatic deletion, then select **Save**. Shortening the period
+removes expired sessions. Retention runs at startup and hourly while open.
+
+**Record terminal output** is off by default. Enable it to save up to 1 MiB of
+text per new session, encrypted using the device keychain. This is a text
+transcript, so full-screen applications and cursor movements can look different.
+Keystrokes are not captured directly, but echoed commands and secrets printed
+by programs can appear in the output.
+
 ## Terminal controls
 
 In **Settings → General → Local Terminal Path**, enter an executable name on your
@@ -106,7 +124,30 @@ cargo run --locked -p alumnus-desktop
 cargo test --locked --workspace
 ```
 
-Both `alumnus` and `alumnus-server` accept `--version`. Set `ALUMNUS_DATA_DIR` to point the desktop app at a different SQLite data directory.
+Both `alumnus` and `alumnus-server` accept `--version`.
+
+### Development profile
+
+The default `cargo run` build starts **Alumnus Dev** with a **DEV** badge.
+Builds with debug assertions enabled use this profile automatically. Release builds
+use the installed app's data by default. To test an optimized build in isolation,
+set `ALUMNUS_PROFILE=dev` for that process. This PowerShell 7 command limits the
+override to a child shell.
+
+```powershell
+pwsh -NoProfile -Command '$env:ALUMNUS_PROFILE="dev"; cargo run --locked --release -p alumnus-desktop'
+```
+
+The development profile uses its own `Alumnus-Dev` data root and a persistent device
+UUID for SQLite, logs, and OS keychain entries. `ALUMNUS_DATA_DIR` overrides the root.
+Even under a shared root, Dev uses `active-dev-profile` to select a directory under
+`device-profiles/<uuid>`. It leaves the release database and `active-device-profile`
+untouched. Existing data from earlier debug builds stays in its original location.
+
+Dev only syncs with `https://localhost:8443` by default. To use another test server,
+set `ALUMNUS_DEV_SYNC_SERVER` to its HTTPS base URL before launch. The port and base
+path must match. Saved connections for other servers remain on disk and are skipped
+at startup. Use a separate test server or account to avoid changing production data.
 
 <details>
 <summary>Linux tarball setup, application launcher, and Debian 12 Mesa note</summary>

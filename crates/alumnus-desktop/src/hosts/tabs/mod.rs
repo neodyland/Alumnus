@@ -11,9 +11,7 @@ use crate::{
     ui::{self, CHROME, MUTED},
 };
 use alumnus_client_core::ssh::Target;
-use alumnus_sync_protocol::{
-    BackspaceMode, Forwarding, GroupSettings, TerminalEncoding, TerminalSettings,
-};
+use alumnus_sync_protocol::{BackspaceMode, Forwarding, GroupSettings, TerminalSettings};
 use gpui::{
     App, Entity, FontWeight, KeyDownEvent, ScrollHandle, Subscription, Window, div, point,
     prelude::*, px,

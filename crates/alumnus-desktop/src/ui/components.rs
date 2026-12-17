@@ -308,7 +308,7 @@ pub fn library_toolbar_split(
         .items_center()
         .flex_shrink_0()
         .gap(px(2.))
-        .child(action)
+        .child(action.min_w(px(108.)))
         .child(
             icon_button(menu_id, IconName::ChevronDown, menu_label)
                 .secondary()
@@ -320,7 +320,7 @@ pub fn library_toolbar_split(
 
 pub fn library_toolbar_action(id: &'static str, name: IconName, label: String) -> Button {
     library_toolbar_button(id)
-        .min_w(px(108.))
+        .min_w_0()
         .accessibility_label(label.clone())
         .child(
             div()

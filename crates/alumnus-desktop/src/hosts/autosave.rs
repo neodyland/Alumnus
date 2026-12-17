@@ -718,6 +718,7 @@ impl Hosts {
 
     fn writes_pending(&self, cx: &Context<Self>) -> bool {
         self.moving_storage
+            || self.library_store.saving_stars
             || self.proxy_saving()
             || self.removing_records
             || self.known_hosts.read(cx).writing()

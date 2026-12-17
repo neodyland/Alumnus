@@ -503,7 +503,7 @@ impl Hosts {
         let Some(session) = self.create_service_session(
             library,
             profile,
-            crate::hosts::tabs::ServiceSession::Forwarding(forwarding),
+            crate::hosts::tabs::ServiceSession::Forwarding(id, forwarding),
             window,
             cx,
         ) else {

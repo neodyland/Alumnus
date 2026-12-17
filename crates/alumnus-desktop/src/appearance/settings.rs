@@ -70,6 +70,7 @@ pub(super) enum Setting {
     Font(FontKind),
     Theme,
     ThemeSync,
+    LibrarySort,
     Motion,
     Terminal,
     TerminalAppearance,
@@ -78,6 +79,7 @@ pub(super) enum Setting {
     LocalTerminalPath,
     TerminalNumber(TerminalNumber),
     PostQuantumKeyExchange,
+    SessionLogs,
     Shortcuts,
 }
 
@@ -96,6 +98,7 @@ pub struct Appearance {
     pub(super) store: Option<Store>,
     pub(super) fonts: Option<[FontSetting; 2]>,
     pub(super) local_shell: Option<super::local_terminal::ShellSetting>,
+    pub(super) log_retention: Option<super::data::Retention>,
     pub(super) terminal_numbers: Option<[NumberSetting; 2]>,
     pub(super) preferences: AppearancePreferences,
     pub(super) pending: bool,
@@ -144,6 +147,7 @@ impl Appearance {
             fonts: None,
             local_shell: None,
             terminal_numbers: None,
+            log_retention: None,
             preferences: AppearancePreferences::default(),
             pending: true,
             error: None,
@@ -185,6 +189,11 @@ impl Appearance {
                     this.store = Some(store);
                     this.local_shell = Some(super::local_terminal::ShellSetting::new(
                         this.preferences.local_terminal_path.as_deref(),
+                        window,
+                        cx,
+                    ));
+                    this.log_retention = Some(super::data::Retention::new(
+                        this.preferences.terminal.session_log_days,
                         window,
                         cx,
                     ));
@@ -237,6 +246,7 @@ impl Appearance {
                 ui::set_theme_preference(self.preferences.interface_theme(), window, cx);
             }
             Setting::Motion => cx.set_reduce_motion(self.preferences.reduce_motion),
+            Setting::LibrarySort => cx.refresh_windows(),
             Setting::LocalTerminalPath => {
                 if self.error == Some(setting)
                     && let Some(shell) = &self.local_shell
@@ -251,7 +261,9 @@ impl Appearance {
             | Setting::KeywordHighlighting
             | Setting::DetectOs
             | Setting::TerminalNumber(_)
+            | Setting::SessionLogs
             | Setting::PostQuantumKeyExchange => {
+                crate::session_logs::set_retention(self.preferences.terminal.session_log_days, cx);
                 cx.set_global(ActiveTerminalPreferences(self.preferences.terminal));
                 cx.refresh_windows();
             }

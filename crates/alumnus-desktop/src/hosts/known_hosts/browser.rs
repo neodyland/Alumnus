@@ -1,7 +1,12 @@
 use super::*;
 use crate::hosts::Workspace;
+use crate::{
+    appearance::Appearance,
+    library_usage::{Item, Page, Sort},
+};
 
 pub(in crate::hosts) struct KnownHosts {
+    appearance: gpui::Entity<crate::appearance::Appearance>,
     pub(super) owner: gpui::WeakEntity<Hosts>,
     pub(super) runtime: tokio::runtime::Handle,
     pub(super) messages: Rc<NativeI18n>,
@@ -9,7 +14,7 @@ pub(in crate::hosts) struct KnownHosts {
     pub(super) store: Option<alumnus_client_core::store::Store>,
     pub(super) scroll: gpui::ScrollHandle,
     pub(super) preview_scroll: gpui::UniformListScrollHandle,
-    pub(super) entries: Vec<KnownHost>,
+    pub(super) entries: Vec<(KnownHost, Item)>,
     pub(super) selected: Option<(String, u16)>,
     pub(super) preview: Option<Arc<ImportPreview>>,
     pub(super) removing: Option<KnownHost>,
@@ -26,11 +31,13 @@ pub(super) struct Notice {
 impl KnownHosts {
     pub(in crate::hosts) fn new(
         owner: gpui::WeakEntity<Hosts>,
+        appearance: gpui::Entity<crate::appearance::Appearance>,
         runtime: tokio::runtime::Handle,
         messages: Rc<NativeI18n>,
         focus: gpui::FocusHandle,
     ) -> Self {
         Self {
+            appearance,
             owner,
             runtime,
             messages,
@@ -80,6 +87,12 @@ impl KnownHosts {
 impl Render for KnownHosts {
     fn render(&mut self, _: &mut gpui::Window, cx: &mut Context<Self>) -> impl IntoElement {
         let state = &*self;
+        let mut entries: Vec<_> = self.entries.iter().collect();
+        Sort::new(&self.appearance, Page::KnownHosts, cx).by(
+            &mut entries,
+            |(entry, _)| (entry.host.to_lowercase(), entry.port),
+            |(_, item)| item.clone(),
+        );
         div()
             .flex()
             .flex_col()
@@ -87,17 +100,24 @@ impl Render for KnownHosts {
             .min_w_0()
             .flex_1()
             .child(
-                ui::library_toolbar().child(
-                    ui::library_toolbar_action(
-                        "import-known-hosts",
-                        IconName::FolderInput,
-                        self.text(tr!("known_hosts_import")),
+                ui::library_toolbar()
+                    .child(
+                        ui::library_toolbar_action(
+                            "import-known-hosts",
+                            IconName::FolderInput,
+                            self.text(tr!("known_hosts_import")),
+                        )
+                        .disabled(self.store.is_none() || state.action_pending())
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.choose_known_hosts_file(window, cx);
+                        })),
                     )
-                    .disabled(self.store.is_none() || state.action_pending())
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.choose_known_hosts_file(window, cx);
-                    })),
-                ),
+                    .child(div().flex_1())
+                    .child(Appearance::sort_button(
+                        &self.appearance,
+                        Page::KnownHosts,
+                        cx,
+                    )),
             )
             .child(
                 ui::vertical_scroll(div().id("known-hosts-list"), &state.scroll)
@@ -141,10 +161,9 @@ impl Render for KnownHosts {
                     )
                     .child(
                         ui::record_rows(false).children(
-                            state
-                                .entries
-                                .iter()
-                                .map(|entry| self.known_host_card(entry, cx)),
+                            entries
+                                .into_iter()
+                                .map(|(entry, _)| self.known_host_card(entry, cx)),
                         ),
                     ),
             )

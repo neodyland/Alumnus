@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{sync::OnceLock, time::Duration};
 
 use alumnus_sync_protocol::{
     ApiError, Change, Changes, CreateVault, ErrorCode, InterfaceThemeExchange,
@@ -79,6 +79,8 @@ impl Error {
     }
 }
 
+static RESTRICTED_SERVER: OnceLock<Url> = OnceLock::new();
+
 #[derive(Clone)]
 pub struct SyncApi {
     http: Client,
@@ -89,6 +91,18 @@ pub struct SyncApi {
 }
 
 impl SyncApi {
+    /// Pin the process to one sync server before restoring accounts or starting workers.
+    pub fn restrict_to_server(server: &str) -> Result<(), Error> {
+        let base = Self::parse_server(server)?;
+        RESTRICTED_SERVER
+            .set(base)
+            .map_err(|_| Error::InvalidServer)
+    }
+
+    pub fn restricted_server() -> Option<&'static Url> {
+        RESTRICTED_SERVER.get()
+    }
+
     pub fn new(server: &str) -> Result<Self, Error> {
         Self::with_builder(server, Client::builder().tls_backend_native())
     }
@@ -104,7 +118,7 @@ impl SyncApi {
         )
     }
 
-    fn with_builder(server: &str, builder: reqwest::ClientBuilder) -> Result<Self, Error> {
+    fn parse_server(server: &str) -> Result<Url, Error> {
         let mut base = Url::parse(server).map_err(|_| Error::InvalidServer)?;
         if !https::valid_url(&base) || base.query().is_some() {
             return Err(Error::InvalidServer);
@@ -113,6 +127,14 @@ impl SyncApi {
             base.path_segments_mut()
                 .map_err(|_| Error::InvalidServer)?
                 .push("");
+        }
+        Ok(base)
+    }
+
+    fn with_builder(server: &str, builder: reqwest::ClientBuilder) -> Result<Self, Error> {
+        let base = Self::parse_server(server)?;
+        if Self::restricted_server().is_some_and(|url| url != &base) {
+            return Err(Error::InvalidServer);
         }
         let http = https::restrict(builder)
             .connect_timeout(Duration::from_secs(10))

@@ -14,6 +14,7 @@ use gpui_kit_assets::IconName;
 use tokio::sync::Mutex;
 
 use super::*;
+use crate::library_usage::Item;
 use crate::ui::storage_select::{StorageChoice, StorageOptions};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -21,6 +22,15 @@ pub(crate) enum PrivateLocation {
     #[default]
     Local,
     Personal(Uuid),
+}
+
+impl PrivateLocation {
+    fn connection(self) -> Option<Uuid> {
+        match self {
+            Self::Local => None,
+            Self::Personal(id) => Some(id),
+        }
+    }
 }
 
 pub(crate) struct PersonalVaultUnlocked;
@@ -46,6 +56,12 @@ pub(super) struct StoredIdentity {
     pub location: PrivateLocation,
     pub document: Document,
     pub identity: Identity,
+}
+
+impl StoredIdentity {
+    pub(super) fn usage_item(&self) -> Item {
+        Item::Identity(self.location.connection(), self.document.key().id)
+    }
 }
 
 #[derive(Clone)]
@@ -323,6 +339,22 @@ impl Keychain {
                 })
                 .collect(),
         }
+    }
+
+    pub(crate) fn key_usage(&self, id: Uuid) -> Item {
+        Item::Key(self.key_location(id).connection(), id)
+    }
+
+    pub(super) fn key_usage_lookup(&self) -> impl Fn(Uuid) -> Item + '_ {
+        let connections = std::cell::LazyCell::new(|| {
+            self.private
+                .keys
+                .iter()
+                .rev()
+                .map(|(location, document)| (document.key().id, location.connection()))
+                .collect::<HashMap<_, _>>()
+        });
+        move |id| Item::Key(connections.get(&id).copied().flatten(), id)
     }
 
     pub(super) fn key_location(&self, id: Uuid) -> PrivateLocation {

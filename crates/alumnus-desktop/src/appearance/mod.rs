@@ -30,6 +30,7 @@ mod color_picker;
 mod data;
 mod highlighting;
 mod interface_theme;
+mod library_sort;
 mod local_terminal;
 mod os_detection;
 mod shortcuts;

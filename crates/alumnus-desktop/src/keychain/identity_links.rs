@@ -224,6 +224,24 @@ impl Keychain {
         self.linked_identities(association).nth(1).is_some()
     }
 
+    pub(crate) fn identity_usage(
+        &self,
+        cloud: Option<Uuid>,
+        id: Uuid,
+    ) -> Option<crate::library_usage::Item> {
+        self.identities_in_scope(cloud)
+            .find(|record| record.document.key().id == id)
+            .map(|record| record.usage_item())
+    }
+
+    pub(crate) fn linked_identity_usage(
+        &self,
+        association: &str,
+    ) -> Option<crate::library_usage::Item> {
+        self.linked_identity(association)
+            .map(|(record, _)| record.usage_item())
+    }
+
     pub(crate) fn identity_in_scope(&self, cloud: Option<Uuid>, id: Uuid) -> Option<&Identity> {
         self.identities_in_scope(cloud)
             .find(|record| record.document.key().id == id)

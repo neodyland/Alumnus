@@ -12,6 +12,7 @@ pub struct Hosts {
     pub(super) appearance: Entity<Appearance>,
     pub(super) keychain: Entity<Keychain>,
     pub(super) logs: Entity<Logs>,
+    pub(super) session_logs: Entity<crate::session_logs::SessionLogs>,
     pub(super) _storage_updates: [Subscription; 5],
     pub(super) key_export: Option<key_export::ExportPanel>,
     pub(super) key_export_motion: PanelMotion,
@@ -64,6 +65,7 @@ pub(super) enum Workspace {
     Keychain,
     KnownHosts,
     Logs,
+    SessionLogs,
     Snippets,
     ImportExport,
     Sftp,
@@ -71,7 +73,7 @@ pub(super) enum Workspace {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-pub(super) enum Library {
+pub(crate) enum Library {
     Local,
     Cloud(Uuid),
     Team(Uuid, Uuid),
@@ -85,7 +87,7 @@ impl Library {
         }
     }
 
-    pub(super) fn connection(self) -> Option<Uuid> {
+    pub(crate) fn connection(self) -> Option<Uuid> {
         match self {
             Self::Local => None,
             Self::Cloud(connection) | Self::Team(connection, _) => Some(connection),
@@ -132,13 +134,18 @@ impl Hosts {
         let settings_owner = cx.weak_entity();
         let appearance =
             cx.new(|cx| Appearance::new(runtime.clone(), Rc::clone(&messages), settings_owner, cx));
-        let keychain = cx.new(|_| Keychain::new(runtime.clone(), Rc::clone(&messages)));
+        let keychain =
+            cx.new(|_| Keychain::new(runtime.clone(), Rc::clone(&messages), appearance.clone()));
+        let session_logs = cx.new(|cx| {
+            crate::session_logs::SessionLogs::new(runtime.clone(), Rc::clone(&messages), window, cx)
+        });
         let logs =
             cx.new(|cx| Logs::new(&data_dir, runtime.clone(), Rc::clone(&messages), window, cx));
         let known_hosts_owner = cx.weak_entity();
         let known_hosts = cx.new(|_| {
             known_hosts::KnownHosts::new(
                 known_hosts_owner,
+                appearance.clone(),
                 runtime.clone(),
                 messages.clone(),
                 focus.clone(),
@@ -220,10 +227,19 @@ impl Hosts {
         let load = runtime.spawn(async move {
             let store = Store::open(&database).await?;
             alumnus_client_core::credentials::use_local_secrets(&store);
-            let records = store.local_documents().await?;
+            let library = library::LibraryStore {
+                local: store.local_documents().await?,
+                stars: store.host_stars().await?,
+                database: Some(store.clone()),
+                saving_stars: false,
+            };
             let settings = store.cloud_preferences().await?;
             let history = store.shell_history().await?;
-            Ok::<_, StoreError>((store, records, settings, history))
+            let usage = store.library_usage().await.unwrap_or_else(|error| {
+                tracing::warn!(%error, "Could not load library usage");
+                Default::default()
+            });
+            Ok::<_, StoreError>((store, library, settings, history, usage))
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = load.await;
@@ -233,24 +249,23 @@ impl Hosts {
                     .as_ref()
                     .ok()
                     .and_then(|result| result.as_ref().ok())
-                    .map(|(store, _, _, _)| store.clone());
+                    .map(|(store, ..)| store.clone());
                 this.keychain
                     .update(cx, |keychain, cx| keychain.load(store.clone(), cx));
                 this.appearance
                     .update(cx, |appearance, cx| appearance.load(store, window, cx));
                 match result {
-                    Ok(Ok((store, records, settings, history))) => {
+                    Ok(Ok((store, library, settings, history, usage))) => {
+                        crate::library_usage::initialize(usage, cx);
                         tracing::info!("Local storage opened");
+                        crate::session_logs::initialize(store.clone(), &this.runtime, cx);
                         this.known_hosts.update(cx, |known_hosts, cx| {
                             known_hosts.set_store(store.clone(), cx)
                         });
                         this.snippets.history.update(cx, |view, cx| {
                             view.load(store.clone(), history, &this.runtime, cx);
                         });
-                        this.library_store = library::LibraryStore {
-                            database: Some(store),
-                            local: records,
-                        };
+                        this.library_store = library;
                         if this.shell.active_tab.is_none()
                             && this.shell.workspace == Workspace::Hosts
                             && !this
@@ -312,6 +327,7 @@ impl Hosts {
             appearance,
             keychain,
             logs,
+            session_logs,
             _storage_updates: [
                 keychain_update,
                 appearance_update,

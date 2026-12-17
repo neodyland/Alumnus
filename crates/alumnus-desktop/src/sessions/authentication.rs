@@ -244,7 +244,7 @@ impl Session {
                             let target = self.active_target();
                             (credentials::profile_id(scope, *profile, target), id)
                         });
-                    self.open_saved_key(id, None, None, window, cx);
+                    self.open_saved_key(id, None, None, None, window, cx);
                     return;
                 }
                 Some(KeyChoice::File(path)) => Authentication::PrivateKey {
@@ -278,12 +278,14 @@ impl Session {
     fn open_saved_key(
         &mut self,
         id: Uuid,
+        identity: Option<crate::library_usage::Item>,
         host_fingerprint: Option<String>,
         fallback_password: Option<Zeroizing<String>>,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
         let vault = self.keychain.read(cx).key_sources();
+        let key = self.keychain.read(cx).key_usage(id);
         let read = self.runtime.spawn(async move { vault.material(id).await });
         let owner = security_key_window(window);
         self.notice = None;
@@ -295,6 +297,7 @@ impl Session {
                     && let Some(auth) =
                         stored_key(entry, material, host_fingerprint, fallback_password, owner)
                 {
+                    this.usage.trying(identity, Some(key));
                     this.send_authentication(auth, cx);
                 } else {
                     this.pending_key = None;
@@ -379,6 +382,9 @@ impl Session {
                 }
                 .and_then(|value| host_credentials_for_login(value, &username));
                 let from_host = host.is_some();
+                let identity = configured
+                    .identity
+                    .filter(|_| !from_host || configured.inherited.is_none());
                 let credentials = host.or_else(|| configured.inherited.map(|value| (value, true)));
                 if let Some((credentials, password_matches)) = credentials {
                     let pin = (from_host && credentials.host_fingerprint.is_none())
@@ -398,7 +404,7 @@ impl Session {
                                 owner,
                             )
                         {
-                            return Ok(Some((auth, pin)));
+                            return Ok(Some((auth, pin, identity, Some(id))));
                         }
                         key_failed = true;
                     }
@@ -409,6 +415,8 @@ impl Session {
                                 host_fingerprint: fingerprint,
                             },
                             pin,
+                            identity,
+                            None,
                         )));
                     }
                     if key_failed && remembered.is_none() {
@@ -431,6 +439,8 @@ impl Session {
                         host_fingerprint: None,
                     },
                     None,
+                    None,
+                    None,
                 )
             }))
         });
@@ -439,9 +449,13 @@ impl Session {
             let _ = this.update_in(cx, |this, window, cx| {
                 this.auth_work = None;
                 match result {
-                    Ok(Some((method, pin))) => {
+                    Ok(Some((method, pin, identity, key))) => {
                         if !matches!(this.mode, SessionMode::Probe { .. }) {
                             this.pin_after_connect = pin;
+                            this.usage.trying(
+                                identity,
+                                key.map(|id| this.keychain.read(cx).key_usage(id)),
+                            );
                         }
                         this.send_authentication(method, cx);
                     }
@@ -502,14 +516,23 @@ impl Session {
             cx.notify();
             return;
         };
+        let identity = keychain.identity_usage(self.cloud_connection, id);
         let password = credentials
             .password
             .filter(|_| choice.methods.contains(&MethodKind::Password));
         if choice.methods.contains(&MethodKind::PublicKey)
             && let Some(key_id) = credentials.key
         {
-            self.open_saved_key(key_id, credentials.host_fingerprint, password, window, cx);
+            self.open_saved_key(
+                key_id,
+                identity,
+                credentials.host_fingerprint,
+                password,
+                window,
+                cx,
+            );
         } else if let Some(password) = password {
+            self.usage.trying(identity, None);
             self.send_authentication(
                 Authentication::Password {
                     password,
@@ -579,6 +602,7 @@ impl Session {
         verified: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        self.record_connection(cx);
         if let Some(team) = self.team_credentials.get_mut(&self.active_hop) {
             team.authentication = None;
         }

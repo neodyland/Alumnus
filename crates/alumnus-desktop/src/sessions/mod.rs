@@ -8,6 +8,7 @@ mod reconnect;
 mod startup_snippet;
 mod status;
 mod team_credentials;
+mod usage;
 mod view;
 
 use connection::{

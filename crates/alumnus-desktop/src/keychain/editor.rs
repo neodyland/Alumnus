@@ -5,6 +5,7 @@ pub(crate) struct ExportKeyRequested(pub KeyEntry, pub String, pub Option<Uuid>)
 impl gpui::EventEmitter<ExportKeyRequested> for Keychain {}
 
 pub struct Keychain {
+    pub(super) appearance: Entity<crate::appearance::Appearance>,
     pub(super) library_scroll: gpui::ScrollHandle,
     pub(super) details_scroll: gpui::ScrollHandle,
     pub(super) runtime: Handle,
@@ -185,8 +186,13 @@ impl Keychain {
         .detach();
     }
 
-    pub fn new(runtime: Handle, messages: Rc<NativeI18n>) -> Self {
+    pub fn new(
+        runtime: Handle,
+        messages: Rc<NativeI18n>,
+        appearance: Entity<crate::appearance::Appearance>,
+    ) -> Self {
         Self {
+            appearance,
             library_scroll: gpui::ScrollHandle::new(),
             details_scroll: gpui::ScrollHandle::new(),
             runtime,

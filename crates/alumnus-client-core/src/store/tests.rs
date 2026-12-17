@@ -44,6 +44,134 @@ async fn store() -> Store {
 }
 
 #[tokio::test]
+async fn host_stars_are_scoped_to_the_device_connection_and_vault() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("stars.sqlite3");
+    let store = Store::open(&path).await.unwrap();
+    let connection = store
+        .save_cloud_connection(CloudSettings {
+            server: "https://example.test".into(),
+            identity: None,
+            display_name: None,
+            account: Some(crate::Account {
+                issuer: "password".into(),
+                subject: "alice".into(),
+            }),
+            teams: Vec::new(),
+        })
+        .await
+        .unwrap()
+        .id;
+    let local = HostStar {
+        connection: None,
+        team: None,
+        host: Uuid::new_v4(),
+    };
+    let personal = HostStar {
+        connection: Some(connection),
+        ..local
+    };
+    let team = HostStar {
+        team: Some(Uuid::new_v4()),
+        ..personal
+    };
+    store
+        .update_host_stars(&[(local, true), (personal, true), (team, true)])
+        .await
+        .unwrap();
+    store.pool.close().await;
+    let store = Store::open(&path).await.unwrap();
+    assert_eq!(
+        store.host_stars().await.unwrap(),
+        [local, personal, team].into()
+    );
+    store
+        .update_host_stars(&[(personal, false), (team, true)])
+        .await
+        .unwrap();
+    assert_eq!(store.host_stars().await.unwrap(), [local, team].into());
+    store
+        .remove_cloud_connection_with_secrets(connection, Arc::new(TestSecrets::default()))
+        .await
+        .unwrap();
+    assert!(matches!(
+        store
+            .update_host_stars(&[(local, false), (team, true)])
+            .await,
+        Err(StoreError::MissingCloud)
+    ));
+    assert_eq!(store.host_stars().await.unwrap(), [local].into());
+}
+
+#[tokio::test]
+async fn last_usage_is_local_scoped_and_does_not_regress_on_a_late_write() {
+    use library_usage::Item;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("usage.sqlite3");
+    let store = Store::open(&path).await.unwrap();
+    let connection = store
+        .save_cloud_connection(CloudSettings {
+            server: "https://example.test".into(),
+            identity: None,
+            display_name: None,
+            account: Some(crate::Account {
+                issuer: "password".into(),
+                subject: "alice".into(),
+            }),
+            teams: Vec::new(),
+        })
+        .await
+        .unwrap()
+        .id;
+    let key = EntityKey {
+        id: Uuid::new_v4(),
+        kind: EntityKind::Profile,
+    };
+    let local = Item::Record {
+        connection: None,
+        team: None,
+        key,
+    };
+    let team = Item::Record {
+        connection: Some(connection),
+        team: Some(Uuid::new_v4()),
+        key,
+    };
+    let endpoint = Item::known_host("TEST.example", 2222);
+    store
+        .record_library_usage(&[team.clone(), endpoint.clone()], 15)
+        .await
+        .unwrap();
+    store
+        .record_library_usage(std::slice::from_ref(&local), 20)
+        .await
+        .unwrap();
+    store
+        .record_library_usage(std::slice::from_ref(&local), 10)
+        .await
+        .unwrap();
+    store.pool.close().await;
+    let store = Store::open(&path).await.unwrap();
+    let history = store.library_usage().await.unwrap();
+    assert_eq!(history[&local], 20);
+    assert_eq!(history[&team], 15);
+    assert_eq!(history[&Item::known_host("test.example", 2222)], 15);
+    assert!(!history.contains_key(&Item::known_host("test.example", 22)));
+    store
+        .remove_cloud_connection_with_secrets(connection, Arc::new(TestSecrets::default()))
+        .await
+        .unwrap();
+    assert!(matches!(
+        store.record_library_usage(&[team], 30).await,
+        Err(StoreError::MissingCloud)
+    ));
+    assert_eq!(
+        store.library_usage().await.unwrap(),
+        [(local, 20), (endpoint, 15)].into()
+    );
+}
+
+#[tokio::test]
 async fn cache_reset_archives_only_the_selected_connection() {
     let store = store().await;
     let connection = store
@@ -387,6 +515,8 @@ async fn appearance_and_terminal_settings_survive_reopening() {
         autoreconnect: false,
         copy_on_selection: true,
         allow_osc52_copy: true,
+        record_session_output: true,
+        session_log_days: 0,
         bell_sound: true,
         bright_bold: false,
         clear_snippet_inputs_on_success: false,
@@ -423,6 +553,14 @@ async fn appearance_and_terminal_settings_survive_reopening() {
     };
     store
         .set_appearance(&AppearancePreferences {
+            library_sort: [
+                (library_usage::Page::Hosts, library_usage::Order::Newest),
+                (
+                    library_usage::Page::KnownHosts,
+                    library_usage::Order::Descending,
+                ),
+            ]
+            .into(),
             terminal,
             interface_font: Some("Inter".into()),
             terminal_font: Some("DejaVu Sans Mono".into()),
@@ -444,6 +582,14 @@ async fn appearance_and_terminal_settings_survive_reopening() {
         .await
         .unwrap();
     assert_eq!(saved.interface_font.as_deref(), Some("Inter"));
+    assert_eq!(
+        saved.library_sort[&library_usage::Page::Hosts],
+        library_usage::Order::Newest
+    );
+    assert_eq!(
+        saved.library_sort[&library_usage::Page::KnownHosts],
+        library_usage::Order::Descending
+    );
     assert_eq!(saved.terminal_font.as_deref(), Some("DejaVu Sans Mono"));
     assert!(saved.reduce_motion);
     assert_eq!(saved.theme, InterfaceTheme::Light);
@@ -481,6 +627,8 @@ fn older_terminal_preferences_gain_defaults_for_new_settings() {
     let saved: TerminalPreferences =
         serde_json::from_value(serde_json::json!({"autoreconnect": false})).unwrap();
     assert!(saved.clear_snippet_inputs_on_success);
+    assert!(!saved.record_session_output);
+    assert_eq!(saved.session_log_days, 30);
     assert_eq!(saved.colorterm, crate::ssh::ColorTerm::Disabled);
 }
 

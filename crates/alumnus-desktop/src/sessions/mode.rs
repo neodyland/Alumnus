@@ -12,7 +12,7 @@ use crate::terminal::Terminal;
 pub(super) enum SessionMode {
     Shell(Box<ShellSession>),
     Sftp(Option<(Arc<ssh::sftp::Remote>, String)>),
-    Forwarding(Forwarding),
+    Forwarding(uuid::Uuid, Forwarding),
     KeyExport {
         config: ssh::key_export::KeyExport,
         phase: ExportPhase,
@@ -66,8 +66,8 @@ impl Session {
         self.mode = SessionMode::Sftp(None);
     }
 
-    pub(crate) fn use_forwarding(&mut self, forwarding: Forwarding) {
-        self.mode = SessionMode::Forwarding(forwarding);
+    pub(crate) fn use_forwarding(&mut self, id: uuid::Uuid, forwarding: Forwarding) {
+        self.mode = SessionMode::Forwarding(id, forwarding);
     }
 
     pub(crate) fn use_key_export(&mut self, export: ssh::key_export::KeyExport) {
@@ -152,11 +152,11 @@ impl Session {
     }
 
     pub(crate) fn forwarding_active(&self) -> bool {
-        matches!(self.mode, SessionMode::Forwarding(_)) && matches!(self.phase, Phase::Connected)
+        matches!(self.mode, SessionMode::Forwarding(..)) && matches!(self.phase, Phase::Connected)
     }
 
     pub(crate) fn forwarding_closed(&self) -> bool {
-        matches!(self.mode, SessionMode::Forwarding(_)) && matches!(self.phase, Phase::Closed(_))
+        matches!(self.mode, SessionMode::Forwarding(..)) && matches!(self.phase, Phase::Closed(_))
     }
 
     pub(crate) fn sftp_remote(&self) -> Option<&(Arc<ssh::sftp::Remote>, String)> {

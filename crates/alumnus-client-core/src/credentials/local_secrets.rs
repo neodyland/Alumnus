@@ -31,6 +31,13 @@ pub(super) fn installed() -> keyring::Result<&'static LocalSecrets> {
         .ok_or_else(|| keyring::Error::NoStorageAccess("Local storage is not open yet".into()))
 }
 
+pub(crate) fn session_output_key(create: bool) -> keyring::Result<crypto::Key> {
+    let key = installed()?
+        .cipher(create)?
+        .ok_or(keyring::Error::NoEntry)?;
+    crypto::derive(&*key, b"alumnus session output v1", &[]).map_err(|_| failure("derive"))
+}
+
 /// Secrets sealed in the local database. The OS keychain holds only the master key, which is
 /// read at most once per process, and the legacy per-secret items that reads migrate lazily.
 ///

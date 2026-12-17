@@ -18,6 +18,7 @@ pub(crate) struct StartupSnippet {
 }
 
 struct Request {
+    id: Uuid,
     label: String,
     script: String,
     approval: Approval,
@@ -172,6 +173,7 @@ impl Session {
         };
         let approval = Approval::new(scope, *profile, &self.target, host_fingerprint, id, &script);
         let request = Request {
+            id,
             approval: approval.clone(),
             label,
             script,
@@ -189,7 +191,7 @@ impl Session {
                     return;
                 }
                 if approved {
-                    this.run_startup(&request.script, cx);
+                    this.run_startup(&request, cx);
                 } else {
                     shell.startup.request = Some(request);
                 }
@@ -231,7 +233,7 @@ impl Session {
                 if saved {
                     if let Some(request) = shell.startup.request.take() {
                         this.notice = None;
-                        this.run_startup(&request.script, cx);
+                        this.run_startup(&request, cx);
                         if this.active {
                             this.focus_current(window, cx);
                         }
@@ -248,11 +250,15 @@ impl Session {
         cx.notify();
     }
 
-    fn run_startup(&mut self, script: &str, cx: &mut Context<Self>) {
+    fn run_startup(&mut self, request: &Request, cx: &mut Context<Self>) {
         let sent = self.snippet_terminal().is_some_and(|terminal| {
-            terminal.update(cx, |terminal, cx| terminal.run_startup_snippet(script, cx))
+            terminal.update(cx, |terminal, cx| {
+                terminal.run_startup_snippet(&request.script, cx)
+            })
         });
-        if !sent {
+        if sent {
+            self.record_startup(request.id, cx);
+        } else {
             self.notice = Some(self.text(tr!("startup_snippet_not_run")));
         }
     }

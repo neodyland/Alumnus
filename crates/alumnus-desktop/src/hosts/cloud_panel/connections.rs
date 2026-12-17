@@ -224,7 +224,7 @@ impl Hosts {
         cx: &mut Context<Self>,
     ) {
         self.cloud.vault_controls.prepare(window, cx);
-        if self.cloud.server_input.is_some() {
+        if SyncApi::restricted_server().is_some() || self.cloud.server_input.is_some() {
             return;
         }
         let server = self
@@ -279,7 +279,6 @@ impl Hosts {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.cloud.default_connection = preferences.default_connection;
         let Some(store) = self.library_store.database.clone() else {
             return;
         };
@@ -295,6 +294,9 @@ impl Hosts {
             let connection = CloudAccount::new(connection, replica, authorization);
             self.cloud.connections.push(connection);
         }
+        self.cloud.default_connection = preferences
+            .default_connection
+            .filter(|id| self.cloud.connection(*id).is_some());
         let selected = self
             .cloud
             .connections
@@ -419,6 +421,10 @@ impl Hosts {
                         this.update_personal_credentials(cx);
                         this.discard_cloud_snippet_state(id, cx);
                         this.discard_cloud_key_export(id, cx);
+                        crate::library_usage::forget_connection(id, cx);
+                        this.library_store
+                            .stars
+                            .retain(|star| star.connection != Some(id));
                         this.shell
                             .recent_hosts
                             .retain(|host| host.library.connection() != Some(id));

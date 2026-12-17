@@ -334,6 +334,8 @@ impl SerialSetup {
         self.error = None;
         cx.notify();
         let label = port.to_string_lossy().into_owned();
+        let label_for_failure = self.text(tr!("session_log_failed"));
+        let mut recording = crate::session_logs::Recording::start("Serial", label.clone(), cx);
         let charset = self.charset.selected.unwrap_or_default();
         let options = Options {
             baud_rate: baud,
@@ -350,6 +352,7 @@ impl SerialSetup {
             let port = match result {
                 Ok(port) => port,
                 Err(reason) => {
+                    recording.finish(Some(label_for_failure));
                     let _ = this.update_in(cx, |this, _, cx| {
                         this.opening = false;
                         this.error = Some(this.text(tr!(
@@ -374,7 +377,8 @@ impl SerialSetup {
             }
             let _ = this.update_in(cx, |this, window, cx| {
                 let _ = this.owner.update(cx, |owner, cx| {
-                    owner.finish_serial_open(this.id, &label, port, charset, window, cx);
+                    let source = crate::terminal::local::Source::Serial(port, charset, recording);
+                    owner.finish_serial_open(this.id, &label, source, window, cx);
                 });
             });
         })

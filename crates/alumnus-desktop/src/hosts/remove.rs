@@ -135,6 +135,7 @@ type RemovalFinished =
 impl Hosts {
     fn can_remove(&self, library: Library, replica: Option<&Arc<Replica>>) -> bool {
         !self.pending
+            && !self.library_store.saving_stars
             && !self.proxy_saving()
             && !self.autosave.busy()
             && !self.credential_writes.busy()
@@ -327,6 +328,15 @@ impl Hosts {
                             ReplicaView::cloud(documents, issues)
                         };
                         hosts.publish_library(library, view);
+                        let stars = removed
+                            .iter()
+                            .filter(|key| {
+                                key.kind == EntityKind::Profile
+                                    && hosts.library_store.is_starred(library, key.id)
+                            })
+                            .map(|key| (library.host_star(key.id), false))
+                            .collect();
+                        hosts.save_stars(stars, cx);
                         hosts.shell.recent_hosts.retain(|host| {
                             host.library != library
                                 || !removed.contains(&EntityKey {

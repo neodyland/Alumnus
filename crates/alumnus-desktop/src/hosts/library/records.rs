@@ -1,3 +1,7 @@
+use crate::{
+    appearance::Appearance,
+    library_usage::{Page, Sort},
+};
 use gpui::{Anchor, App, Div, FontWeight, Pixels, SharedString, Window, div, prelude::*, px};
 use gpui_component::{
     Disableable as _, Side,
@@ -69,10 +73,16 @@ impl Hosts {
                     )
             })
             .collect();
-        profiles.sort_by_cached_key(|(_, record)| match record {
-            Document::Profile { name, .. } | Document::Group { name, .. } => name.to_lowercase(),
-            _ => String::new(),
-        });
+        Sort::new(&self.appearance, Page::Hosts, cx).by(
+            &mut profiles,
+            |(_, record)| match record {
+                Document::Profile { name, .. } | Document::Group { name, .. } => {
+                    name.to_lowercase()
+                }
+                _ => String::new(),
+            },
+            |(library, record)| library.usage_item(record.key()),
+        );
         profiles
     }
 
@@ -299,6 +309,7 @@ impl Hosts {
                                     ready,
                                     cx,
                                 ))
+                                .child(Appearance::sort_button(&self.appearance, Page::Hosts, cx))
                                 .child(self.vault_filter_menu(ready, cx)),
                         ),
                 )
@@ -361,6 +372,7 @@ impl Hosts {
     pub(super) fn connections(&self, narrow: bool, cx: &Context<Self>) -> impl IntoElement {
         let inset = ui::record_list_inset(narrow);
         let profiles = self.matching_profiles(cx);
+        let starred = self.library_store.starred_profiles(self.scope, &profiles);
         let query = self.search.read(cx).value();
         let needle = query.trim().to_lowercase();
         let mut groups: Vec<_> = self
@@ -381,7 +393,13 @@ impl Hosts {
                 _ => None,
             })
             .collect();
-        groups.sort_by_cached_key(|(_, _, name)| name.to_lowercase());
+        Sort::new(&self.appearance, Page::Hosts, cx)
+            .with_members(self.filtered_documents())
+            .by(
+                &mut groups,
+                |(_, _, name)| name.to_lowercase(),
+                |(library, record, _)| library.usage_item(record.key()),
+            );
         let title = match self.scope {
             Scope::Group(library, id) => self
                 .groups(library)
@@ -407,6 +425,18 @@ impl Hosts {
         {
             self.empty_library(cx).into_any_element()
         } else {
+            let heading = |label: String| {
+                div()
+                    .when(self.list_view, |heading| heading.px(inset))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(label)
+            };
+            let host_rows =
+                |profiles: &[(Library, &Document)]| {
+                    ui::record_rows(self.list_view).children(profiles.iter().filter_map(
+                        |(library, record)| self.host_card(*library, record, inset, cx),
+                    ))
+                };
             div()
                 .flex()
                 .flex_col()
@@ -414,14 +444,12 @@ impl Hosts {
                 .when(!self.list_view, |list| list.px(inset))
                 .pt(px(18.))
                 .pb_4()
+                .when(!starred.is_empty(), |list| {
+                    list.child(heading(self.text(tr!("starred_hosts"))))
+                        .child(host_rows(&starred).id("starred-hosts"))
+                })
                 .when(!groups.is_empty(), |list| {
-                    list.child(
-                        div()
-                            .when(self.list_view, |heading| heading.px(inset))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(self.text(tr!("groups"))),
-                    )
-                    .child(
+                    list.child(heading(self.text(tr!("groups")))).child(
                         ui::record_rows(self.list_view)
                             .when(!self.list_view, |rows| rows.mb_3())
                             .children(groups.into_iter().map(|(library, record, name)| {
@@ -429,12 +457,7 @@ impl Hosts {
                             })),
                     )
                 })
-                .child(
-                    div()
-                        .when(self.list_view, |heading| heading.px(inset))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(title),
-                )
+                .child(heading(title))
                 .when(
                     profiles.is_empty()
                         && (!needle.is_empty()
@@ -453,11 +476,7 @@ impl Hosts {
                         )
                     },
                 )
-                .child(ui::record_rows(self.list_view).children(
-                    profiles.iter().filter_map(|(library, record)| {
-                        self.host_card(*library, record, inset, cx)
-                    }),
-                ))
+                .child(host_rows(&profiles))
                 .into_any_element()
         };
         div()
@@ -825,14 +844,18 @@ impl Hosts {
                     .disabled(self.pending || (is_host && !self.selection_allows(library))),
             )
             .when(self.selection.is_none(), |frame| {
-                frame.child(ui::record_edit_action(
-                    self.list_view,
-                    label,
-                    !self.pending,
-                    cx.listener(move |this, _, window, cx| {
-                        this.edit_record_card(library, &record, window, cx)
-                    }),
-                ))
+                frame
+                    .when(is_host, |frame| {
+                        frame.child(self.star_action(library, id, cx))
+                    })
+                    .child(ui::record_edit_action(
+                        self.list_view,
+                        label,
+                        !self.pending,
+                        cx.listener(move |this, _, window, cx| {
+                            this.edit_record_card(library, &record, window, cx)
+                        }),
+                    ))
             })
             .font_weight(FontWeight::SEMIBOLD);
         if self.selection.is_some() {

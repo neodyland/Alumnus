@@ -59,6 +59,8 @@ pub struct CloudPreferences {
 
 #[derive(Clone, Default, serde::Deserialize, serde::Serialize)]
 pub struct AppearancePreferences {
+    #[serde(default)]
+    pub library_sort: BTreeMap<library_usage::Page, library_usage::Order>,
     pub interface_font: Option<String>,
     pub terminal_font: Option<String>,
     pub reduce_motion: bool,
@@ -114,6 +116,8 @@ pub struct TerminalPreferences {
     pub autoreconnect: bool,
     pub copy_on_selection: bool,
     pub allow_osc52_copy: bool,
+    pub record_session_output: bool,
+    pub session_log_days: u32,
     pub bell_sound: bool,
     pub bright_bold: bool,
     pub clear_snippet_inputs_on_success: bool,
@@ -176,6 +180,8 @@ impl Default for TerminalPreferences {
             autoreconnect: true,
             copy_on_selection: false,
             allow_osc52_copy: false,
+            record_session_output: false,
+            session_log_days: 30,
             bell_sound: false,
             bright_bold: true,
             clear_snippet_inputs_on_success: true,
@@ -467,6 +473,14 @@ impl Store {
             .bind(id.to_string())
             .execute(&mut *tx)
             .await?;
+        sqlx::query("DELETE FROM host_stars WHERE connection = ?")
+            .bind(id.to_string())
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM library_usage WHERE connection = ?")
+            .bind(id.to_string())
+            .execute(&mut *tx)
+            .await?;
         let mut preferences = Self::read_cloud_preferences(&mut *tx).await?;
         preferences
             .connections
@@ -507,11 +521,9 @@ impl Store {
         Ok(())
     }
 
-    pub(crate) async fn track_cloud_secret(
+    pub(super) async fn require_cloud_connection(
         tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
         connection: Uuid,
-        category: crate::credentials::SshSecret,
-        id: &str,
     ) -> Result<(), StoreError> {
         let preferences = Self::read_cloud_preferences(&mut **tx).await?;
         if !preferences
@@ -521,6 +533,16 @@ impl Store {
         {
             return Err(StoreError::MissingCloud);
         }
+        Ok(())
+    }
+
+    pub(crate) async fn track_cloud_secret(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        connection: Uuid,
+        category: crate::credentials::SshSecret,
+        id: &str,
+    ) -> Result<(), StoreError> {
+        Self::require_cloud_connection(tx, connection).await?;
         sqlx::query("INSERT INTO cloud_ssh_secrets VALUES (?, ?, ?) ON CONFLICT DO NOTHING")
             .bind(connection.to_string())
             .bind(category as i64)

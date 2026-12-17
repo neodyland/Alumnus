@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use alumnus_client_core::replica::SyncIssueKind;
+use alumnus_client_core::{replica::SyncIssueKind, sync_api::SyncApi};
 
 use gpui::{SharedString, px};
 use gpui_component::{
@@ -296,23 +296,32 @@ impl Hosts {
         if let Some(form) = &self.cloud.password_form {
             return panel.child(self.password_form(form, cx));
         }
-        if let Some(input) = &self.cloud.server_input {
-            panel =
-                panel
-                    .child(field(self.text(tr!("sync_server_url")), input))
-                    .child(
-                        div().child(
-                            Button::new("sign-in")
-                                .label(self.text(tr!("sign_in")))
-                                .primary()
-                                .disabled(disabled || self.library_store.database.is_none())
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.discover_sign_in(window, cx)
-                                })),
-                        ),
-                    );
+        if let Some(server) = SyncApi::restricted_server() {
+            panel = panel
+                .child(ui::labeled_field(
+                    self.text(tr!("dev_sync_server")),
+                    div().whitespace_normal().child(server.to_string()),
+                ))
+                .child(
+                    div()
+                        .text_color(MUTED.rgb())
+                        .text_size(px(ui::TEXT_SM))
+                        .child(self.text(tr!("dev_sync_help"))),
+                );
+        } else if let Some(input) = &self.cloud.server_input {
+            panel = panel.child(field(self.text(tr!("sync_server_url")), input));
+        } else {
+            return panel;
         }
-        panel
+        panel.child(
+            div().child(
+                Button::new("sign-in")
+                    .label(self.text(tr!("sign_in")))
+                    .primary()
+                    .disabled(disabled || self.library_store.database.is_none())
+                    .on_click(cx.listener(|this, _, window, cx| this.discover_sign_in(window, cx))),
+            ),
+        )
     }
 
     fn default_storage_setting(&self, id: Uuid, cx: &Context<Self>) -> impl IntoElement {

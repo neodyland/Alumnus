@@ -137,6 +137,7 @@ pub(super) enum MoveOrigin {
 impl Hosts {
     pub(super) fn storage_busy(&self) -> bool {
         self.pending
+            || self.library_store.saving_stars
             || self.proxy_saving()
             || self.autosave.busy()
             || self.credential_writes.busy()
@@ -800,6 +801,17 @@ impl Hosts {
                                 }
                             }
                         }
+                        let stars = moved_hosts
+                            .iter()
+                            .filter(|(id, _)| this.library_store.is_starred(source, *id))
+                            .flat_map(|&(from, to)| {
+                                [
+                                    (source.host_star(from), false),
+                                    (destination.host_star(to), true),
+                                ]
+                            })
+                            .collect();
+                        this.save_stars(stars, cx);
                         for recent in &mut this.shell.recent_hosts {
                             if recent.library == source
                                 && let Some((_, id)) =

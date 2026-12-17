@@ -1,4 +1,5 @@
 mod records;
+mod stars;
 mod store;
 mod window;
 

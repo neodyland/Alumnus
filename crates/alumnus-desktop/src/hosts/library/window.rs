@@ -6,6 +6,7 @@ use gpui_component::{
 };
 use gpui_kit_assets::IconName;
 
+use crate::device_data::AppProfile;
 use crate::hosts::{
     Hosts, Workspace,
     tabs::{self, TabPane},
@@ -48,6 +49,18 @@ impl Hosts {
             .gap_1()
             .pr_2()
             .child(self.app_menu())
+            .when(*cx.global::<AppProfile>() == AppProfile::Dev, |bar| {
+                bar.child(
+                    div()
+                        .flex_shrink_0()
+                        .px_1()
+                        .rounded(px(4.))
+                        .bg(CONTROL.rgb())
+                        .text_color(ui::WARNING.rgb())
+                        .text_size(px(ui::TEXT_XS))
+                        .child(self.text(tr!("dev_badge"))),
+                )
+            })
             .child(if active.is_none() && self.library_ready() {
                 library.secondary()
             } else {
@@ -298,6 +311,12 @@ impl Hosts {
                 self.text(tr!("known_hosts")),
             ),
             (
+                "session-logs-nav",
+                Workspace::SessionLogs,
+                IconName::SquareTerminal,
+                self.text(tr!("session_logs")),
+            ),
+            (
                 "logs-nav",
                 Workspace::Logs,
                 IconName::Clock,
@@ -437,6 +456,7 @@ impl Render for Hosts {
                 .into_any_element(),
             (None, Workspace::KnownHosts) => self.known_hosts.clone().into_any_element(),
             (None, Workspace::ImportExport) => self.import.clone().into_any_element(),
+            (None, Workspace::SessionLogs) => self.session_logs.clone().into_any_element(),
             (None, Workspace::Logs) => self.logs.clone().into_any_element(),
             (None, Workspace::Snippets) => self
                 .snippets_workspace(narrow, window, cx)

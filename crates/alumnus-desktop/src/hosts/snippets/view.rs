@@ -1,5 +1,9 @@
 use std::collections::HashMap;
 
+use crate::{
+    appearance::Appearance,
+    library_usage::{Page, Sort},
+};
 use gpui::{Div, FontWeight, Pixels, SharedString, Window, div, prelude::*, px};
 use gpui_component::{
     Disableable as _,
@@ -30,6 +34,7 @@ impl<'a> SnippetList<'a> {
         documents: impl Iterator<Item = Row<'a>>,
         selected: Option<(Library, Uuid)>,
         query: &str,
+        sort: &Sort<'_>,
     ) -> Self {
         let mut list = Self::default();
         for (library, record) in documents {
@@ -58,7 +63,11 @@ impl<'a> SnippetList<'a> {
             }
         }
         for rows in [&mut list.packages, &mut list.snippets] {
-            rows.sort_by_cached_key(|(_, record)| snippet_name(record).to_lowercase());
+            sort.by(
+                rows,
+                |(_, record)| snippet_name(record).to_lowercase(),
+                |(library, record)| library.usage_item(record.key()),
+            );
         }
         list
     }
@@ -157,6 +166,11 @@ impl Hosts {
         let weak = cx.weak_entity();
         let package = self.text(tr!("new_snippet_package"));
         ui::library_toolbar()
+            .h_auto()
+            .min_h(px(ui::TOOLBAR_HEIGHT))
+            .flex_wrap()
+            .content_center()
+            .py_2()
             .gap_2()
             .child(ui::library_toolbar_split(
                 ui::library_toolbar_action(
@@ -224,6 +238,11 @@ impl Hosts {
                     cx.notify();
                 })),
             )
+            .child(Appearance::sort_button(
+                &self.appearance,
+                Page::Snippets,
+                cx,
+            ))
     }
 
     pub(super) fn snippet_search_button(&self, cx: &Context<Self>) -> Button {
@@ -268,7 +287,12 @@ impl Hosts {
             packages,
             snippets,
             counts,
-        } = SnippetList::collect(self.snippet_documents().chain(draft), selected, &query);
+        } = SnippetList::collect(
+            self.snippet_documents().chain(draft),
+            selected,
+            &query,
+            &Sort::new(&self.appearance, Page::Snippets, cx).with_members(self.snippet_documents()),
+        );
         let empty = packages.is_empty() && snippets.is_empty();
 
         ui::vertical_scroll(div().id("snippet-library"), &self.snippets.scroll)
@@ -568,7 +592,7 @@ mod tests {
             (cloud, &package),
             (cloud, &second),
         ];
-        let list = SnippetList::collect(rows.into_iter(), None, "check");
+        let list = SnippetList::collect(rows.into_iter(), None, "check", &Sort::default());
         assert_eq!(list.packages.len(), 2);
         assert_eq!(list.snippets, [(Library::Local, &first)]);
         assert_eq!(list.counts[&(Library::Local, id)], 2);
@@ -585,7 +609,12 @@ mod tests {
             (Library::Cloud(Uuid::new_v4()), &first),
             (Library::Local, &second),
         ];
-        let list = SnippetList::collect(rows.into_iter(), Some((Library::Local, id)), "");
+        let list = SnippetList::collect(
+            rows.into_iter(),
+            Some((Library::Local, id)),
+            "",
+            &Sort::default(),
+        );
         assert!(list.packages.is_empty());
         assert_eq!(
             list.snippets,

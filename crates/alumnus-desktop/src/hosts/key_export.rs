@@ -229,6 +229,10 @@ impl Hosts {
 
     fn finish_key_export(&mut self, cx: &mut Context<Self>) {
         if let Some(panel) = self.key_export.as_mut().filter(|panel| !panel.closed) {
+            crate::library_usage::record(
+                vec![crate::library_usage::Item::Key(panel.cloud, panel.key.id)],
+                cx,
+            );
             let duration = Duration::from_millis(850);
             let clock = cx.background_executor().clone();
             panel.success = Some(cx.spawn(async move |hosts, cx| {

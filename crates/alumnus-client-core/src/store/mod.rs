@@ -11,10 +11,14 @@ use std::{
     time::Duration,
 };
 use uuid::Uuid;
+mod host_stars;
+pub mod library_usage;
 mod platforms;
+pub mod session_logs;
 #[cfg(test)]
 mod tests;
 
 mod database;
 
 pub use database::*;
+pub use host_stars::HostStar;

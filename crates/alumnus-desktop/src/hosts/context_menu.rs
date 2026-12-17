@@ -20,6 +20,7 @@ pub(super) struct RecordMenuTarget {
 enum RecordAction {
     Connect,
     Edit,
+    ToggleStar,
     MoveToGroup(Option<Uuid>),
     MoveToStorage(Library),
     Remove,
@@ -66,6 +67,19 @@ impl RecordMenuTarget {
             && (self.storage_destinations(hosts).next().is_some()
                 || matches!(record, Document::Profile { group_id, .. }
                 if group_id.is_some() || hosts.groups(self.library).next().is_some()));
+        let star = matches!(record, Document::Profile { .. }).then(|| {
+            let starred = hosts.library_store.is_starred(self.library, self.key.id);
+            self.item(
+                hosts.star_label(starred),
+                if starred {
+                    IconName::StarOff
+                } else {
+                    IconName::Star
+                },
+                RecordAction::ToggleStar,
+            )
+            .disabled(hosts.library_store.saving_stars)
+        });
         let menu = menu.min_w(RECORD_MENU_WIDTH);
         let connect = hosts.text(tr!("connect"));
         let menu = if is_group
@@ -96,6 +110,11 @@ impl RecordMenuTarget {
             )
         };
         let menu = menu.item(self.item(edit, IconName::Pencil, RecordAction::Edit));
+        let menu = if let Some(star) = star {
+            menu.item(star)
+        } else {
+            menu
+        };
         let menu = if has_destinations {
             let target = self.clone();
             menu.submenu_with_icon(
@@ -245,6 +264,7 @@ impl RecordMenuTarget {
                 _ => {}
             },
             RecordAction::Edit => hosts.edit_record_card(self.library, &record, window, cx),
+            RecordAction::ToggleStar => hosts.toggle_star(self.library, self.key.id, cx),
             RecordAction::MoveToGroup(group) => {
                 if !hosts.cloud.can_write(self.library)
                     || group

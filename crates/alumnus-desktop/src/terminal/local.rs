@@ -38,12 +38,17 @@ pub(super) type Transport = (mpsc::Sender<Command>, mpsc::Receiver<Event>, DropG
 
 pub(crate) enum Source {
     Shell(PathBuf),
-    Serial(serial2_tokio::SerialPort, TerminalEncoding),
+    Serial(
+        serial2_tokio::SerialPort,
+        TerminalEncoding,
+        crate::session_logs::Recording,
+    ),
 }
 
 pub(crate) struct LocalTerminal {
     terminal: Entity<Terminal>,
     state: State,
+    recording: crate::session_logs::Recording,
     messages: Rc<NativeI18n>,
     preferences: Entity<Appearance>,
     appearance: TerminalAppearance,
@@ -73,9 +78,23 @@ impl LocalTerminal {
             font_size: defaults.font_size,
         };
         let is_serial = matches!(source, Source::Serial(..));
-        let ((commands, mut events, cancel), encoding) = match source {
-            Source::Shell(path) => (local_pty::spawn(runtime, path), TerminalEncoding::Utf8),
-            Source::Serial(port, encoding) => (serial::spawn(runtime, port), encoding),
+        let ((commands, mut events, cancel), encoding, recording) = match source {
+            Source::Shell(path) => {
+                let name = path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                let recording = crate::session_logs::Recording::start("Local", name, cx);
+                (
+                    local_pty::spawn(runtime, path),
+                    TerminalEncoding::Utf8,
+                    recording,
+                )
+            }
+            Source::Serial(port, encoding, recording) => {
+                (serial::spawn(runtime, port), encoding, recording)
+            }
         };
         let terminal = cx.new(|cx| {
             Terminal::new(
@@ -100,18 +119,25 @@ impl LocalTerminal {
                 let mut replies = Vec::new();
                 let update = this.update_in(cx, |this, window, cx| {
                     let mut state_changed = false;
-                    this.terminal.update(cx, |terminal, cx| {
+                    this.terminal.clone().update(cx, |terminal, cx| {
                         for event in events_batch.drain(..) {
                             match event {
                                 Event::Started => {
+                                    this.recording.connected();
                                     this.state = State::Running;
                                     state_changed = true;
                                     terminal.set_connected(true, cx);
                                 }
                                 Event::Output(bytes) => {
-                                    state_changed |= terminal.receive(&bytes, &mut replies, window, cx);
+                                    state_changed |= terminal.receive(&bytes, &mut replies, Some(&mut this.recording), window, cx);
                                 }
                                 Event::Exited(result) => {
+                                    let outcome = match &result {
+                                        Ok(status) if !this.serial => Some(this.text(tr!("shell_exit", status = status.exit_code()))),
+                                        Ok(_) => None,
+                                        Err(_) => Some(this.text(tr!("session_log_failed"))),
+                                    };
+                                    this.recording.finish(outcome);
                                     this.state = State::Exited(result);
                                     state_changed = true;
                                     terminal.set_connected(false, cx);
@@ -147,6 +173,7 @@ impl LocalTerminal {
         Self {
             terminal,
             state: State::Starting,
+            recording,
             messages,
             preferences,
             appearance,

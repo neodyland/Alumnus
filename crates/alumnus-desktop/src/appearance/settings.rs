@@ -1,70 +1,5 @@
 use super::*;
 
-#[derive(Clone)]
-pub(super) struct FontChoice {
-    pub(super) label: SharedString,
-    pub(super) family: Option<SharedString>,
-}
-
-impl SelectItem for FontChoice {
-    type Value = Option<SharedString>;
-
-    fn title(&self) -> SharedString {
-        self.label.clone()
-    }
-
-    fn display_title(&self) -> Option<AnyElement> {
-        Some(self.sample().into_any_element())
-    }
-
-    fn render(&self, _: &mut Window, _: &mut App) -> impl IntoElement {
-        self.sample()
-    }
-
-    fn value(&self) -> &Self::Value {
-        &self.family
-    }
-}
-
-impl FontChoice {
-    pub(super) fn sample(&self) -> Div {
-        div()
-            .min_w_0()
-            .truncate()
-            .when_some(self.family.clone(), |label, family| {
-                label.font_family(family)
-            })
-            .child(self.label.clone())
-    }
-}
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub(super) enum FontKind {
-    Interface,
-    Terminal,
-}
-
-impl FontKind {
-    pub(super) fn apply(self, family: Option<SharedString>, cx: &mut App) {
-        match self {
-            Self::Interface => Theme::update(cx, |theme| {
-                theme.font_family = family.unwrap_or_else(|| ".SystemUIFont".into());
-            }),
-            Self::Terminal => {
-                cx.set_global(TerminalFont(family));
-                cx.refresh_windows();
-            }
-        }
-    }
-}
-
-pub(super) type FontSelect = SelectState<SearchableVec<FontChoice>>;
-
-pub(super) struct FontSetting {
-    pub(super) select: Entity<FontSelect>,
-    pub(super) _subscription: Subscription,
-}
-
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum Setting {
     Font(FontKind),
@@ -218,17 +153,8 @@ impl Appearance {
             let fonts = fonts.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 if let Ok([interface, terminal]) = fonts {
-                    let default = SharedString::from(this.messages.format(&tr!("system_font")));
-                    this.fonts = Some([
-                        FontSetting::new(
-                            FontKind::Interface,
-                            default.clone(),
-                            interface,
-                            window,
-                            cx,
-                        ),
-                        FontSetting::new(FontKind::Terminal, default, terminal, window, cx),
-                    ]);
+                    let default = this.messages.format(&tr!("system_font")).into();
+                    this.fonts = Some(FontSetting::pair(default, interface, terminal, window, cx));
                     this.apply(Setting::Font(FontKind::Interface), window, cx);
                     this.apply(Setting::Font(FontKind::Terminal), window, cx);
                 } else {
@@ -267,19 +193,7 @@ impl Appearance {
                 cx.set_global(ActiveTerminalPreferences(self.preferences.terminal));
                 cx.refresh_windows();
             }
-            Setting::Font(kind) => {
-                let (index, family) = match kind {
-                    FontKind::Interface => (0, &self.preferences.interface_font),
-                    FontKind::Terminal => (1, &self.preferences.terminal_font),
-                };
-                let family = family.as_deref().map(SharedString::from);
-                if let Some(fonts) = &self.fonts {
-                    fonts[index].select.update(cx, |select, cx| {
-                        select.set_selected_value(&family, window, cx)
-                    });
-                }
-                kind.apply(family, cx);
-            }
+            Setting::Font(kind) => self.apply_font(kind, window, cx),
         }
     }
 
@@ -333,14 +247,6 @@ impl Appearance {
         cx.notify();
     }
 
-    pub fn terminal_picker(&self, cx: &App) -> impl IntoElement {
-        self.font_picker(
-            FontKind::Terminal,
-            self.messages.format(&tr!("terminal_font")),
-            cx,
-        )
-    }
-
     pub fn saving(&self) -> bool {
         self.store.is_some()
             && (!self.local_terminal_ready()
@@ -353,41 +259,6 @@ impl Appearance {
 
     pub fn has_save_error(&self) -> bool {
         self.error.is_some()
-    }
-
-    pub(super) fn font_picker(&self, kind: FontKind, label: String, cx: &App) -> Div {
-        div()
-            .when(self.fonts.is_none() && !self.load_failed, |section| {
-                section.child(ui::loading(
-                    self.messages.format(&tr!("appearance_loading")),
-                    cx,
-                ))
-            })
-            .when_some(self.fonts.as_ref(), |section, fonts| {
-                let index = if kind == FontKind::Interface { 0 } else { 1 };
-                section.child(
-                    Select::new(&fonts[index].select)
-                        .w_full()
-                        .max_w(px(400.))
-                        .disabled(self.pending)
-                        .accessibility_label(label)
-                        .search_placeholder(self.messages.format(&tr!("search_fonts"))),
-                )
-            })
-            .when(self.load_failed, |section| {
-                section.child(
-                    div()
-                        .text_color(ERROR.rgb())
-                        .child(self.messages.format(&tr!("appearance_load_failed"))),
-                )
-            })
-            .when(self.error == Some(Setting::Font(kind)), |section| {
-                section.child(
-                    div()
-                        .text_color(ERROR.rgb())
-                        .child(self.messages.format(&tr!("font_save_failed"))),
-                )
-            })
     }
 
     pub(super) fn motion_setting(&self, cx: &Context<Self>) -> Div {
@@ -653,53 +524,6 @@ pub(super) fn setting_row(label: String) -> Div {
         .child(div().flex_1().min_w_0().child(label))
 }
 
-impl FontSetting {
-    pub(super) fn new(
-        kind: FontKind,
-        default: SharedString,
-        fonts: Vec<String>,
-        window: &mut Window,
-        cx: &mut Context<Appearance>,
-    ) -> Self {
-        let choices = std::iter::once(FontChoice {
-            label: default,
-            family: None,
-        })
-        .chain(fonts.into_iter().map(|name| {
-            let name = SharedString::from(name);
-            FontChoice {
-                label: name.clone(),
-                family: Some(name),
-            }
-        }))
-        .collect::<Vec<_>>();
-        let select = cx.new(|cx| {
-            SelectState::new(
-                SearchableVec::new(choices),
-                Some(IndexPath::default().row(0)),
-                window,
-                cx,
-            )
-            .searchable(true)
-        });
-        let subscription = cx.subscribe_in(&select, window, move |this, _, event, window, cx| {
-            if let SelectEvent::Confirm(Some(family)) = event {
-                let mut next = this.preferences.clone();
-                let family = family.as_ref().map(ToString::to_string);
-                match kind {
-                    FontKind::Interface => next.interface_font = family,
-                    FontKind::Terminal => next.terminal_font = family,
-                }
-                this.save(next, Setting::Font(kind), window, cx);
-            }
-        });
-        Self {
-            select,
-            _subscription: subscription,
-        }
-    }
-}
-
 impl Appearance {
     pub(super) fn theme_label(&self, theme: InterfaceTheme) -> String {
         match theme {
@@ -936,29 +760,4 @@ impl Render for Appearance {
                     ),
             )
     }
-}
-
-pub(super) fn available_fonts(text_system: &TextSystem) -> [Vec<String>; 2] {
-    let mut fonts = text_system.all_font_names();
-    fonts.retain(|name| !name.is_empty() && !name.starts_with('.'));
-    fonts.sort_by_cached_key(|name| name.to_lowercase());
-    fonts.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
-    let terminal_fonts = fonts
-        .iter()
-        .filter(|name| {
-            let id = text_system.resolve_font(&font(name.as_str()));
-            let size = px(16.);
-            let Ok(width) = text_system.em_advance(id, size) else {
-                return false;
-            };
-            width > px(0.)
-                && ['i', 'W', '0', ' '].into_iter().all(|ch| {
-                    text_system
-                        .advance(id, size, ch)
-                        .is_ok_and(|advance| (advance.width - width).abs() < px(0.05))
-                })
-        })
-        .cloned()
-        .collect();
-    [fonts, terminal_fonts]
 }

@@ -62,7 +62,11 @@ pub struct AppearancePreferences {
     #[serde(default)]
     pub library_sort: BTreeMap<library_usage::Page, library_usage::Order>,
     pub interface_font: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub interface_font_fallbacks: Vec<String>,
     pub terminal_font: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub terminal_font_fallbacks: Vec<String>,
     pub reduce_motion: bool,
     #[serde(default)]
     pub theme: InterfaceTheme,

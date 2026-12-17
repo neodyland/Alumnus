@@ -18,7 +18,7 @@ use alumnus_client_core::ssh::{Command, TerminalSize};
 use alumnus_sync_protocol::{BackspaceMode, TerminalEncoding};
 use gpui::{
     App, Bounds, ClipboardItem, FocusHandle, Global, Keystroke, Pixels, PromptButton, PromptLevel,
-    SharedString, Task, Window, prelude::*, px,
+    Task, Window, prelude::*, px,
 };
 use gpui_base::AutoScroll;
 use mf2::native::NativeI18n;
@@ -55,7 +55,17 @@ fn clear_history(term: &mut Term<Replies>, limit: usize, allow_copy: bool) {
     }
 }
 
-pub struct TerminalFont(pub Option<SharedString>);
+pub struct TerminalFont(pub gpui::Font);
+
+impl TerminalFont {
+    pub const DEFAULT_FAMILY: &str = if cfg!(windows) {
+        "Consolas"
+    } else if cfg!(target_os = "macos") {
+        "Menlo"
+    } else {
+        "DejaVu Sans Mono"
+    };
+}
 
 impl Global for TerminalFont {}
 

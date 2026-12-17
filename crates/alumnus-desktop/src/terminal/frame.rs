@@ -19,20 +19,9 @@ use super::{
 };
 
 pub(super) fn terminal_font(cx: &App) -> gpui::Font {
-    if let Some(family) = cx
-        .try_global::<TerminalFont>()
-        .and_then(|font| font.0.clone())
-    {
-        return font(family);
-    }
-    let family = if cfg!(windows) {
-        "Consolas"
-    } else if cfg!(target_os = "macos") {
-        "Menlo"
-    } else {
-        "DejaVu Sans Mono"
-    };
-    font(family)
+    cx.try_global::<TerminalFont>()
+        .map(|current| current.0.clone())
+        .unwrap_or_else(|| font(TerminalFont::DEFAULT_FAMILY))
 }
 
 pub(super) struct Frame {

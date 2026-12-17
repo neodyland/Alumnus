@@ -28,6 +28,7 @@ use tokio::runtime::Handle;
 mod about;
 mod color_picker;
 mod data;
+mod fonts;
 mod highlighting;
 mod interface_theme;
 mod library_sort;
@@ -35,6 +36,7 @@ mod local_terminal;
 mod os_detection;
 mod shortcuts;
 mod terminal_limits;
+use fonts::{FontKind, FontSetting, available_fonts};
 use shortcuts::ShortcutEditor;
 use terminal_limits::{NumberSetting, TerminalNumber};
 

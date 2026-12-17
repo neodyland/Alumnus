@@ -563,7 +563,9 @@ async fn appearance_and_terminal_settings_survive_reopening() {
             .into(),
             terminal,
             interface_font: Some("Inter".into()),
+            interface_font_fallbacks: vec!["Meiryo".into(), "Segoe UI Emoji".into()],
             terminal_font: Some("DejaVu Sans Mono".into()),
+            terminal_font_fallbacks: vec!["Noto Sans CJK JP".into()],
             reduce_motion: true,
             theme: InterfaceTheme::Light,
             interface_palette: Some(palette.clone()),
@@ -582,6 +584,8 @@ async fn appearance_and_terminal_settings_survive_reopening() {
         .await
         .unwrap();
     assert_eq!(saved.interface_font.as_deref(), Some("Inter"));
+    assert_eq!(saved.interface_font_fallbacks, ["Meiryo", "Segoe UI Emoji"]);
+    assert_eq!(saved.terminal_font_fallbacks, ["Noto Sans CJK JP"]);
     assert_eq!(
         saved.library_sort[&library_usage::Page::Hosts],
         library_usage::Order::Newest
@@ -613,6 +617,8 @@ fn saved_font_and_motion_preferences_gain_the_terminal_defaults() {
         "reduce_motion": true
     }))
     .unwrap();
+    assert!(saved.interface_font_fallbacks.is_empty());
+    assert!(saved.terminal_font_fallbacks.is_empty());
     assert!(saved.terminal == TerminalPreferences::default());
     assert!(saved.shortcuts.enabled);
     assert!(saved.shortcuts.bindings.is_empty());

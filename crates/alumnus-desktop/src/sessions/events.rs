@@ -270,6 +270,12 @@ impl Session {
                 self.notice = None;
                 Phase::Connecting
             }
+            Event::ConfirmAdministratorKeyExport { answer } => {
+                if !self.is_key_export() {
+                    return;
+                }
+                Phase::ConfirmAdministratorKeyExport(answer)
+            }
             Event::KeyExported { host_fingerprint } => {
                 let SessionMode::KeyExport { phase, .. } = &mut self.mode else {
                     return;

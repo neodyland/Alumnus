@@ -197,6 +197,9 @@ pub enum Event {
         host_fingerprint: String,
     },
     KeyExportStarted,
+    ConfirmAdministratorKeyExport {
+        answer: oneshot::Sender<bool>,
+    },
     KeyExported {
         host_fingerprint: String,
     },

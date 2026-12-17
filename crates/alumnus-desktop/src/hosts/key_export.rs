@@ -1,6 +1,9 @@
 use std::{cell::RefCell, time::Duration};
 
-use alumnus_client_core::ssh::key_export::{DEFAULT_SCRIPT, KeyExport};
+use alumnus_client_core::ssh::{
+    RemotePlatform,
+    key_export::{DEFAULT_DIRECTORY, DEFAULT_FILENAME, DEFAULT_SCRIPT, KeyExport},
+};
 use gpui::{
     App, Div, Entity, FontWeight, ScrollHandle, Subscription, Task, Window, div, prelude::*, px,
 };
@@ -51,7 +54,28 @@ struct ExportSession {
 }
 
 impl ExportPanel {
-    fn export(&self, cx: &App) -> KeyExport {
+    fn windows(&self, hosts: &Hosts) -> bool {
+        self.host
+            .and_then(|host| hosts.saved_target(host))
+            .and_then(|target| {
+                hosts
+                    .library_store
+                    .database
+                    .as_ref()?
+                    .remote_platform(&target.host, target.port)
+            })
+            == Some(RemotePlatform::Windows)
+    }
+
+    fn export(&self, hosts: &Hosts, cx: &App) -> KeyExport {
+        if self.windows(hosts) {
+            return KeyExport {
+                directory: DEFAULT_DIRECTORY.into(),
+                filename: DEFAULT_FILENAME.into(),
+                public_key: self.key.public_key.clone(),
+                script: DEFAULT_SCRIPT.into(),
+            };
+        }
         KeyExport {
             directory: self.directory.read(cx).value().to_string(),
             filename: self.filename.read(cx).value().to_string(),
@@ -71,8 +95,8 @@ impl Hosts {
         if self.key_export.as_ref().is_some_and(|panel| !panel.closed) {
             return;
         }
-        let directory = cx.new(|cx| InputState::new(window, cx).default_value(".ssh"));
-        let filename = cx.new(|cx| InputState::new(window, cx).default_value("authorized_keys"));
+        let directory = cx.new(|cx| InputState::new(window, cx).default_value(DEFAULT_DIRECTORY));
+        let filename = cx.new(|cx| InputState::new(window, cx).default_value(DEFAULT_FILENAME));
         let script = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .rows(8)
@@ -186,7 +210,7 @@ impl Hosts {
             return;
         };
         let Some(host) = panel.host else { return };
-        let export = panel.export(cx);
+        let export = panel.export(self, cx);
         if export.validate().is_err() {
             return;
         }
@@ -338,7 +362,7 @@ impl Hosts {
                                         .disabled(
                                             panel.picker_open
                                                 || panel.host.is_none()
-                                                || panel.export(cx).validate().is_err(),
+                                                || panel.export(self, cx).validate().is_err(),
                                         )
                                         .on_click(cx.listener(|hosts, _, window, cx| {
                                             hosts.start_key_export(window, cx);
@@ -367,6 +391,7 @@ impl Hosts {
         window: &Window,
         cx: &Context<Self>,
     ) -> impl IntoElement {
+        let windows = panel.windows(self);
         let host = panel
             .host
             .and_then(|host| self.saved_host(host))
@@ -433,20 +458,23 @@ impl Hosts {
                                     })),
                             ),
                     )
-                    .child(
-                        ui::FloatingField::input(
-                            &panel.directory,
-                            self.text(tr!("key_export_directory")),
-                        )
-                        .disabled(panel.picker_open),
-                    )
-                    .child(
-                        ui::FloatingField::input(
-                            &panel.filename,
-                            self.text(tr!("key_export_filename")),
-                        )
-                        .disabled(panel.picker_open),
-                    )
+                    .when(!windows, |section| {
+                        section
+                            .child(
+                                ui::FloatingField::input(
+                                    &panel.directory,
+                                    self.text(tr!("key_export_directory")),
+                                )
+                                .disabled(panel.picker_open),
+                            )
+                            .child(
+                                ui::FloatingField::input(
+                                    &panel.filename,
+                                    self.text(tr!("key_export_filename")),
+                                )
+                                .disabled(panel.picker_open),
+                            )
+                    })
                     .child(
                         div()
                             .flex()
@@ -456,13 +484,13 @@ impl Hosts {
                             .rounded(px(ui::SECTION_RADIUS))
                             .bg(ui::CONTROL.rgb())
                             .child(ui::icon(IconName::Info, 14.).text_color(MUTED.rgb()))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .whitespace_normal()
-                                    .child(self.text(tr!("key_export_unix"))),
-                            ),
+                            .child(div().flex_1().min_w_0().whitespace_normal().child(
+                                if windows {
+                                    self.text(tr!("key_export_windows"))
+                                } else {
+                                    self.text(tr!("key_export_unix"))
+                                },
+                            )),
                     )
                     .when(panel.unavailable, |section| {
                         section.child(
@@ -472,55 +500,57 @@ impl Hosts {
                         )
                     }),
             )
-            .child(
-                ui::section_surface()
-                    .p_2()
-                    .gap_0()
-                    .child(
-                        Button::new("key-export-advanced")
-                            .ghost()
-                            .w_full()
-                            .aria_expanded(panel.advanced)
-                            .disabled(panel.picker_open)
-                            .accessibility_label(self.text(tr!("key_export_advanced")))
-                            .child(
-                                div()
-                                    .flex()
-                                    .w_full()
-                                    .items_center()
-                                    .justify_between()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(self.text(tr!("key_export_advanced")))
-                                    .child(ui::icon(
-                                        if panel.advanced {
-                                            IconName::ChevronDown
-                                        } else {
-                                            IconName::ChevronRight
-                                        },
-                                        16.,
-                                    )),
-                            )
-                            .on_click(cx.listener(|hosts, _, _, cx| {
-                                if let Some(panel) = &mut hosts.key_export {
-                                    panel.advanced = !panel.advanced;
-                                    panel.advanced_motion.get_mut().set_open(panel.advanced);
-                                }
-                                cx.notify();
-                            })),
-                    )
-                    .when_some(advanced_offset, |section, offset| {
-                        section.child(ui::reveal_row(
-                            172.,
-                            12.,
-                            offset,
-                            ui::FloatingField::textarea(
-                                &panel.script,
-                                self.text(tr!("key_export_script")),
-                                px(172.),
-                            )
-                            .disabled(!panel.advanced || panel.picker_open),
-                        ))
-                    }),
-            )
+            .when(!windows, |view| {
+                view.child(
+                    ui::section_surface()
+                        .p_2()
+                        .gap_0()
+                        .child(
+                            Button::new("key-export-advanced")
+                                .ghost()
+                                .w_full()
+                                .aria_expanded(panel.advanced)
+                                .disabled(panel.picker_open)
+                                .accessibility_label(self.text(tr!("key_export_advanced")))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .w_full()
+                                        .items_center()
+                                        .justify_between()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(self.text(tr!("key_export_advanced")))
+                                        .child(ui::icon(
+                                            if panel.advanced {
+                                                IconName::ChevronDown
+                                            } else {
+                                                IconName::ChevronRight
+                                            },
+                                            16.,
+                                        )),
+                                )
+                                .on_click(cx.listener(|hosts, _, _, cx| {
+                                    if let Some(panel) = &mut hosts.key_export {
+                                        panel.advanced = !panel.advanced;
+                                        panel.advanced_motion.get_mut().set_open(panel.advanced);
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                        .when_some(advanced_offset, |section, offset| {
+                            section.child(ui::reveal_row(
+                                172.,
+                                12.,
+                                offset,
+                                ui::FloatingField::textarea(
+                                    &panel.script,
+                                    self.text(tr!("key_export_script")),
+                                    px(172.),
+                                )
+                                .disabled(!panel.advanced || panel.picker_open),
+                            ))
+                        }),
+                )
+            })
     }
 }

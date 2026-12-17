@@ -222,6 +222,17 @@ On Debian 12 with X11 and Mesa 22.3's software Vulkan driver, the window can ren
 
 Both features are enabled by default on Windows. Pass `--no-default-features` with `--features windows-hello` or `--features fido2` to build either one alone. Choose **FIDO2** in **Keychain** to create an OpenSSH WebAuthn ECDSA security key through the Windows passkey picker, then run **Export to host** to install the public key. Third-party Windows passkey providers may appear only for executables with a trusted Authenticode signature. New keys register under relying party `alumnus.neody.land`, while existing `alumnus.localhost` keys remain supported.
 
+#### Export a public key to Windows OpenSSH
+
+**Export to host** uses Windows PowerShell and the default OpenSSH paths on
+detected Windows hosts. Standard users get a key in `%USERPROFILE%\.ssh\authorized_keys`.
+Members of the Administrators group must confirm each export to
+`%ProgramData%\ssh\administrators_authorized_keys`. This file can grant access
+to every administrator account on that host. Close the prompt to cancel.
+
+Alumnus checks the file permissions and keeps existing key restrictions.
+For custom `AuthorizedKeysFile` settings, install the key manually.
+
 #### Host Chaining
 
 Open a host's details, expand **Show more**, and select **Host Chaining** to add up to 8 jump hosts from the same storage location. Alumnus verifies host keys and authenticates independently at each hop, and each intermediate server must allow SSH TCP forwarding.

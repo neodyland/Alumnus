@@ -171,6 +171,7 @@ pub(super) enum Phase {
     Connecting,
     Authenticating,
     Verify(HostKey, oneshot::Sender<bool>),
+    ConfirmAdministratorKeyExport(oneshot::Sender<bool>),
     Credential(Credential),
     Connected,
     Closed(Result<Option<u32>, ssh::Error>),

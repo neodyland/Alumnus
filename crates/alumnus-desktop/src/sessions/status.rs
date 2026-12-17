@@ -29,9 +29,11 @@ impl Session {
                 SessionTabStatus::Connecting
             }
             Phase::Choose(_) if self.is_authenticating() => SessionTabStatus::Connecting,
-            Phase::Username(_) | Phase::Verify(..) | Phase::Choose(_) | Phase::Credential(_) => {
-                SessionTabStatus::AwaitingInput
-            }
+            Phase::Username(_)
+            | Phase::Verify(..)
+            | Phase::ConfirmAdministratorKeyExport(_)
+            | Phase::Choose(_)
+            | Phase::Credential(_) => SessionTabStatus::AwaitingInput,
             Phase::Closed(Err(error))
                 if !matches!(error, ssh::Error::Cancelled | ssh::Error::HostKeyDeclined) =>
             {
@@ -54,6 +56,7 @@ impl Session {
                 self.text(tr!("authenticating"))
             }
             Phase::Verify(..) => self.text(tr!("host_key_title")),
+            Phase::ConfirmAdministratorKeyExport(_) => self.text(tr!("key_export_admin_title")),
             Phase::Connected if self.key_export_completed().is_some() => {
                 self.text(tr!("key_export_done"))
             }

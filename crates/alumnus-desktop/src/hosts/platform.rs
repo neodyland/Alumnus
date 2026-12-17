@@ -43,7 +43,7 @@ impl From<RemotePlatform> for PlatformBadge {
             NixOs => ("NixOS", 0x3f649e, logo!("nixos")),
             OpenWrt => ("OpenWrt", 0x14768a, logo!("openwrt")),
             Linux => ("Linux", 0x495771, logo!("linux")),
-            Windows => ("Windows", 0x1160a5, Mark::Icon(IconName::LayoutGrid)),
+            Windows => ("Windows", 0x1160a5, logo!("windows")),
             MacOs => ("macOS", 0x4b5266, logo!("apple")),
             FreeBsd => ("FreeBSD", 0xa92c28, logo!("freebsd")),
             Bsd => ("BSD", 0x55546c, Mark::Icon(IconName::Terminal)),

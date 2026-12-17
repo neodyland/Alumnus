@@ -397,8 +397,8 @@ pub(super) async fn run(
             deliver(events, Event::Probed { platform }).await?;
             return Ok(mosh::Bootstrap::ShellExited(None));
         }
-        let mut channel = session.channel_open_session().await?;
         if let Some(operation) = pty.automation {
+            let channel = session.channel_open_session().await?;
             let result = automation::run(channel, operation, &host_fingerprint, events).await?;
             deliver(
                 events,
@@ -411,11 +411,13 @@ pub(super) async fn run(
             return Ok(mosh::Bootstrap::ShellExited(None));
         }
         if let Some(export) = pty.key_export {
+            let platform = hint.or_else(|| store.remote_platform(&target.host, target.port));
             deliver(events, Event::KeyExportStarted).await?;
-            key_export::install(&mut channel, export).await?;
+            key_export::install(session, export, platform, events).await?;
             deliver(events, Event::KeyExported { host_fingerprint }).await?;
             return Ok(mosh::Bootstrap::ShellExited(None));
         }
+        let mut channel = session.channel_open_session().await?;
         if pty.sftp {
             let connection = open_sftp(channel, host_fingerprint.clone(), events).await?;
             deliver(

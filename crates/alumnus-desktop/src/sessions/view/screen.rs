@@ -103,6 +103,43 @@ impl Session {
                         ),
                 )
                 .into_any_element(),
+            Phase::ConfirmAdministratorKeyExport(_) => div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(self.text(tr!("key_export_admin_title"))),
+                )
+                .child(self.text(tr!(
+                    "key_export_admin_warning",
+                    host = self.active_target().host.as_str()
+                )))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(self.close_button(cx))
+                        .child(
+                            Button::new("confirm-admin-key-export")
+                                .label(self.text(tr!("key_export_admin_confirm")))
+                                .primary()
+                                .h(px(ui::FIELD_HEIGHT))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if matches!(this.phase, Phase::ConfirmAdministratorKeyExport(_))
+                                        && let Phase::ConfirmAdministratorKeyExport(answer) =
+                                            std::mem::replace(&mut this.phase, Phase::Connecting)
+                                    {
+                                        let _ = answer.send(true);
+                                        cx.notify();
+                                    }
+                                })),
+                        ),
+                )
+                .into_any_element(),
             Phase::Credential(credential) => {
                 self.credential_prompt(credential, cx).into_any_element()
             }

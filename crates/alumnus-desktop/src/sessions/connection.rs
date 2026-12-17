@@ -640,9 +640,11 @@ impl Session {
                         .profile
                         .as_ref()
                         .filter(|_| {
-                            self.team_credentials
-                                .get(&self.jumps.len())
-                                .is_none_or(TeamSessionCredentials::permits_agent_forwarding)
+                            !matches!(self.mode, SessionMode::Automation { .. })
+                                && self
+                                    .team_credentials
+                                    .get(&self.jumps.len())
+                                    .is_none_or(TeamSessionCredentials::permits_agent_forwarding)
                         })
                         .map(|(scope, id)| {
                             ssh::agent_forwarding::preference_id(scope, *id, &self.target)
@@ -656,6 +658,10 @@ impl Session {
                     },
                     key_export: match &self.mode {
                         SessionMode::KeyExport { config, .. } => Some(config.clone()),
+                        _ => None,
+                    },
+                    automation: match &self.mode {
+                        SessionMode::Automation { operation, .. } => Some(operation.clone()),
                         _ => None,
                     },
                     probe: matches!(self.mode, SessionMode::Probe { .. }),

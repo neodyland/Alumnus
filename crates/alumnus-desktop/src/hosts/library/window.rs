@@ -311,6 +311,12 @@ impl Hosts {
                 self.text(tr!("known_hosts")),
             ),
             (
+                "ai-agents-nav",
+                Workspace::AiAgents,
+                IconName::Bot,
+                self.agents_label(),
+            ),
+            (
                 "session-logs-nav",
                 Workspace::SessionLogs,
                 IconName::SquareTerminal,
@@ -459,6 +465,7 @@ impl Render for Hosts {
                 .into_any_element(),
             (None, Workspace::KnownHosts) => self.known_hosts.clone().into_any_element(),
             (None, Workspace::ImportExport) => self.import.clone().into_any_element(),
+            (None, Workspace::AiAgents) => self.agents_workspace(cx).into_any_element(),
             (None, Workspace::SessionLogs) => self.session_logs.clone().into_any_element(),
             (None, Workspace::Logs) => self.logs.clone().into_any_element(),
             (None, Workspace::Snippets) => self

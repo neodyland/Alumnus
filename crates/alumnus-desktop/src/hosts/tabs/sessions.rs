@@ -198,6 +198,7 @@ impl Hosts {
                 Session::new(plan, services, scope, Some(library), configured, window, cx);
             match service {
                 ServiceSession::Sftp => session.use_sftp(),
+                ServiceSession::Automation(operation) => session.use_automation(operation),
                 ServiceSession::Forwarding(id, forwarding) => {
                     session.use_forwarding(id, forwarding)
                 }
@@ -628,6 +629,7 @@ impl Hosts {
 }
 
 pub(in crate::hosts) enum ServiceSession {
+    Automation(alumnus_client_core::ssh::automation::Operation),
     Sftp,
     Forwarding(Uuid, Forwarding),
     KeyExport(alumnus_client_core::ssh::key_export::KeyExport),

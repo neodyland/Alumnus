@@ -21,6 +21,7 @@ use std::{collections::VecDeque, path::PathBuf, rc::Rc};
 use tokio::runtime::Handle;
 use uuid::Uuid;
 mod agent_forwarding;
+mod ai_agents;
 mod autosave;
 mod backspace;
 mod cloud_panel;

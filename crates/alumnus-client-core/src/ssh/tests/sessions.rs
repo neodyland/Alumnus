@@ -133,6 +133,7 @@ pub(super) async fn authenticates_each_jump_and_opens_a_shell_only_on_the_destin
             forwarding: None,
             key_export: None,
             probe: false,
+            automation: None,
             environment: vec![
                 EnvironmentVariable {
                     name: "APP_ENV".into(),
@@ -361,6 +362,7 @@ pub(super) async fn requests_the_selected_terminal_type_and_respects_colorterm_o
                 forwarding: None,
                 key_export: None,
                 probe: false,
+                automation: None,
                 environment: explicit
                     .into_iter()
                     .map(|value| EnvironmentVariable {
@@ -510,6 +512,7 @@ pub(super) async fn legacy_rsa_host_keys_require_permission_for_the_host_and_sti
                 forwarding: None,
                 key_export: None,
                 probe: false,
+                automation: None,
             },
         );
         if expected_to_connect {

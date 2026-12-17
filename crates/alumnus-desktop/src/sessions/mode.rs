@@ -12,6 +12,10 @@ use crate::terminal::Terminal;
 pub(super) enum SessionMode {
     Shell(Box<ShellSession>),
     Sftp(Option<(Arc<ssh::sftp::Remote>, String)>),
+    Automation {
+        operation: ssh::automation::Operation,
+        output: Option<ssh::automation::Output>,
+    },
     Forwarding(uuid::Uuid, Forwarding),
     KeyExport {
         config: ssh::key_export::KeyExport,
@@ -60,6 +64,23 @@ impl Session {
 
     pub(super) fn shell_transition(&self) -> Option<&ShellTransition> {
         self.shell()?.transition.as_ref()
+    }
+
+    pub(crate) fn use_automation(&mut self, operation: ssh::automation::Operation) {
+        self.mode = SessionMode::Automation {
+            operation,
+            output: None,
+        };
+        self.active = false;
+    }
+
+    pub(crate) fn automation_result(&mut self) -> Option<Result<ssh::automation::Output, String>> {
+        if let SessionMode::Automation { output, .. } = &mut self.mode
+            && let Some(output) = output.take()
+        {
+            return Some(Ok(output));
+        }
+        matches!(self.phase, Phase::Closed(_)).then(|| Err(self.status()))
     }
 
     pub(crate) fn use_sftp(&mut self) {

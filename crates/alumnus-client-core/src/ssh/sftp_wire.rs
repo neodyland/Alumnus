@@ -313,6 +313,10 @@ pub(super) struct RemoteFile {
 }
 
 impl RemoteFile {
+    pub(super) fn seek(&mut self, offset: u64) {
+        self.offset = offset;
+    }
+
     pub(super) async fn read(&mut self, buffer: &mut [u8]) -> Result<usize, Error> {
         let len = buffer.len().min(self.read_size);
         let data = match self

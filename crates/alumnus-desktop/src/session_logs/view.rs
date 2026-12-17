@@ -49,7 +49,7 @@ pub(crate) struct SessionLogs {
     delete_failed: bool,
 }
 
-fn timestamp(seconds: i64) -> String {
+pub(crate) fn timestamp(seconds: i64) -> String {
     u64::try_from(seconds)
         .ok()
         .and_then(|s| UNIX_EPOCH.checked_add(Duration::from_secs(s)))

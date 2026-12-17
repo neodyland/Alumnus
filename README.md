@@ -32,6 +32,51 @@ Everything starts local on SQLite and your OS credential store. When you want mu
 
 ---
 
+## AI Agents
+
+Open **AI Agents** in the sidebar, choose **Selected hosts** or **All SSH hosts**,
+and confirm **Enable access**. Access starts disabled. One permission covers
+all MCP clients and the CLI on this device. Keep the desktop open and use
+the same Alumnus profile for both processes. Complete host key verification
+and any interactive SSH sign-in in **AI Agents**.
+
+**Anyone who can read the running profile's private bridge file can run
+unrestricted commands as the SSH account without further prompts.** This
+includes other local programs running as you. Shell commands can modify or
+delete files even though the SFTP tools only read data. All-host access includes
+future SSH hosts in all available vaults. A selected host needs new approval
+after an address or effective port change. Permissions and the last 100 activity
+records stay on this device. Activity contains the tool, host ID, time and result.
+Keep secrets out of CLI arguments, shell history and agent transcripts.
+
+Under **Connect an agent**, select **MCP config**, **Codex**, **Claude Code**
+or **CLI**. Use the copy icon in the upper-right corner of the preview.
+Merge the JSON into your MCP client configuration or run the displayed
+command in your shell. On Windows, use PowerShell. Run the Claude Code
+command in the project where you want to register Alumnus. The CLI tab
+shows a command that lists the allowed hosts.
+
+The desktop accepts local IPC only. The server needs no network port or sync
+server upgrade.
+
+| MCP tool | CLI equivalent |
+| --- | --- |
+| `hosts_list` | `alumnus agents hosts [query]` |
+| `ssh_exec` | `alumnus agents exec HOST_ID 'uname -a'` |
+| `sftp_list` | `alumnus agents ls HOST_ID /var/log [offset]` |
+| `sftp_read` | `alumnus agents read HOST_ID /etc/os-release [offset [limit]] [--base64]` |
+
+Run `alumnus --help` to list commands or `alumnus agents read --help` for
+the arguments and options of a specific command. Use an exact ID from the
+host list. Each call uses a separate SSH connection.
+Commands have no interactive terminal, stdin or agent forwarding. The JSON
+response includes `stdout`, `stderr`, `exit_code` and `truncated`. Each stream
+retains up to 512 KiB. SFTP reads return up to 256 KiB per call. Use
+`next_offset` to continue, and base64 for binary data or exact byte ranges.
+Up to four remote operations can run at once, with a five-minute timeout per
+call including sign-in. **Disable access** closes active connections and
+revokes the shared permission. A remote process may continue after disconnect.
+
 ## Session logs
 
 Open **Session Logs** in the sidebar to search SSH, Mosh, local shell, and serial

@@ -22,6 +22,13 @@ pub(crate) enum AppProfile {
 impl Global for AppProfile {}
 
 impl AppProfile {
+    fn selection(self) -> &'static str {
+        match self {
+            Self::Release => ACTIVE_PROFILE,
+            Self::Dev => DEV_PROFILE,
+        }
+    }
+
     pub(crate) fn current() -> io::Result<Self> {
         Self::resolve(
             cfg!(debug_assertions),
@@ -76,12 +83,22 @@ pub(crate) struct DeviceData {
 }
 
 impl DeviceData {
+    pub(crate) fn current_directory() -> io::Result<PathBuf> {
+        let app = AppProfile::current()?;
+        let root = app.root(std::env::var_os("ALUMNUS_DATA_DIR").map(PathBuf::from))?;
+        let selection = root.join(app.selection());
+        match read_profile(&selection) {
+            Ok(id) => Ok(profile_path(&root, id)),
+            Err(error) if app == AppProfile::Release && error.kind() == io::ErrorKind::NotFound => {
+                Ok(root)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     pub(crate) fn open(root: PathBuf, app: AppProfile) -> io::Result<Self> {
         // An explicit data root can also contain a release database and its reset marker.
-        let selection = root.join(match app {
-            AppProfile::Release => ACTIVE_PROFILE,
-            AppProfile::Dev => DEV_PROFILE,
-        });
+        let selection = root.join(app.selection());
         let profile = match read_profile(&selection) {
             Ok(profile) => Some(profile),
             Err(error) if error.kind() == io::ErrorKind::NotFound => match app {

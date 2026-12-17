@@ -143,6 +143,7 @@ async fn exchange(mode: ForwardingMode) {
             sftp: false,
             key_export: None,
             probe: false,
+            automation: None,
             forwarding: Some(Forwarding {
                 mode,
                 listen,

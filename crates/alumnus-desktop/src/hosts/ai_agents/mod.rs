@@ -1,0 +1,250 @@
+mod jobs;
+mod setup;
+mod view;
+
+use super::{Hosts, Library, RecentHost, Uuid};
+use crate::{agents::ipc::Bridge, tr, ui};
+use alumnus_sync_protocol::Document;
+use gpui::{Entity, ScrollHandle, Subscription, Task, Window, prelude::*};
+use gpui_component::input::InputState;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    io,
+    path::{Path, PathBuf},
+};
+
+const ACCESS: &str = "agents-access.json";
+const ACTIVITY: &str = "agents-activity.json";
+
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Access {
+    all: bool,
+    selected: BTreeMap<String, String>,
+}
+
+impl Access {
+    fn allows(&self, host: &Host) -> bool {
+        self.all
+            || self
+                .selected
+                .get(&host.id)
+                .is_some_and(|expected| expected == &host.endpoint())
+    }
+}
+
+struct Host {
+    profile: RecentHost,
+    id: String,
+    name: String,
+    vault: String,
+    address: String,
+    port: u16,
+}
+
+impl Host {
+    fn endpoint(&self) -> String {
+        // A synced address or inherited port change needs a new selection.
+        let bytes = format!("{}:{}", self.address, self.port);
+        let hash = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, bytes.as_bytes());
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+        URL_SAFE_NO_PAD.encode(hash)
+    }
+
+    fn matches(&self, query: &str) -> bool {
+        query.is_empty()
+            || [&self.name, &self.address, &self.vault]
+                .iter()
+                .any(|value| value.to_lowercase().contains(query))
+    }
+
+    fn summary(&self) -> String {
+        format!("{}  ·  {}:{}", self.vault, self.address, self.port)
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+struct Activity {
+    time: i64,
+    tool: String,
+    host: Option<String>,
+    outcome: String,
+}
+
+pub(super) struct Agents {
+    directory: PathBuf,
+    access: Option<Access>,
+    draft: Access,
+    editing: bool,
+    service: Option<(Bridge, Task<()>)>,
+    jobs: BTreeMap<Uuid, jobs::Job>,
+    history: VecDeque<Activity>,
+    scroll: ScrollHandle,
+    search: Entity<InputState>,
+    _search_updates: Subscription,
+    setup: setup::Setup,
+    error: Option<String>,
+}
+
+impl Agents {
+    pub(super) fn new(directory: PathBuf, window: &mut Window, cx: &mut Context<Hosts>) -> Self {
+        let search = cx.new(|cx| InputState::new(window, cx));
+        Self {
+            directory,
+            access: None,
+            draft: Access::default(),
+            editing: true,
+            service: None,
+            jobs: BTreeMap::new(),
+            history: VecDeque::new(),
+            scroll: ScrollHandle::new(),
+            _search_updates: cx.observe(&search, |_, _, cx| cx.notify()),
+            search,
+            setup: setup::Setup::new(),
+            error: None,
+        }
+    }
+
+    fn save(&self, file: &str, value: &impl Serialize) -> io::Result<()> {
+        let mut tmp = tempfile::NamedTempFile::new_in(&self.directory)?;
+        use std::io::Write as _;
+        tmp.write_all(&serde_json::to_vec(value)?)?;
+        tmp.persist(self.directory.join(file))?;
+        Ok(())
+    }
+}
+
+fn load<T: serde::de::DeserializeOwned + Default>(path: &Path) -> io::Result<T> {
+    match std::fs::File::open(path) {
+        Ok(file) => Ok(serde_json::from_reader(io::BufReader::new(file))?),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(T::default()),
+        Err(error) => Err(error),
+    }
+}
+
+impl Hosts {
+    fn agent_hosts(&self) -> impl Iterator<Item = Host> + '_ {
+        self.documents().filter_map(|(library, doc)| {
+            let Document::Profile { name, .. } = doc else {
+                return None;
+            };
+            if !doc.ssh_enabled() || !self.cloud.can_read(library) {
+                return None;
+            }
+            let (id, target) = self.effective_profile_target(library, doc)?;
+            let key = match library {
+                Library::Local => format!("local/{id}"),
+                Library::Cloud(account) => format!("{account}/{id}"),
+                Library::Team(account, team) => format!("{account}/{team}/{id}"),
+            };
+            Some(Host {
+                profile: RecentHost { library, id },
+                id: key,
+                vault: library.label(self),
+                name: ui::visible_text(if name.is_empty() { &target.host } else { name }, false),
+                address: target.host,
+                port: target.port,
+            })
+        })
+    }
+
+    pub(super) fn restore_agents(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.agents.history = load(&self.agents.directory.join(ACTIVITY)).unwrap_or_default();
+        match load::<Option<Access>>(&self.agents.directory.join(ACCESS)) {
+            Ok(Some(access)) => {
+                self.agents.draft = access.clone();
+                self.start_agents(access, false, window, cx);
+            }
+            Ok(None) => {}
+            Err(_) => self.agents.error = Some(self.text(tr!("agents_save_error"))),
+        }
+    }
+
+    fn start_agents(
+        &mut self,
+        access: Access,
+        save: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.library_store.database.is_none() {
+            return;
+        }
+        if self.agents.service.is_none() {
+            let Ok((bridge, mut incoming)) = Bridge::start(&self.agents.directory, &self.runtime)
+            else {
+                self.agents.error = Some(self.text(tr!("agents_start_error")));
+                cx.notify();
+                return;
+            };
+            let listener = cx.spawn_in(window, async move |owner, cx| {
+                while let Some(call) = incoming.recv().await {
+                    if owner
+                        .update_in(cx, |hosts, window, cx| hosts.handle_agent(call, window, cx))
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+                let _ = owner.update(cx, |hosts, cx| {
+                    hosts.stop_agents(false, cx);
+                    hosts.agents.error = Some(hosts.text(tr!("agents_start_error")));
+                });
+            });
+            self.agents.service = Some((bridge, listener));
+        }
+        if save && self.agents.save(ACCESS, &access).is_err() {
+            if self.agents.access.is_none() {
+                self.agents.service = None;
+            }
+            self.agents.error = Some(self.text(tr!("agents_save_error")));
+            cx.notify();
+            return;
+        }
+        self.agents.access = Some(access.clone());
+        self.agents.draft = access;
+        self.agents.error = None;
+        self.agents.editing = false;
+        self.cancel_agent_jobs(cx);
+        cx.notify();
+    }
+
+    fn stop_agents(&mut self, save: bool, cx: &mut Context<Self>) {
+        self.agents.access = None;
+        self.agents.editing = true;
+        self.cancel_agent_jobs(cx);
+        self.agents.error = if save && self.agents.save(ACCESS, &Option::<Access>::None).is_err() {
+            Some(self.text(tr!("agents_disable_error")))
+        } else {
+            None
+        };
+        self.agents.service = None;
+        cx.notify();
+    }
+}
+
+#[test]
+fn grants_are_scoped_to_vault_host_and_effective_endpoint() {
+    let mut host = Host {
+        profile: RecentHost {
+            library: Library::Local,
+            id: Uuid::new_v4(),
+        },
+        id: "local/a".into(),
+        name: "test".into(),
+        vault: "device".into(),
+        address: "server".into(),
+        port: 22,
+    };
+    let mut access = Access::default();
+    assert!(!access.allows(&host));
+    access.selected.insert(host.id.clone(), host.endpoint());
+    assert!(access.allows(&host));
+    host.port = 2222;
+    assert!(!access.allows(&host));
+    host.port = 22;
+    host.id = "team/a".into();
+    assert!(!access.allows(&host));
+    access.all = true;
+    assert!(access.allows(&host));
+}

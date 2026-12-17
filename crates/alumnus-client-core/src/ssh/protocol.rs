@@ -139,6 +139,7 @@ pub struct PtyOptions {
     pub forwarding: Option<Forwarding>,
     pub key_export: Option<key_export::KeyExport>,
     pub probe: bool,
+    pub automation: Option<automation::Operation>,
 }
 
 pub enum Command {
@@ -189,6 +190,10 @@ pub enum Event {
         host_fingerprint: String,
     },
     ForwardingReady {
+        host_fingerprint: String,
+    },
+    AutomationFinished {
+        result: automation::Output,
         host_fingerprint: String,
     },
     KeyExportStarted,

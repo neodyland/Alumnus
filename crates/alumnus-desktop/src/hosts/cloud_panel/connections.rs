@@ -440,6 +440,7 @@ impl Hosts {
                         for tab in closed_tabs {
                             this.close_tab(tab, window, cx);
                         }
+                        this.disconnect_cloud_agents(id, cx);
                         this.disconnect_cloud_sftp(id, cx);
                         this.disconnect_cloud_forwarding(id, cx);
                         if this

@@ -1,5 +1,6 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod agents;
 mod appearance;
 mod device_data;
 mod hosts;
@@ -35,14 +36,8 @@ mf2::include_generated!();
 static LOG_DIRECTORY: OnceLock<PathBuf> = OnceLock::new();
 
 fn main() -> std::process::ExitCode {
-    if std::env::args_os()
-        .nth(1)
-        .is_some_and(|arg| arg == "--version" || arg == "-V")
-    {
-        #[cfg(windows)]
-        attach_version_console();
-        println!("Alumnus {}", env!("CARGO_PKG_VERSION"));
-        return std::process::ExitCode::SUCCESS;
+    if let Some(status) = agents::cli::run() {
+        return status;
     }
     std::panic::set_hook(Box::new(|panic| {
         logs::report_fatal(
@@ -83,7 +78,7 @@ fn show_startup_error(message: &str) {
 }
 
 #[cfg(windows)]
-fn attach_version_console() {
+fn attach_cli_console() {
     use windows_sys::Win32::{
         Foundation::INVALID_HANDLE_VALUE,
         System::Console::{ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_OUTPUT_HANDLE},

@@ -75,11 +75,17 @@ impl server::Handler for ProbeServer {
     async fn exec_request(
         &mut self,
         channel: ChannelId,
-        _: &[u8],
+        command: &[u8],
         session: &mut server::Session,
     ) -> Result<(), Self::Error> {
         self.record("exec");
         session.channel_success(channel)?;
+        if command == b"run test" {
+            session.data(channel, b"out".to_vec())?;
+            session.extended_data(channel, 1, b"err".to_vec())?;
+            session.exit_status_request(channel, 7)?;
+            return session.close(channel);
+        }
         session.data(channel, b"Alumnus-OS: Linux\nID=debian\n".to_vec())?;
         session.exit_status_request(channel, 0)?;
         session.close(channel)
@@ -131,6 +137,7 @@ fn probe_options() -> PtyOptions {
         forwarding: None,
         key_export: None,
         probe: true,
+        automation: None,
     }
 }
 
@@ -264,4 +271,47 @@ async fn a_refused_connection_is_unreachable() {
         panic!("expected the connection to fail");
     };
     assert_eq!(Outcome::from_error(&error), Outcome::Unreachable);
+}
+
+#[tokio::test]
+async fn automation_exec_checks_host_and_authenticates_without_opening_a_shell() {
+    let (target, requests, server) = probe_server(random_key()).await;
+    let (_commands, mut events, _cancel) = Sessions::default().spawn_route_with_pty(
+        memory_store().await,
+        Vec::new(),
+        target,
+        PtyOptions {
+            probe: false,
+            automation: Some(automation::Operation::Exec("run test".into())),
+            ..probe_options()
+        },
+    );
+    let Event::ConfirmHost { answer, .. } = next(&mut events).await else {
+        panic!()
+    };
+    answer.send(true).unwrap();
+    let Event::Authenticate { answer, .. } = next(&mut events).await else {
+        panic!()
+    };
+    assert!(answer.send(password("test-password")).is_ok());
+    let Event::AutomationFinished {
+        result:
+            automation::Output::Exec {
+                stdout,
+                stderr,
+                exit_code,
+                truncated,
+            },
+        ..
+    } = next(&mut events).await
+    else {
+        panic!()
+    };
+    assert_eq!(stdout, b"out");
+    assert_eq!(stderr, b"err");
+    assert_eq!(exit_code, Some(7));
+    assert!(!truncated);
+    assert!(matches!(next(&mut events).await, Event::Closed(Ok(None))));
+    assert_eq!(*requests.lock().unwrap(), ["exec"]);
+    let _ = server.await;
 }

@@ -252,6 +252,16 @@ impl Session {
                 self.save_authenticated_credentials(Some(host_fingerprint), cx);
                 Phase::Connected
             }
+            Event::AutomationFinished {
+                result,
+                host_fingerprint,
+            } => {
+                if let SessionMode::Automation { output, .. } = &mut self.mode {
+                    *output = Some(result);
+                    self.save_authenticated_credentials(Some(host_fingerprint), cx);
+                }
+                Phase::Connected
+            }
             Event::KeyExportStarted => {
                 let SessionMode::KeyExport { phase, .. } = &mut self.mode else {
                     return;

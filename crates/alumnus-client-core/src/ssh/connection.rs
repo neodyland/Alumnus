@@ -46,6 +46,7 @@ impl Sessions {
                 forwarding: None,
                 key_export: None,
                 probe: false,
+                automation: None,
             },
         )
     }
@@ -397,6 +398,18 @@ pub(super) async fn run(
             return Ok(mosh::Bootstrap::ShellExited(None));
         }
         let mut channel = session.channel_open_session().await?;
+        if let Some(operation) = pty.automation {
+            let result = automation::run(channel, operation, &host_fingerprint, events).await?;
+            deliver(
+                events,
+                Event::AutomationFinished {
+                    result,
+                    host_fingerprint,
+                },
+            )
+            .await?;
+            return Ok(mosh::Bootstrap::ShellExited(None));
+        }
         if let Some(export) = pty.key_export {
             deliver(events, Event::KeyExportStarted).await?;
             key_export::install(&mut channel, export).await?;
@@ -404,17 +417,7 @@ pub(super) async fn run(
             return Ok(mosh::Bootstrap::ShellExited(None));
         }
         if pty.sftp {
-            let connection = time::timeout(Duration::from_secs(20), async {
-                channel.request_subsystem(true, "sftp").await?;
-                if !channel_request_accepted(&mut channel, events).await? {
-                    return Err(Error::SftpUnavailable);
-                }
-                sftp::Remote::connect(channel.into_stream(), host_fingerprint.clone())
-                    .await
-                    .map_err(|_| Error::SftpUnavailable)
-            })
-            .await
-            .map_err(|_| Error::Timeout)??;
+            let connection = open_sftp(channel, host_fingerprint.clone(), events).await?;
             deliver(
                 events,
                 Event::SftpReady {
@@ -800,4 +803,22 @@ pub(super) async fn terminal_io(
 
 pub(super) async fn deliver(events: &mpsc::Sender<Event>, event: Event) -> Result<(), Error> {
     events.send(event).await.map_err(|_| Error::Cancelled)
+}
+
+pub(super) async fn open_sftp(
+    mut channel: Channel<client::Msg>,
+    host_fingerprint: String,
+    events: &mpsc::Sender<Event>,
+) -> Result<sftp::Remote, Error> {
+    time::timeout(Duration::from_secs(20), async {
+        channel.request_subsystem(true, "sftp").await?;
+        if !channel_request_accepted(&mut channel, events).await? {
+            return Err(Error::SftpUnavailable);
+        }
+        sftp::Remote::connect(channel.into_stream(), host_fingerprint)
+            .await
+            .map_err(|_| Error::SftpUnavailable)
+    })
+    .await
+    .map_err(|_| Error::Timeout)?
 }

@@ -100,6 +100,7 @@ async fn export_reports_the_authenticated_destination_result() {
                     script: DEFAULT_SCRIPT.into(),
                 }),
                 probe: false,
+                automation: None,
             },
         );
         let Event::ConfirmHost { key, answer } = next(&mut events).await else {

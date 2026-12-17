@@ -12,6 +12,7 @@ pub struct Hosts {
     pub(super) appearance: Entity<Appearance>,
     pub(super) keychain: Entity<Keychain>,
     pub(super) logs: Entity<Logs>,
+    pub(super) agents: ai_agents::Agents,
     pub(super) session_logs: Entity<crate::session_logs::SessionLogs>,
     pub(super) _storage_updates: [Subscription; 5],
     pub(super) key_export: Option<key_export::ExportPanel>,
@@ -66,6 +67,7 @@ pub(super) enum Workspace {
     KnownHosts,
     Logs,
     SessionLogs,
+    AiAgents,
     Snippets,
     ImportExport,
     Sftp,
@@ -267,6 +269,7 @@ impl Hosts {
                             view.load(store.clone(), history, &this.runtime, cx);
                         });
                         this.library_store = library;
+                        this.restore_agents(window, cx);
                         if this.shell.active_tab.is_none()
                             && this.shell.workspace == Workspace::Hosts
                             && !this
@@ -303,6 +306,7 @@ impl Hosts {
         })
         .detach();
         Self {
+            agents: ai_agents::Agents::new(data_dir, window, cx),
             snippets: snippets::Snippets::new(window, cx),
             sftp: sftp::SftpWorkspace::default(),
             shell: ShellState {

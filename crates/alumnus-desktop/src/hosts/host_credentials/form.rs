@@ -1,4 +1,5 @@
 use super::*;
+use alumnus_client_core::private_vault::TelnetLogin;
 
 pub(in crate::hosts) struct CredentialForm {
     pub(in crate::hosts) password: Entity<InputState>,
@@ -16,8 +17,8 @@ pub(in crate::hosts) struct CredentialForm {
     pub(super) error: bool,
     pub(super) identity_matches: Vec<IdentityLink>,
     pub(super) identity_match_task: Option<gpui::Task<()>>,
-    pub(super) team_storage: Option<super::team::TeamCredentialStorage>,
-    pub(super) team_storage_request: Option<Uuid>,
+    pub(super) team_storage: super::team::StorageState,
+    pub(super) telnet_storage: super::team::StorageState,
     pub(in crate::hosts) key_picker: Picker,
     pub(super) username_placeholder: std::cell::RefCell<String>,
     pub(in crate::hosts) username_picker: identity_picker::UsernamePicker,
@@ -55,8 +56,8 @@ impl CredentialForm {
             error: false,
             identity_matches: Vec::new(),
             identity_match_task: None,
-            team_storage: None,
-            team_storage_request: None,
+            team_storage: Default::default(),
+            telnet_storage: Default::default(),
             key_picker: Picker::new(Pick::Key, draft, messages, window, cx),
             username_placeholder: std::cell::RefCell::new(messages.format(&tr!("username"))),
             username_picker: identity_picker::UsernamePicker::new(cx),
@@ -91,9 +92,21 @@ impl CredentialForm {
 pub(super) struct CredentialWrite {
     pub(super) association: String,
     pub(super) connection: Option<Uuid>,
-    pub(super) target: Target,
-    pub(super) value: ProfileCredentials,
-    pub(super) previous: ProfileCredentials,
+    pub(super) change: Change,
+}
+
+#[derive(Clone)]
+pub(super) enum Change {
+    Ssh {
+        target: Target,
+        value: ProfileCredentials,
+        previous: ProfileCredentials,
+    },
+    Telnet {
+        vault: alumnus_client_core::private_vault::PrivateVault,
+        value: TelnetLogin,
+        previous: TelnetLogin,
+    },
 }
 
 #[derive(Default)]
@@ -107,13 +120,27 @@ impl CredentialWrites {
         self.running.is_some() || !self.waiting.is_empty()
     }
 
-    pub(in crate::hosts) fn latest(&self, association: &str) -> Option<ProfileCredentials> {
+    fn pending(&self, association: &str) -> Option<&Change> {
         self.waiting
             .iter()
             .rev()
             .chain(self.running.iter())
             .find(|job| job.association == association)
-            .map(|job| job.value.clone())
+            .map(|job| &job.change)
+    }
+
+    pub(in crate::hosts) fn latest(&self, association: &str) -> Option<ProfileCredentials> {
+        match self.pending(association)? {
+            Change::Ssh { value, .. } => Some(value.clone()),
+            _ => None,
+        }
+    }
+
+    pub(in crate::hosts) fn latest_telnet(&self, association: &str) -> Option<TelnetLogin> {
+        match self.pending(association)? {
+            Change::Telnet { value, .. } => Some(value.clone()),
+            _ => None,
+        }
     }
 }
 
@@ -259,6 +286,7 @@ impl Hosts {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.refresh_telnet_credentials(window, cx);
         if let Some(editor) = &self.editor {
             if let Some(group) = &editor.group {
                 let port = self
@@ -494,16 +522,16 @@ impl Hosts {
             .and_then(|editor| editor.profile.as_ref())
             .is_some_and(|profile| {
                 let form = &profile.credentials;
-                form.ready && form.snapshot(cx) != form.original
+                (form.ready && form.snapshot(cx) != form.original) || profile.telnet.dirty(cx)
             })
     }
 
     pub(in crate::hosts) fn flush_profile_credentials(&mut self, cx: &mut Context<Self>) {
-        if !self.credentials_dirty(cx)
-            || self
-                .editor
-                .as_ref()
-                .is_some_and(|editor| editor.has_invalid_personal_username())
+        self.flush_telnet_credentials(cx);
+        if self
+            .editor
+            .as_ref()
+            .is_some_and(|editor| editor.has_invalid_personal_username())
         {
             return;
         }
@@ -519,11 +547,17 @@ impl Hosts {
             return;
         };
         let form = &mut profile.credentials;
+        if !form.ready {
+            return;
+        }
         let (Some(association), Some(target)) = (form.association.clone(), form.target.clone())
         else {
             return;
         };
         let value = form.snapshot(cx);
+        if value == form.original {
+            return;
+        }
         if value.password != form.original.password {
             form.mark_password_edited();
         }
@@ -538,9 +572,11 @@ impl Hosts {
         self.credential_writes.waiting.push_back(CredentialWrite {
             association,
             connection,
-            target,
-            value,
-            previous,
+            change: Change::Ssh {
+                target,
+                value,
+                previous,
+            },
         });
         self.start_credential_write(cx);
     }
@@ -553,24 +589,39 @@ impl Hosts {
             return;
         };
         let store = self.library_store.database.clone();
-        let mut value = job.value.clone();
         let association = job.association.clone();
         let connection = job.connection;
-        let host = job.target.host.clone();
-        let port = job.target.port;
+        let change = job.change.clone();
         let work = self.runtime.spawn(async move {
-            let store = store?;
-            let fingerprint = store
-                .saved_host_key(&host, port)
-                .await
-                .ok()?
-                .map(|key| key.fingerprint);
-            value.host_fingerprint = fingerprint.or(value.host_fingerprint);
-            value
-                .save_for_connection(&store, connection, association)
-                .await
-                .ok()?;
-            Some(value)
+            match change {
+                Change::Telnet {
+                    vault,
+                    value,
+                    previous,
+                } => {
+                    vault
+                        .set_telnet_login(&association, &previous, value)
+                        .await
+                        .ok()?;
+                    Some(None)
+                }
+                Change::Ssh {
+                    target, mut value, ..
+                } => {
+                    let store = store?;
+                    let fingerprint = store
+                        .saved_host_key(&target.host, target.port)
+                        .await
+                        .ok()?
+                        .map(|key| key.fingerprint);
+                    value.host_fingerprint = fingerprint.or(value.host_fingerprint);
+                    value
+                        .save_for_connection(&store, connection, association)
+                        .await
+                        .ok()?;
+                    Some(value.host_fingerprint)
+                }
+            }
         });
         self.credential_writes.running = Some(job);
         cx.spawn(async move |this, cx| {
@@ -582,24 +633,42 @@ impl Hosts {
                     .take()
                     .expect("credential write is active");
                 let mut check_identity = false;
-                if let Some(profile) = this
-                    .editor
-                    .as_mut()
-                    .and_then(|editor| editor.profile.as_mut())
-                    && profile.credentials.association.as_deref() == Some(&job.association)
-                    && profile.credentials.original == job.value
-                {
-                    let form = &mut profile.credentials;
-                    if let Some(value) = result.as_ref() {
-                        form.original.host_fingerprint = value.host_fingerprint.clone();
-                        check_identity = form.snapshot(cx) == form.original;
-                    } else {
-                        form.original = job.previous;
-                        form.error = true;
-                        this.show_details = true;
+                match job.change {
+                    Change::Telnet {
+                        value, previous, ..
+                    } => {
+                        this.finish_telnet_write(
+                            job.association,
+                            job.connection,
+                            value,
+                            previous,
+                            result.is_some(),
+                            cx,
+                        );
                     }
-                } else if result.is_none() {
-                    this.error = Some(this.text(tr!("host_credentials_save_failed")));
+                    Change::Ssh {
+                        value, previous, ..
+                    } => {
+                        if let Some(profile) = this
+                            .editor
+                            .as_mut()
+                            .and_then(|editor| editor.profile.as_mut())
+                            && profile.credentials.association.as_deref() == Some(&job.association)
+                            && profile.credentials.original == value
+                        {
+                            let form = &mut profile.credentials;
+                            if let Some(fingerprint) = result.as_ref() {
+                                form.original.host_fingerprint = fingerprint.clone();
+                                check_identity = form.snapshot(cx) == form.original;
+                            } else {
+                                form.original = previous;
+                                form.error = true;
+                                this.show_details = true;
+                            }
+                        } else if result.is_none() {
+                            this.error = Some(this.text(tr!("host_credentials_save_failed")));
+                        }
+                    }
                 }
                 if result.is_none() {
                     this.cancel_deferred_close();
@@ -827,20 +896,25 @@ impl Hosts {
     }
     pub(in crate::hosts) fn credentials_saving(&self, profile: &ProfileFields) -> bool {
         profile
-            .credentials
+            .telnet
             .association
-            .as_deref()
-            .is_some_and(|id| {
-                self.credential_writes
-                    .waiting
-                    .iter()
-                    .chain(self.credential_writes.running.iter())
-                    .any(|job| job.association == id)
-            })
+            .as_ref()
+            .is_some_and(|id| self.credential_writes.latest_telnet(id).is_some())
+            || profile
+                .credentials
+                .association
+                .as_deref()
+                .is_some_and(|id| {
+                    self.credential_writes
+                        .waiting
+                        .iter()
+                        .chain(self.credential_writes.running.iter())
+                        .any(|job| job.association == id)
+                })
     }
 
     pub(in crate::hosts) fn credentials_save_failed(&self, profile: &ProfileFields) -> bool {
-        profile.credentials.error
+        profile.credentials.error || profile.telnet.error
     }
 }
 

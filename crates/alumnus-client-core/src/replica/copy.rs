@@ -30,6 +30,7 @@ pub enum CopyError {
 }
 
 struct CopiedHost {
+    telnet: Option<(String, String)>,
     source: String,
     destination: IdentityLink,
     target: Target,
@@ -70,6 +71,22 @@ impl Replica {
         } else {
             local_vault.records().await?
         };
+        let bindings: HashMap<_, _> = hosts
+            .iter()
+            .filter_map(|host| host.telnet.as_ref().cloned())
+            .collect();
+        let mut telnet = Vec::new();
+        let mut telnet_identities = HashSet::new();
+        for record in &local_credentials {
+            if let Credential::Telnet { association, login } = &record.value
+                && let Some(destination) = bindings.get(association)
+            {
+                if let Some(id) = login.identity {
+                    telnet_identities.insert(id);
+                }
+                telnet.push((destination.clone(), login.clone()));
+            }
+        }
         let mut identities = Vec::new();
         let mut identity_ids = HashMap::new();
         let mut linked_hosts = HashSet::new();
@@ -93,7 +110,12 @@ impl Replica {
                     });
                 }
             }
-            if explicitly_selected || !links.is_empty() {
+            let used_for_ssh = explicitly_selected || !links.is_empty();
+            if used_for_ssh || telnet_identities.contains(&record.document.key().id) {
+                // A Telnet-only reference must not bring an SSH private key into the cloud.
+                if !used_for_ssh {
+                    identity.key = None;
+                }
                 identity.links = links;
                 let id = Uuid::new_v4();
                 identity_ids.insert(record.document.key().id, id);
@@ -139,6 +161,17 @@ impl Replica {
         }
 
         let mut credentials = Vec::new();
+        for (association, mut login) in telnet {
+            if let Some(id) = &mut login.identity {
+                *id = *identity_ids.get(id).ok_or(Error::MissingRecord)?;
+            }
+            let id = private_vault::telnet::record_id(&association)?;
+            credentials.push(vault.seal(
+                id,
+                &Credential::Telnet { association, login },
+                &encryption_key,
+            )?);
+        }
         for (&old_id, &id) in &key_ids {
             let (mut entry, material) = keys.named_material(old_id).await?;
             entry.id = id;
@@ -421,15 +454,6 @@ fn copy_hosts(
             } => {
                 let (_, target) =
                     profile_target_in(source, &documents).ok_or(Error::MissingRecord)?;
-                hosts.push(CopiedHost {
-                    source: credentials::profile_id("local", key.id, &target),
-                    destination: IdentityLink {
-                        association: credentials::profile_id(destination, *id, &target),
-                        label: name.clone(),
-                        fingerprint: None,
-                    },
-                    target,
-                });
                 *profile = *id;
                 for jump in jump_hosts.iter_mut().flatten() {
                     *jump = copies[&EntityKey {
@@ -437,6 +461,18 @@ fn copy_hosts(
                         id: *jump,
                     }];
                 }
+                let label = name.clone();
+                hosts.push(CopiedHost {
+                    telnet: credentials::telnet_profile_id("local", source)
+                        .zip(credentials::telnet_profile_id(destination, &document)),
+                    source: credentials::profile_id("local", key.id, &target),
+                    destination: IdentityLink {
+                        association: credentials::profile_id(destination, *id, &target),
+                        label,
+                        fingerprint: None,
+                    },
+                    target,
+                });
                 profiles.push(document);
             }
             Document::SnippetPackage { id: package, .. } => {

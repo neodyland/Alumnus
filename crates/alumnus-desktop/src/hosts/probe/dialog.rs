@@ -57,7 +57,7 @@ impl Hosts {
             .matching_profiles(cx)
             .into_iter()
             .filter_map(|(library, document)| match document {
-                Document::Profile { id, name, .. } => {
+                Document::Profile { id, name, .. } if document.ssh_enabled() => {
                     Some(ProbeHost::new(library, *id, name.clone()))
                 }
                 _ => None,

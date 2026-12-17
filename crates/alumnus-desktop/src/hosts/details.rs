@@ -371,35 +371,28 @@ impl Hosts {
                         body.child(self.backspace_field(editor, writable, cx))
                     }),
             )
-            .child(
-                ui::section_surface()
-                    .gap(px(10.))
-                    .px_5()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(self.text(tr!("ssh_on")))
-                            .child(
-                                Input::new(&profile.port)
-                                    .disabled(!writable)
-                                    .aria_label(self.text(tr!("port")))
-                                    .w(px(80.))
-                                    .h(px(29.))
-                                    .bg(SURFACE.rgb()),
-                            )
-                            .child(self.text(tr!("port_suffix"))),
-                    )
-                    .child(div().border_t_1().border_color(BORDER.rgb()))
-                    .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(self.text(tr!("credentials"))),
-                    )
-                    .child(self.profile_credentials(editor, profile, writable, window, cx))
-                    .child(self.terminal_options(editor, writable, window, cx)),
+            .when(profile.ssh_enabled, |body| {
+                body.child(
+                    ui::section_surface()
+                        .gap(px(10.))
+                        .px_5()
+                        .child(self.protocol_heading(editor, profile, true, cx))
+                        .child(div().border_t_1().border_color(BORDER.rgb()))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(self.text(tr!("credentials"))),
+                        )
+                        .child(self.profile_credentials(editor, profile, writable, window, cx))
+                        .child(self.terminal_options(editor, writable, window, cx)),
+                )
+            })
+            .when(profile.telnet.enabled, |body| {
+                body.child(self.telnet_fields(editor, profile, cx))
+            })
+            .when(
+                writable && (!profile.ssh_enabled || !profile.telnet.enabled),
+                |body| body.child(self.add_protocol(editor, profile, cx)),
             )
     }
 
@@ -433,8 +426,10 @@ impl Hosts {
     fn editor_connection_allowed(&self, editor: &Editor, cx: &App) -> bool {
         self.can_edit_draft()
             && editor.profile.as_ref().is_some_and(|profile| {
-                !profile.agent_forwarding.saving
-                    && (!profile.credentials.username_invalid()
+                (profile.ssh_enabled || profile.telnet.enabled)
+                    && !profile.agent_forwarding.saving
+                    && (!profile.ssh_enabled
+                        || !profile.credentials.username_invalid()
                         || self.uses_shared_team_credentials(editor, cx))
             })
     }

@@ -179,6 +179,7 @@ impl Hosts {
         });
         let keychain_update = cx.observe_in(&keychain, window, |this, keychain, window, cx| {
             this.update_key_display(window, cx);
+            this.refresh_telnet_credentials(window, cx);
             if keychain.read(cx).has_save_error() {
                 this.cancel_deferred_close();
             }

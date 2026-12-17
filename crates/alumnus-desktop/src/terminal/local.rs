@@ -11,7 +11,7 @@ use tokio_util::sync::DropGuard;
 use super::{
     Terminal, TerminalAppearance,
     appearance::{appearance_controls, appearance_rail_body},
-    local_pty, serial,
+    local_pty, serial, telnet,
 };
 use crate::{
     appearance::{Appearance, terminal_preferences},
@@ -25,11 +25,13 @@ pub(crate) use super::local_pty::default_shell;
 enum State {
     Starting,
     Running,
+    Disconnected,
     Exited(Result<ExitStatus, String>),
 }
 
 pub(super) enum Event {
     Started,
+    Disconnected,
     Output(Vec<u8>),
     Exited(Result<ExitStatus, String>),
 }
@@ -38,6 +40,7 @@ pub(super) type Transport = (mpsc::Sender<Command>, mpsc::Receiver<Event>, DropG
 
 pub(crate) enum Source {
     Shell(PathBuf),
+    Telnet(telnet::Target, Option<telnet::Login>),
     Serial(
         serial2_tokio::SerialPort,
         TerminalEncoding,
@@ -54,12 +57,17 @@ pub(crate) struct LocalTerminal {
     appearance: TerminalAppearance,
     show_font_settings: bool,
     serial: bool,
+    pub(crate) telnet: Option<telnet::Target>,
     scroll: ScrollHandle,
     _cancel: DropGuard,
     _output: Task<()>,
 }
 
 impl LocalTerminal {
+    pub(crate) fn connected(&self) -> bool {
+        matches!(self.state, State::Running)
+    }
+
     pub(crate) fn snippet_terminal(&self) -> &Entity<Terminal> {
         &self.terminal
     }
@@ -73,12 +81,27 @@ impl LocalTerminal {
         cx: &mut Context<Self>,
     ) -> Self {
         let defaults = terminal_preferences(cx);
-        let appearance = TerminalAppearance {
+        let mut appearance = TerminalAppearance {
             theme: defaults.theme,
             font_size: defaults.font_size,
         };
         let is_serial = matches!(source, Source::Serial(..));
+        let mut telnet = None;
+        let mut backspace = BackspaceMode::default();
         let ((commands, mut events, cancel), encoding, recording) = match source {
+            Source::Telnet(target, login) => {
+                let address = alumnus_sync_protocol::host_port(&target.host, target.port);
+                let recording = crate::session_logs::Recording::start("Telnet", address, cx);
+                appearance.theme = target.theme.unwrap_or(defaults.theme);
+                backspace = target.backspace;
+                let encoding = target.encoding;
+                telnet = Some(target.clone());
+                (
+                    telnet::spawn(runtime, target, defaults.emulation, login),
+                    encoding,
+                    recording,
+                )
+            }
             Source::Shell(path) => {
                 let name = path
                     .file_name()
@@ -101,7 +124,7 @@ impl LocalTerminal {
                 commands.clone(),
                 &messages,
                 appearance,
-                BackspaceMode::Default,
+                backspace,
                 encoding,
                 cx,
             )
@@ -124,12 +147,21 @@ impl LocalTerminal {
                             match event {
                                 Event::Started => {
                                     this.recording.connected();
+                                    if let Some(target) = &this.telnet {
+                                        crate::library_usage::record(vec![target.usage.clone()], cx);
+                                    }
                                     this.state = State::Running;
                                     state_changed = true;
                                     terminal.set_connected(true, cx);
                                 }
                                 Event::Output(bytes) => {
                                     state_changed |= terminal.receive(&bytes, &mut replies, Some(&mut this.recording), window, cx);
+                                }
+                                Event::Disconnected => {
+                                    this.recording.finish(None);
+                                    this.state = State::Disconnected;
+                                    state_changed = true;
+                                    terminal.set_connected(false, cx);
                                 }
                                 Event::Exited(result) => {
                                     let outcome = match &result {
@@ -179,6 +211,7 @@ impl LocalTerminal {
             appearance,
             show_font_settings: false,
             serial: is_serial,
+            telnet,
             scroll: ScrollHandle::new(),
             _cancel: cancel,
             _output: output,
@@ -197,7 +230,7 @@ impl LocalTerminal {
         match &self.state {
             State::Starting => SessionTabStatus::Connecting,
             State::Exited(Err(_)) => SessionTabStatus::Failed,
-            State::Running | State::Exited(Ok(_)) => SessionTabStatus::Idle,
+            State::Running | State::Disconnected | State::Exited(Ok(_)) => SessionTabStatus::Idle,
         }
     }
 
@@ -233,6 +266,14 @@ impl LocalTerminal {
 impl Render for LocalTerminal {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let status = match &self.state {
+            State::Starting if self.telnet.is_some() => {
+                Some((self.text(tr!("telnet_connecting")), MUTED))
+            }
+            State::Disconnected => Some((self.text(tr!("telnet_closed")), MUTED)),
+            State::Exited(Err(error)) if self.telnet.is_some() => Some((
+                self.text(tr!("telnet_failed", reason = error.as_str())),
+                ERROR,
+            )),
             State::Starting if self.serial => Some((self.text(tr!("serial_opening")), MUTED)),
             State::Starting => Some((self.text(tr!("local_terminal_starting")), MUTED)),
             State::Running => None,

@@ -305,10 +305,24 @@ impl Hosts {
         self.removing_records = true;
         self.error = None;
         cx.notify();
+        let login_vault = self.keychain.read(cx).login_vault(library.connection());
         let work = self.runtime.spawn(async move {
-            records
+            let mut outcome = records
                 .execute(&store, replica.as_deref(), scope.as_deref(), linked_logins)
-                .await
+                .await?;
+            if let Some(scope) = scope {
+                for document in records.records() {
+                    if outcome.removed.contains(&document.key())
+                        && let Some(id) = crate::credentials::telnet_profile_id(&scope, document)
+                    {
+                        outcome.credentials_cleaned &= match &login_vault {
+                            Some(vault) => vault.forget_telnet_login(&id).await.is_ok(),
+                            None => false,
+                        };
+                    }
+                }
+            }
+            Ok::<_, alumnus_client_core::credentials::RemovalError>(outcome)
         });
         cx.spawn_in(window, async move |session, cx| {
             let result = work.await;

@@ -230,6 +230,20 @@ mod reconciling {
     }
 
     #[test]
+    fn replacing_an_ssh_profile_does_not_overwrite_a_telnet_host() {
+        let mut telnet = existing_profile(1, "router.test", None, None);
+        if let Document::Profile { terminal, .. } = &mut telnet {
+            terminal.ssh_disabled = true;
+            terminal.telnet = Some(Default::default());
+        }
+        let mut preview = Preview::default();
+        import_host(&mut preview, "router.test", "alice", &[]);
+        let result = reconcile(preview.documents(), &[telnet], Mode::Replace);
+        assert_eq!(result.changes.added.len(), 1);
+        assert!(result.changes.updated.is_empty());
+    }
+
+    #[test]
     fn hosts_match_on_canonical_address_default_port_and_username() {
         let existing = [
             existing_profile(1, "Server.EXAMPLE", None, None),

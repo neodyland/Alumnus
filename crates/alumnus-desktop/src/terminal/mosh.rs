@@ -82,6 +82,7 @@ async fn run(path: PathBuf, session: mosh::ClientSession) -> Result<Option<u32>,
         let mut startup = Some((host_fingerprint, rejected_environment));
         while let Some(event) = output.recv().await {
             match event {
+                PtyEvent::Disconnected => return Err(mosh::Error::ClientFailed.into()),
                 PtyEvent::Started => {
                     if let Some((host_fingerprint, rejected_environment)) = startup.take() {
                         events

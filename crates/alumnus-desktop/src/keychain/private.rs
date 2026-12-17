@@ -115,6 +115,7 @@ pub(super) struct PrivateKeychain {
     pub(super) unlock: Option<Unlock>,
     pub(super) refreshing: Option<Task<()>>,
     pub(super) refresh_requested: bool,
+    pub(super) published: u64,
     pub(super) sync_status: HashMap<Uuid, Status>,
     pub status: Option<String>,
     pub(super) issues: Vec<(Uuid, SyncIssue)>,
@@ -154,6 +155,27 @@ impl PrivateKeychain {
 }
 
 impl Keychain {
+    pub(crate) fn private_generation(&self) -> u64 {
+        self.private.published
+    }
+
+    pub(crate) fn login_vault(&self, connection: Option<Uuid>) -> Option<PrivateVault> {
+        self.private
+            .destination(connection.map_or(PrivateLocation::Local, PrivateLocation::Personal))
+            .map(|destination| destination.vault)
+    }
+
+    pub(crate) fn telnet_identities(
+        &self,
+        connection: Option<Uuid>,
+    ) -> impl Iterator<Item = (Uuid, &Identity)> {
+        self.private
+            .identities
+            .iter()
+            .filter(move |record| record.location.connection() == connection)
+            .map(|record| (record.document.key().id, &record.identity))
+    }
+
     pub(crate) fn set_personal_credentials(
         &mut self,
         connections: Vec<PersonalCredentials>,

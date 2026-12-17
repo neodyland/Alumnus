@@ -100,6 +100,7 @@ impl Hosts {
             host,
             username,
             port,
+            terminal,
             ..
         } = document
         else {
@@ -109,7 +110,13 @@ impl Hosts {
             *port,
             &self.profile_group_defaults(library, document),
         );
-        let endpoint = self.endpoint_summary(host, port, username);
+        let endpoint = if terminal.ssh_disabled {
+            terminal
+                .telnet
+                .map(|t| format!("Telnet {}", alumnus_sync_protocol::host_port(host, t.port)))?
+        } else {
+            self.endpoint_summary(host, port, username)
+        };
         let detail = self.vault_summary(library, endpoint);
         Some(SearchResult {
             name: name.clone(),
@@ -149,6 +156,10 @@ impl Hosts {
         results.extend(self.shell.tabs.iter().filter_map(|tab| {
             let name = tab.label(cx);
             let detail = match &tab.pane {
+                TabPane::Protocol(_) => self.text(tr!("choose_protocol")),
+                TabPane::Local { terminal, .. } if terminal.read(cx).telnet.is_some() => {
+                    self.text(tr!("telnet"))
+                }
                 TabPane::Session { .. } => self.text(tr!("open_ssh_tab")),
                 TabPane::Local { .. } | TabPane::SerialSetup { .. } => {
                     if tab.is_serial(cx) {

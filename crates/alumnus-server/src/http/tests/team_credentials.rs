@@ -557,7 +557,13 @@ async fn shared_host_credentials_are_private_to_members_and_separate_from_sync(p
         group_id: None,
         backspace: None,
         jump_hosts: None,
-        terminal: Default::default(),
+        terminal: TerminalSettings {
+            telnet: Some(alumnus_sync_protocol::TelnetSettings {
+                port: 22,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
         proxy: None,
         tags: Vec::new(),
         use_host_defaults: false,
@@ -654,6 +660,79 @@ async fn shared_host_credentials_are_private_to_members_and_separate_from_sync(p
                 .any(|window| window == secret.as_bytes())
         );
     }
+
+    let telnet = alumnus_sync_protocol::CredentialProtocol::Telnet;
+    let mut telnet_update = TeamCredentialUpdate {
+        revision: None,
+        credentials: Some(TeamHostCredentials {
+            key: None,
+            username: "telnet-user".into(),
+            password: Some(Zeroizing::new("telnet-secret".into())),
+            ..credentials.clone()
+        }),
+    };
+    assert!(
+        api.set_team_host_credentials_for(&owner, team.id, host, telnet, &update)
+            .await
+            .is_err()
+    );
+    assert!(
+        api.set_team_host_credentials_for(&viewer, team.id, host, telnet, &telnet_update)
+            .await
+            .is_err()
+    );
+    let telnet_revision = api
+        .set_team_host_credentials_for(&editor, team.id, host, telnet, &telnet_update)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(revision, telnet_revision);
+    let saved = api
+        .team_host_credentials_for(&viewer, team.id, host, telnet)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(Some(saved.credentials) == telnet_update.credentials);
+    assert!(
+        api.team_host_credentials_for(&outsider, team.id, host, telnet)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        api.team_host_credentials(&owner, team.id, host)
+            .await
+            .unwrap()
+            .unwrap()
+            .revision,
+        revision
+    );
+    assert!(
+        api.set_team_host_credentials_for(&editor, team.id, host, telnet, &telnet_update)
+            .await
+            .is_err()
+    );
+    telnet_update.revision = Some(telnet_revision);
+    telnet_update.credentials.as_mut().unwrap().port = 23;
+    assert!(
+        api.set_team_host_credentials_for(&editor, team.id, host, telnet, &telnet_update)
+            .await
+            .is_err()
+    );
+    let sealed: Vec<u8> = sqlx::query_scalar(
+        "SELECT ciphertext FROM team_host_credentials WHERE protocol = 'telnet'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(
+        !sealed
+            .windows(b"telnet-secret".len())
+            .any(|w| w == b"telnet-secret")
+    );
+    assert_eq!(
+        team_api.snapshot(&owner).await.unwrap().records,
+        vec![record.clone()]
+    );
 
     api.set_vault_archived(&owner, team.id, true).await.unwrap();
     assert_eq!(

@@ -285,6 +285,7 @@ impl Keychain {
     }
 
     fn publish_private(&mut self, location: PrivateLocation, records: Vec<Record>) {
+        self.private.published = self.private.published.wrapping_add(1);
         let old_keys = self
             .private
             .keys

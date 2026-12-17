@@ -415,6 +415,21 @@ impl Hosts {
             editor.save_error = None;
         }
         let write = request.clone();
+        let old_telnet = (|| {
+            let library = match write.target {
+                SaveTarget::Local(_) => Library::Local,
+                SaveTarget::Cloud(library, _) => library,
+            };
+            let scope = self.credential_scope(library)?;
+            let old = crate::credentials::telnet_profile_id(&scope, write.original.as_ref()?)?;
+            (crate::credentials::telnet_profile_id(&scope, &write.document).as_ref() != Some(&old))
+                .then(|| {
+                    (
+                        self.keychain.read(cx).login_vault(library.connection()),
+                        old,
+                    )
+                })
+        })();
         let old_proxy = (|| {
             let previous = write
                 .original
@@ -510,6 +525,12 @@ impl Hosts {
                     tokio::task::spawn_blocking(move || ProxyLogin::save(&old, None).is_ok())
                         .await
                         .unwrap_or(false);
+            }
+            if accepted && let Some((vault, old)) = old_telnet {
+                cleaned &= match vault {
+                    Some(vault) => vault.forget_telnet_login(&old).await.is_ok(),
+                    None => false,
+                };
             }
             Ok(SaveOutcome {
                 view,

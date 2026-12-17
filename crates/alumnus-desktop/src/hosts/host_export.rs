@@ -41,6 +41,7 @@ struct Summary {
     unreadable_secrets: usize,
     locked_keys: usize,
     excluded_proxy_logins: usize,
+    has_telnet: bool,
 }
 
 struct Exported {
@@ -434,6 +435,9 @@ impl ExportPanel {
             lines.push(self.text(tr!("export_session_passwords_excluded")));
         }
         let mut warnings = Vec::new();
+        if summary.has_telnet {
+            warnings.push(self.text(tr!("backup_telnet_excluded")));
+        }
         if summary.excluded_proxy_logins != 0 {
             warnings.push(self.text(tr!(
                 "backup_proxy_logins_excluded",
@@ -492,7 +496,10 @@ async fn write(job: Job) -> Result<Summary, backup::Error> {
     };
     for document in &export.documents {
         match document {
-            Document::Profile { .. } => summary.hosts += 1,
+            Document::Profile { terminal, .. } => {
+                summary.hosts += 1;
+                summary.has_telnet |= terminal.telnet.is_some();
+            }
             Document::Group { .. } => summary.groups += 1,
             Document::Snippet { .. } => summary.snippets += 1,
             Document::ForwardingRule { .. } => summary.rules += 1,

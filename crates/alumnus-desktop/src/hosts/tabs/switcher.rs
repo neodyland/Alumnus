@@ -121,6 +121,7 @@ impl Hosts {
         rows.extend(self.shell.tabs.iter().filter_map(|tab| {
             let icon = match &tab.pane {
                 TabPane::Launcher(_) => IconName::Plus,
+                TabPane::Protocol(_) => IconName::Server,
                 TabPane::Local { .. } if !tab.is_serial(cx) => IconName::SquareTerminal,
                 TabPane::Local { .. } | TabPane::SerialSetup { .. } => SERIAL_ICON,
                 TabPane::Session { .. } => IconName::Server,

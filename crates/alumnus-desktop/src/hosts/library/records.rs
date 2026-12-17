@@ -488,7 +488,7 @@ impl Hosts {
             .child(
                 self.toolbar(
                     profiles.len() == 1,
-                    !profiles.is_empty(),
+                    profiles.iter().any(|(_, doc)| doc.ssh_enabled()),
                     profiles
                         .iter()
                         .any(|(library, _)| self.can_select_hosts(*library)),
@@ -693,6 +693,7 @@ impl Hosts {
             port,
             username,
             tags,
+            terminal,
             ..
         } = record
         else {
@@ -719,7 +720,13 @@ impl Hosts {
             }
             Library::Team(_, _) => library.label(self),
         };
-        let summary = if username.is_empty() {
+        let summary = if terminal.ssh_disabled {
+            if terminal.telnet.is_some() {
+                format!("Telnet · {storage}")
+            } else {
+                self.text(tr!("no_protocol"))
+            }
+        } else if username.is_empty() {
             self.text(tr!("host_card_storage", storage = storage.as_str()))
         } else {
             self.text(tr!(
@@ -733,6 +740,24 @@ impl Hosts {
             host = host.as_str(),
             port = port.to_string()
         ));
+        let (summary, endpoint) = match terminal.telnet {
+            Some(settings) => {
+                let telnet = format!(
+                    "Telnet {}",
+                    alumnus_sync_protocol::host_port(host, settings.port)
+                );
+                if terminal.ssh_disabled {
+                    (summary, telnet)
+                } else {
+                    (
+                        format!("Telnet · {summary}"),
+                        format!("{endpoint} · {telnet}"),
+                    )
+                }
+            }
+            None if terminal.ssh_disabled => (summary, host.clone()),
+            None => (summary, endpoint),
+        };
         let tooltip = self.text(tr!(
             "vault_record_summary",
             summary = endpoint.as_str(),

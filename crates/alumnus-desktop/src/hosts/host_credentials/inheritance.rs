@@ -119,7 +119,13 @@ impl Hosts {
         cx: &Context<Self>,
     ) -> Div {
         let editable = writable && self.can_edit_draft();
-        let storage = self.team_credential_storage(editor, profile, editable, cx);
+        let storage = self.team_credential_storage(
+            editor,
+            profile,
+            editable,
+            alumnus_sync_protocol::CredentialProtocol::Ssh,
+            cx,
+        );
         if self.uses_shared_team_credentials(editor, cx) {
             return div().children(storage);
         }

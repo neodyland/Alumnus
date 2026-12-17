@@ -242,7 +242,9 @@ impl Hosts {
                 TabPane::Local { terminal, .. } => {
                     terminal.update(cx, |terminal, cx| terminal.panel_content(cx))
                 }
-                TabPane::Launcher(_) | TabPane::SerialSetup { .. } => return None,
+                TabPane::Protocol(_) | TabPane::Launcher(_) | TabPane::SerialSetup { .. } => {
+                    return None;
+                }
             },
         };
         let rail = appearance_rail(window, !open)

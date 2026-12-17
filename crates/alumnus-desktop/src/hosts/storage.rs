@@ -369,6 +369,16 @@ impl Hosts {
                 return;
             }
         };
+        if let Some(profile) = &editor.profile
+            && (profile.telnet.dirty(cx)
+                || profile.telnet.error
+                || original.telnet_endpoint() != document.telnet_endpoint())
+        {
+            self.error = Some(self.text(tr!("telnet_save_before_move")));
+            self.flush_editor(cx);
+            cx.notify();
+            return;
+        }
         let source = editor.library;
         let is_group = editor.profile.is_none();
         let old_id = original.key().id;
@@ -467,8 +477,19 @@ impl Hosts {
             source,
             destination,
         };
-        if proxies.is_empty() {
-            self.review_storage_move(route, transfer, origin, Vec::new(), window, cx);
+        let telnet: Vec<_> = transfer
+            .items()
+            .filter(|_| source.connection() != destination.connection())
+            .filter_map(|item| {
+                Some((
+                    item.source.key(),
+                    crate::credentials::telnet_profile_id(&scope, &item.source)?,
+                ))
+            })
+            .collect();
+        let vault = self.keychain.read(cx).login_vault(source.connection());
+        if proxies.is_empty() && telnet.is_empty() {
+            self.review_storage_move(route, transfer, origin, Default::default(), window, cx);
             return;
         }
         let available: std::collections::HashSet<_> = self
@@ -478,7 +499,7 @@ impl Hosts {
             .into_iter()
             .map(|(id, _)| id)
             .collect();
-        let inspect = self.runtime.spawn_blocking(move || {
+        let proxies = self.runtime.spawn_blocking(move || {
             let mut detached = Vec::new();
             for (key, id) in proxies {
                 match ProxyLogin::load(&id)? {
@@ -489,6 +510,23 @@ impl Hosts {
             }
             Ok::<_, alumnus_client_core::credentials::CredentialError>(detached)
         });
+        let inspect = self.runtime.spawn(async move {
+            let proxies = proxies.await.ok()?.ok()?;
+            let mut identities = Vec::new();
+            for (key, id) in telnet {
+                if vault
+                    .as_ref()?
+                    .telnet_login(&id)
+                    .await
+                    .ok()?
+                    .identity
+                    .is_some()
+                {
+                    identities.push(key);
+                }
+            }
+            Some((proxies, identities))
+        });
         self.pending = true;
         cx.notify();
         cx.spawn_in(window, async move |hosts, cx| {
@@ -496,11 +534,11 @@ impl Hosts {
             let _ = hosts.update_in(cx, |hosts, window, cx| {
                 hosts.pending = false;
                 match result {
-                    Ok(Ok(detached)) => {
+                    Ok(Some(detached)) => {
                         hosts.review_storage_move(route, transfer, origin, detached, window, cx)
                     }
                     _ => {
-                        hosts.error = Some(hosts.text(tr!("proxy_credentials_load_failed")));
+                        hosts.error = Some(hosts.text(tr!("host_credentials_load_failed")));
                         cx.notify();
                     }
                 }
@@ -514,17 +552,27 @@ impl Hosts {
         route: StorageRoute,
         mut transfer: StorageMove,
         origin: MoveOrigin,
-        detached_proxies: Vec<EntityKey>,
+        detached: (Vec<EntityKey>, Vec<EntityKey>),
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let references = self.prepare_move_references(
+        let mut references = self.prepare_move_references(
             route.source,
             route.destination,
             &mut transfer,
-            &detached_proxies,
+            &detached.0,
             cx,
         );
+        for item in transfer
+            .items()
+            .filter(|item| detached.1.contains(&item.source.key()))
+        {
+            references.detached.push(format!(
+                "{} · Telnet · {}",
+                self.document_summary(&item.source),
+                self.text(tr!("identity_field"))
+            ));
+        }
         // Shared credentials can change remotely before the source deletions sync.
         let warn_shared_credentials = matches!(route.source, Library::Team(..))
             && transfer
@@ -590,10 +638,25 @@ impl Hosts {
         let authorization = self.cloud.move_authorization(destination);
         let mut credentials = Vec::new();
         let mut moved_hosts = Vec::new();
+        let login_source = self.keychain.read(cx).login_vault(source.connection());
+        let login_destination = self.keychain.read(cx).login_vault(destination.connection());
+        let mut telnet_moves = Vec::new();
         let mut group_proxy_logins = Vec::new();
         let destination_groups =
             Self::move_destination_groups(self.library_documents(destination), &transfer);
         for item in transfer.items() {
+            if let (Some(from), Some(to)) = (
+                crate::credentials::telnet_profile_id(&source_scope, &item.source),
+                crate::credentials::telnet_profile_id(&destination_scope, &item.destination),
+            ) && from != to
+            {
+                if item.source.telnet_endpoint() != item.destination.telnet_endpoint() {
+                    self.error = Some(self.text(tr!("telnet_save_before_move")));
+                    cx.notify();
+                    return;
+                }
+                telnet_moves.push((from, to));
+            }
             if let Document::Group { id, .. } = &item.source
                 && let Some(proxy) = item
                     .source
@@ -694,10 +757,26 @@ impl Hosts {
                 );
             }
             transfer.set_identity_link_edits(identity_links);
+            let telnet = if telnet_moves.is_empty() {
+                None
+            } else {
+                Some(
+                    alumnus_client_core::private_vault::TelnetTransfer::prepare(
+                        login_source.ok_or(MoveFailure::Credentials)?,
+                        login_destination.ok_or(MoveFailure::Credentials)?,
+                        telnet_moves,
+                    )
+                    .await
+                    .map_err(|_| MoveFailure::Credentials)?,
+                )
+            };
             let mut result = if let Some(replica) = &destination_replica
                 && (matches!(destination, Library::Team(_, _)) || source_replica.is_some())
             {
                 let Some(authorization) = authorization else {
+                    if let Some(telnet) = telnet {
+                        telnet.finish(false).await;
+                    }
                     return Err(MoveFailure::Offline);
                 };
                 let mut authorization = authorization.lock().await;
@@ -723,6 +802,15 @@ impl Hosts {
                     .move_with_credentials(direction, transfer, credentials)
                     .await
             };
+            if let Some(telnet) = telnet {
+                match &mut result {
+                    Ok((_, cleaned)) => *cleaned &= telnet.finish(true).await,
+                    Err(MoveFailure::Unconfirmed) => {}
+                    Err(_) => {
+                        telnet.finish(false).await;
+                    }
+                }
+            }
             if let Ok((_, cleaned)) = &mut result
                 && !group_proxy_logins.is_empty()
             {

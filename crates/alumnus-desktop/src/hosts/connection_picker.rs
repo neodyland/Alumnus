@@ -303,7 +303,8 @@ impl Hosts {
                     return false;
                 };
                 let ancestors = || group_ancestors(self.library_documents(*library), *group_id);
-                picker.in_vault(*library)
+                record.ssh_enabled()
+                    && picker.in_vault(*library)
                     && picker.group.is_none_or(|(selected, id)| {
                         *library == selected && ancestors().any(|group| group.key().id == id)
                     })

@@ -650,6 +650,7 @@ mod tests {
             loop {
                 match events.recv().await.expect("shell event") {
                     Event::Started => panic!("shell started twice"),
+                    Event::Disconnected => panic!("unexpected network disconnect"),
                     Event::Output(bytes) => output.extend(bytes),
                     Event::Exited(status) => {
                         receipt.await.unwrap();

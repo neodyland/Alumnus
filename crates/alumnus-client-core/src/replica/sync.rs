@@ -148,10 +148,11 @@ impl Replica {
         Ok((state.documents(), state.sync_issues()))
     }
 
-    pub(crate) async fn has_synced_ssh_endpoint(
+    pub(crate) async fn has_synced_endpoint(
         &self,
         host: EntityKey,
         target: &Target,
+        protocol: alumnus_sync_protocol::CredentialProtocol,
     ) -> Result<bool, Error> {
         let state = self.state().await?;
         let unresolved = state.entries.iter().any(|entry| {
@@ -165,8 +166,17 @@ impl Replica {
             documents
                 .iter()
                 .find(|document| document.key() == host)
-                .and_then(|document| profile_target_in(document, documents))
-                .is_some_and(|(_, saved)| saved.host == target.host && saved.port == target.port)
+                .is_some_and(|document| match protocol {
+                    alumnus_sync_protocol::CredentialProtocol::Ssh => {
+                        document.ssh_enabled()
+                            && profile_target_in(document, documents).is_some_and(|(_, saved)| {
+                                saved.host == target.host && saved.port == target.port
+                            })
+                    }
+                    alumnus_sync_protocol::CredentialProtocol::Telnet => {
+                        document.telnet_endpoint() == Some((target.host.as_str(), target.port))
+                    }
+                })
         };
         Ok(!unresolved
             && matches_endpoint(&state.remote_documents())

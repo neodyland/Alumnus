@@ -307,6 +307,38 @@ pub(super) async fn two_devices_sync_an_identity_and_key_with_the_same_recovery_
         .contains("vault-fixture-password")
     );
 
+    use alumnus_client_core::private_vault::TelnetLogin;
+    let telnet = TelnetLogin {
+        username: Some("telnet-user".into()),
+        password: Some(Zeroizing::new("telnet-fixture-password".into())),
+        identity: None,
+    };
+    let binding = "telnet-host-binding";
+    first
+        .set_telnet_login(binding, &TelnetLogin::default(), telnet.clone())
+        .await
+        .unwrap();
+    first_replica.synchronize(&access).await.unwrap();
+    second_replica.synchronize(&access).await.unwrap();
+    assert!(second.telnet_login(binding).await.unwrap() == telnet);
+    let wire =
+        serde_json::to_string(&fixture.api.credentials().snapshot(&access).await.unwrap()).unwrap();
+    for secret in ["telnet-user", "telnet-fixture-password", binding] {
+        assert!(!wire.contains(secret));
+    }
+    let linked = TelnetLogin {
+        identity: Some(identity_id),
+        ..Default::default()
+    };
+    second
+        .set_telnet_login(binding, &telnet, linked.clone())
+        .await
+        .unwrap();
+    second_replica.synchronize(&access).await.unwrap();
+    first_replica.synchronize(&access).await.unwrap();
+    assert!(first.telnet_login(binding).await.unwrap() == linked);
+    first.forget_telnet_login(binding).await.unwrap();
+
     first.delete(saved).await.unwrap();
     first_replica.synchronize(&access).await.unwrap();
     second_replica.synchronize(&access).await.unwrap();

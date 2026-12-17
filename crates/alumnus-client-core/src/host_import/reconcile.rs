@@ -62,7 +62,8 @@ pub struct Reconciled {
 enum Identity {
     Host {
         address: String,
-        port: u16,
+        ssh_port: Option<u16>,
+        telnet_port: Option<u16>,
         username: String,
     },
     Group {
@@ -111,11 +112,12 @@ fn identities<'a>(
 ) -> impl Iterator<Item = (Identity, &'a Document)> {
     documents.iter().filter_map(move |document| {
         let identity = match document {
-            Document::Profile { id, .. } => {
+            Document::Profile { id, terminal, .. } => {
                 let (_, target) = profile_target_in(document, documents)?;
                 Identity::Host {
                     address: address(&target.host),
-                    port: target.port,
+                    ssh_port: document.ssh_enabled().then_some(target.port),
+                    telnet_port: terminal.telnet.map(|settings| settings.port),
                     username: usernames
                         .get(id)
                         .unwrap_or(&target.username)
@@ -239,6 +241,7 @@ pub fn reconcile_with_usernames(
                     host,
                     port,
                     username,
+                    terminal,
                     tags,
                     group_id,
                     ..
@@ -248,6 +251,7 @@ pub fn reconcile_with_usernames(
                     host: existing_host,
                     port: existing_port,
                     username: existing_username,
+                    terminal: existing_terminal,
                     tags: existing_tags,
                     ..
                 },
@@ -256,6 +260,7 @@ pub fn reconcile_with_usernames(
                 existing_host.clone_from(host);
                 *existing_port = *port;
                 existing_username.clone_from(username);
+                existing_terminal.telnet = terminal.telnet;
                 existing_tags.clone_from(tags);
                 if let Some(group) = group_id {
                     updated.set_parent_group(remap(*group));

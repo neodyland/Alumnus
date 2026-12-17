@@ -24,6 +24,8 @@ mod fields;
 mod identity_picker;
 mod inheritance;
 mod team;
+mod telnet;
+pub(in crate::hosts) use telnet::load_login as load_telnet_login;
 
 mod form;
 

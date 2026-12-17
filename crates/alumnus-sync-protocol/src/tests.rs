@@ -175,6 +175,43 @@ fn profile(host: &str, port: u16) -> Document {
 }
 
 #[test]
+fn telnet_settings_round_trip_without_changing_legacy_ssh_profiles() {
+    let mut doc = profile("router.test", 2222);
+    assert!(doc.ssh_enabled());
+    assert!(
+        serde_json::to_value(&doc)
+            .unwrap()
+            .get("terminal")
+            .is_none()
+    );
+    let Document::Profile { terminal, .. } = &mut doc else {
+        unreachable!()
+    };
+    terminal.ssh_disabled = true;
+    terminal.telnet = Some(TelnetSettings {
+        port: 2323,
+        encoding: Some(TerminalEncoding::ShiftJis),
+        theme: Some(TerminalTheme::Forest),
+    });
+    doc.validate().unwrap();
+    let mut json = serde_json::to_value(&doc).unwrap();
+    assert_eq!(
+        serde_json::from_value::<Document>(json.clone()).unwrap(),
+        doc
+    );
+    assert!(!doc.ssh_enabled());
+    json["terminal"]["telnet"]["port"] = serde_json::json!(0);
+    assert_eq!(
+        serde_json::from_value::<Document>(json.clone())
+            .unwrap()
+            .validate(),
+        Err(InvalidField::Port)
+    );
+    json["terminal"]["telnet"]["password"] = serde_json::json!("not a sync field");
+    assert!(serde_json::from_value::<Document>(json).is_err());
+}
+
+#[test]
 fn host_documents_distinguish_inherited_and_explicit_terminal_settings() {
     let mut json = serde_json::json!({
         "kind": "profile",
@@ -196,6 +233,7 @@ fn host_documents_distinguish_inherited_and_explicit_terminal_settings() {
                 startup_snippet: None,
                 ref environment,
                 mosh: None,
+                ..
             },
             ref tags,
             ..
@@ -223,6 +261,7 @@ fn host_documents_distinguish_inherited_and_explicit_terminal_settings() {
                 startup_snippet: Some(id),
                 ref environment,
                 mosh: Some(true),
+                ..
             },
             ..
         } if id == snippet && environment == &[EnvironmentVariable {

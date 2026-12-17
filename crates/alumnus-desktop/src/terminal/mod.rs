@@ -16,6 +16,7 @@ mod render;
 mod search;
 pub(crate) mod serial;
 mod shell;
+pub(crate) mod telnet;
 
 pub use appearance::TerminalAppearance;
 pub use emulator::{START_SIZE, Terminal, TerminalFont};

@@ -2,6 +2,7 @@ use super::{
     extract::{ApiJson, ApiParameter},
     *,
 };
+use alumnus_sync_protocol::CredentialProtocol;
 
 pub struct AppState {
     pub sync: SyncService,
@@ -63,22 +64,8 @@ pub fn router_with_proxy(
             post(exchange_interface_theme),
         )
         .route("/vaults", get(team_vaults).post(create_vault))
-        .route(
-            "/vaults/{vault}/hosts/{host}/credentials",
-            get(team_host_credentials)
-                .put(set_team_host_credentials)
-                .layer(DefaultBodyLimit::max(
-                    alumnus_sync_protocol::MAX_TEAM_CREDENTIAL_REQUEST,
-                )),
-        )
-        .route(
-            "/vaults/{vault}/hosts/{host}/credentials/connection",
-            get(team_host_credentials),
-        )
-        .route(
-            "/vaults/{vault}/hosts/{host}/credentials/edit",
-            get(team_host_credential_record),
-        )
+        .merge(credential_routes(CredentialProtocol::Ssh))
+        .merge(credential_routes(CredentialProtocol::Telnet))
         .route("/vaults/{id}/archive", put(set_vault_archive))
         .merge(join)
         .route(
@@ -388,8 +375,25 @@ pub(super) async fn operation(
     Ok(Json(change).into_response())
 }
 
+fn credential_routes(protocol: CredentialProtocol) -> Router<Arc<AppState>> {
+    let path = format!("/vaults/{{vault}}/hosts/{{host}}/{}", protocol.resource());
+    Router::new()
+        .route(
+            &path,
+            get(team_host_credentials)
+                .put(set_team_host_credentials)
+                .layer(DefaultBodyLimit::max(
+                    alumnus_sync_protocol::MAX_TEAM_CREDENTIAL_REQUEST,
+                )),
+        )
+        .route(&format!("{path}/connection"), get(team_host_credentials))
+        .route(&format!("{path}/edit"), get(team_host_credential_record))
+        .layer(Extension(protocol))
+}
+
 async fn team_host_credentials(
     State(state): State<Arc<AppState>>,
+    Extension(protocol): Extension<CredentialProtocol>,
     Extension(principal): Extension<Principal>,
     ApiParameter(Path((vault, host))): ApiParameter<Path<(Uuid, Uuid)>>,
 ) -> Result<Json<Option<TeamCredentialRecord<Zeroizing<String>>>>, Error> {
@@ -397,13 +401,14 @@ async fn team_host_credentials(
     Ok(Json(
         state
             .sync
-            .team_host_credentials(account, vault, host)
+            .team_host_credentials(account, vault, host, protocol)
             .await?,
     ))
 }
 
 async fn team_host_credential_record(
     State(state): State<Arc<AppState>>,
+    Extension(protocol): Extension<CredentialProtocol>,
     Extension(principal): Extension<Principal>,
     ApiParameter(Path((vault, host))): ApiParameter<Path<(Uuid, Uuid)>>,
 ) -> Result<Json<Option<TeamCredentialEditRecord<Zeroizing<String>>>>, Error> {
@@ -411,13 +416,14 @@ async fn team_host_credential_record(
     Ok(Json(
         state
             .sync
-            .team_host_credential_record(account, vault, host)
+            .team_host_credential_record(account, vault, host, protocol)
             .await?,
     ))
 }
 
 async fn set_team_host_credentials(
     State(state): State<Arc<AppState>>,
+    Extension(protocol): Extension<CredentialProtocol>,
     Extension(principal): Extension<Principal>,
     ApiParameter(Path((vault, host))): ApiParameter<Path<(Uuid, Uuid)>>,
     ApiJson(update): ApiJson<TeamCredentialUpdate<Zeroizing<String>>>,
@@ -426,7 +432,7 @@ async fn set_team_host_credentials(
     Ok(Json(
         state
             .sync
-            .set_team_host_credentials(account, vault, host, update)
+            .set_team_host_credentials(account, vault, host, protocol, update)
             .await?,
     ))
 }

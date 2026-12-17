@@ -190,6 +190,24 @@ pub fn identifier(parts: &[&str]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+pub fn telnet_id(scope: &str, id: Uuid, host: &str, port: u16) -> String {
+    identifier(&[
+        "telnet-v1",
+        scope,
+        &id.to_string(),
+        &canonical_host(alumnus_sync_protocol::unbracket_host(host)),
+        &port.to_string(),
+    ])
+}
+
+pub fn telnet_profile_id(
+    scope: &str,
+    document: &alumnus_sync_protocol::Document,
+) -> Option<String> {
+    let (host, port) = document.telnet_endpoint()?;
+    Some(telnet_id(scope, document.key().id, host, port))
+}
+
 pub fn profile_id(scope: &str, id: Uuid, target: &Target) -> String {
     identifier(&[
         scope,
@@ -327,6 +345,28 @@ pub(super) fn remove_passwords(ids: impl Iterator<Item = String>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn telnet_logins_are_separate_from_ssh_and_bound_to_the_endpoint() {
+        let id = Uuid::new_v4();
+        let login = telnet_id("local", id, "Router.test", 23);
+        assert_eq!(login, telnet_id("local", id, "router.test", 23));
+        assert_ne!(login, telnet_id("local", id, "router.test", 2323));
+        assert_ne!(login, telnet_id("local", id, "other.test", 23));
+        assert_ne!(login, telnet_id("team", id, "router.test", 23));
+        assert_ne!(
+            login,
+            profile_id(
+                "local",
+                id,
+                &Target {
+                    host: "router.test".into(),
+                    port: 23,
+                    username: String::new()
+                }
+            )
+        );
+    }
 
     #[test]
     fn a_chosen_key_replaces_only_the_saved_key() {

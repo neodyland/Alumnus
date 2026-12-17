@@ -10,6 +10,7 @@ pub(in crate::hosts) struct Tab {
 }
 
 pub(in crate::hosts) enum TabPane {
+    Protocol(Box<protocol::Choice>),
     Launcher(Launcher),
     SerialSetup {
         setup: Entity<SerialSetup>,
@@ -93,7 +94,7 @@ impl Tab {
         cx: &App,
     ) -> Option<Entity<crate::terminal::Terminal>> {
         match &self.pane {
-            TabPane::Launcher(_) | TabPane::SerialSetup { .. } => None,
+            TabPane::Protocol(_) | TabPane::Launcher(_) | TabPane::SerialSetup { .. } => None,
             TabPane::Local { terminal, .. } => Some(terminal.read(cx).snippet_terminal().clone()),
             TabPane::Session { session, .. } => session.read(cx).snippet_terminal().cloned(),
         }
@@ -102,7 +103,10 @@ impl Tab {
     pub fn session(&self) -> Option<&Entity<Session>> {
         match &self.pane {
             TabPane::Session { session, .. } => Some(session),
-            TabPane::Launcher(_) | TabPane::Local { .. } | TabPane::SerialSetup { .. } => None,
+            TabPane::Protocol(_)
+            | TabPane::Launcher(_)
+            | TabPane::Local { .. }
+            | TabPane::SerialSetup { .. } => None,
         }
     }
 
@@ -111,7 +115,7 @@ impl Tab {
         cx: &App,
     ) -> Option<Entity<crate::terminal::Terminal>> {
         match &self.pane {
-            TabPane::Launcher(_) | TabPane::SerialSetup { .. } => None,
+            TabPane::Protocol(_) | TabPane::Launcher(_) | TabPane::SerialSetup { .. } => None,
             TabPane::Local { terminal, .. } => Some(terminal.read(cx).snippet_terminal().clone()),
             TabPane::Session { session, .. } => session.read(cx).display_terminal().cloned(),
         }

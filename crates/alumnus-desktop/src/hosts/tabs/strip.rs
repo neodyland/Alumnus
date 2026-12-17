@@ -138,7 +138,7 @@ impl TabWidth {
 impl Tab {
     fn normal_width(&self) -> Pixels {
         match &self.pane {
-            TabPane::Launcher(_) => ACTIVE_WIDTH,
+            TabPane::Protocol(_) | TabPane::Launcher(_) => ACTIVE_WIDTH,
             TabPane::Local { .. } | TabPane::Session { .. } | TabPane::SerialSetup { .. } => {
                 px(196.)
             }
@@ -151,9 +151,10 @@ impl Hosts {
         let id = tab.id;
         let label = tab.label(cx);
         let selected = self.shell.active_tab == Some(id);
-        let local = matches!(&tab.pane, TabPane::Local { .. });
+        let local = matches!(&tab.pane, TabPane::Local { terminal, .. } if terminal.read(cx).telnet.is_none());
         let serial = tab.is_serial(cx);
         let status = match &tab.pane {
+            TabPane::Protocol(_) => Some(SessionTabStatus::AwaitingInput),
             TabPane::Launcher(_) => None,
             TabPane::Session { session, .. } => Some(session.read(cx).tab_status()),
             TabPane::Local { terminal, .. } => Some(terminal.read(cx).tab_status()),

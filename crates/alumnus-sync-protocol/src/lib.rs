@@ -200,6 +200,10 @@ pub enum TerminalTheme {
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TerminalSettings {
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ssh_disabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telnet: Option<TelnetSettings>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub encoding: Option<TerminalEncoding>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -210,6 +214,26 @@ pub struct TerminalSettings {
     pub environment: Vec<EnvironmentVariable>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mosh: Option<bool>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TelnetSettings {
+    pub port: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub encoding: Option<TerminalEncoding>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub theme: Option<TerminalTheme>,
+}
+
+impl Default for TelnetSettings {
+    fn default() -> Self {
+        Self {
+            port: 23,
+            encoding: None,
+            theme: None,
+        }
+    }
 }
 
 impl TerminalSettings {
@@ -347,6 +371,17 @@ pub enum Document {
 }
 
 impl Document {
+    pub fn telnet_endpoint(&self) -> Option<(&str, u16)> {
+        let Self::Profile { host, terminal, .. } = self else {
+            return None;
+        };
+        Some((host, terminal.telnet?.port))
+    }
+
+    pub fn ssh_enabled(&self) -> bool {
+        matches!(self, Self::Profile { terminal, .. } if !terminal.ssh_disabled)
+    }
+
     pub fn ssh_port_in(&self, documents: &[Document]) -> Option<u16> {
         let Self::Profile {
             port,
@@ -504,7 +539,7 @@ impl Document {
                 if !username.is_empty() {
                     validate_text(username, 255, InvalidField::Username)?;
                 }
-                if *port == Some(0) {
+                if *port == Some(0) || terminal.telnet.is_some_and(|settings| settings.port == 0) {
                     return Err(InvalidField::Port);
                 }
                 if host.chars().any(char::is_whitespace) {

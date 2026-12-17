@@ -54,6 +54,7 @@ mod storage_dependencies;
 mod tabs;
 mod tag_filter;
 mod tags;
+mod telnet;
 mod terminal_options;
 mod vault_filter;
 use alumnus_client_core::quick_connect;

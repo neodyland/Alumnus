@@ -22,6 +22,9 @@ use crate::{
     store::Store,
 };
 
+pub(crate) mod telnet;
+pub use telnet::{TelnetLogin, TelnetTransfer};
+
 const SERVICE: &str = "Alumnus private vault";
 const LOCAL: &str = "local:private-vault";
 const LOCAL_KEY_ID: &str = "wrapping-key-id";
@@ -91,6 +94,10 @@ pub enum Credential {
         check: String,
     },
     Identity(Identity),
+    Telnet {
+        association: String,
+        login: TelnetLogin,
+    },
     Key {
         entry: KeyEntry,
         secret: Zeroizing<String>,

@@ -1,5 +1,6 @@
 use alumnus_sync_protocol::{
-    TeamCredentialEditRecord, TeamCredentialRecord, TeamCredentialUpdate, TeamHostCredentials,
+    CredentialProtocol, TeamCredentialEditRecord, TeamCredentialRecord, TeamCredentialUpdate,
+    TeamHostCredentials,
 };
 use aws_lc_rs::{
     aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey},
@@ -30,10 +31,11 @@ impl SyncService {
         account: i64,
         vault: Uuid,
         host: Uuid,
+        protocol: CredentialProtocol,
     ) -> Result<Option<TeamCredentialRecord<Secret>>, Error> {
         Ok(
             match self
-                .team_host_credential_record(account, vault, host)
+                .team_host_credential_record(account, vault, host, protocol)
                 .await?
             {
                 Some(TeamCredentialEditRecord::Active {
@@ -53,6 +55,7 @@ impl SyncService {
         account: i64,
         vault: Uuid,
         host: Uuid,
+        protocol: CredentialProtocol,
     ) -> Result<Option<TeamCredentialEditRecord<Secret>>, Error> {
         let mut tx = self.pool.begin().await?;
         // Read the host, its group defaults and the credential revision from one snapshot.
@@ -70,7 +73,7 @@ impl SyncService {
              JOIN team_vault_members member ON member.vault_id = vault.id
              JOIN sync_records host ON host.account_id = vault.stream_id
              LEFT JOIN team_host_credentials credential
-                ON credential.vault_id = vault.id AND credential.host_id = host.item_id
+                ON credential.vault_id = vault.id AND credential.host_id = host.item_id AND credential.protocol = $5
              WHERE vault.id = $1 AND member.account_id = $2 AND NOT vault.archived
                 AND host.item_id = $3 AND host.kind = $4 AND host.document IS NOT NULL",
         )
@@ -78,15 +81,22 @@ impl SyncService {
         .bind(account)
         .bind(host)
         .bind(kind_id(EntityKind::Profile))
+        .bind(protocol.name())
         .fetch_optional(&mut *tx)
         .await?
         .ok_or(Error::Forbidden)?;
         let record = if let Some((revision, ciphertext)) = revision.zip(ciphertext) {
             Some(
-                match self.open_team_credentials(vault, host, revision, ciphertext) {
+                match self.open_team_credentials(vault, host, protocol, revision, ciphertext) {
                     Ok(credentials) => {
-                        if matches_credential_endpoint(&mut tx, stream, &document, &credentials)
-                            .await?
+                        if matches_credential_endpoint(
+                            &mut tx,
+                            stream,
+                            &document,
+                            protocol,
+                            &credentials,
+                        )
+                        .await?
                         {
                             TeamCredentialEditRecord::Active {
                                 revision,
@@ -113,6 +123,7 @@ impl SyncService {
         &self,
         vault: Uuid,
         host: Uuid,
+        protocol: CredentialProtocol,
         revision: Uuid,
         ciphertext: Vec<u8>,
     ) -> Result<TeamHostCredentials<Secret>, Error> {
@@ -124,7 +135,11 @@ impl SyncService {
         let nonce =
             Nonce::try_assume_unique_for_key(nonce).map_err(|_| Error::TeamCredentialEncryption)?;
         let plaintext = key
-            .open_in_place(nonce, credential_aad(vault, host, revision), payload)
+            .open_in_place(
+                nonce,
+                credential_aad(vault, host, protocol, revision),
+                payload,
+            )
             .map_err(|_| Error::TeamCredentialEncryption)?;
         serde_json::from_slice(plaintext).map_err(|_| Error::TeamCredentialEncryption)
     }
@@ -134,6 +149,7 @@ impl SyncService {
         account: i64,
         vault: Uuid,
         host: Uuid,
+        protocol: CredentialProtocol,
         update: TeamCredentialUpdate<Secret>,
     ) -> Result<Option<Uuid>, Error> {
         let mut tx = self.pool.begin().await?;
@@ -176,41 +192,47 @@ impl SyncService {
         .await?
         .ok_or(Error::Forbidden)?;
         let current: Option<Uuid> = sqlx::query_scalar(
-            "SELECT revision FROM team_host_credentials WHERE vault_id = $1 AND host_id = $2",
+            "SELECT revision FROM team_host_credentials WHERE vault_id = $1 AND host_id = $2 AND protocol = $3",
         )
         .bind(vault)
         .bind(host)
+        .bind(protocol.name())
         .fetch_optional(&mut *tx)
         .await?;
         if current != update.revision {
             return Err(Error::Conflict(None));
         }
         let revision = if let Some(credentials) = update.credentials {
-            if !credentials.is_valid(|secret| secret.as_str()) {
+            if !credentials.valid_for(protocol, |secret| secret.as_str()) {
                 return Err(Error::Invalid("Invalid team host credentials"));
             }
-            if !matches_credential_endpoint(&mut tx, stream, &document, &credentials).await? {
+            if !matches_credential_endpoint(&mut tx, stream, &document, protocol, &credentials)
+                .await?
+            {
                 return Err(Error::Conflict(None));
             }
             let revision = Uuid::new_v4();
-            let ciphertext = self.seal_team_credentials(vault, host, revision, &credentials)?;
+            let ciphertext =
+                self.seal_team_credentials(vault, host, protocol, revision, &credentials)?;
             sqlx::query(
-                "INSERT INTO team_host_credentials (vault_id, host_id, revision, ciphertext)
-                 VALUES ($1, $2, $3, $4)
-                 ON CONFLICT (vault_id, host_id) DO UPDATE
+                "INSERT INTO team_host_credentials (vault_id, host_id, revision, ciphertext, protocol)
+                 VALUES ($1, $2, $3, $4, $5)
+                 ON CONFLICT (vault_id, host_id, protocol) DO UPDATE
                  SET revision = EXCLUDED.revision, ciphertext = EXCLUDED.ciphertext",
             )
             .bind(vault)
             .bind(host)
             .bind(revision)
             .bind(ciphertext)
+            .bind(protocol.name())
             .execute(&mut *tx)
             .await?;
             Some(revision)
         } else {
-            sqlx::query("DELETE FROM team_host_credentials WHERE vault_id = $1 AND host_id = $2")
+            sqlx::query("DELETE FROM team_host_credentials WHERE vault_id = $1 AND host_id = $2 AND protocol = $3")
                 .bind(vault)
                 .bind(host)
+                .bind(protocol.name())
                 .execute(&mut *tx)
                 .await?;
             None
@@ -229,6 +251,7 @@ impl SyncService {
         &self,
         vault: Uuid,
         host: Uuid,
+        protocol: CredentialProtocol,
         revision: Uuid,
         credentials: &TeamHostCredentials<Secret>,
     ) -> Result<Vec<u8>, Error> {
@@ -240,7 +263,7 @@ impl SyncService {
             .map_err(|_| Error::TeamCredentialEncryption)?;
         key.seal_in_place_append_tag(
             Nonce::assume_unique_for_key(nonce),
-            credential_aad(vault, host, revision),
+            credential_aad(vault, host, protocol, revision),
             &mut *plaintext,
         )
         .map_err(|_| Error::TeamCredentialEncryption)?;
@@ -255,6 +278,7 @@ async fn matches_credential_endpoint(
     tx: &mut Transaction<'_, Postgres>,
     stream: i64,
     document: &Document,
+    protocol: CredentialProtocol,
     credentials: &TeamHostCredentials<Secret>,
 ) -> Result<bool, Error> {
     let Document::Profile {
@@ -267,6 +291,11 @@ async fn matches_credential_endpoint(
     else {
         return Err(Error::Forbidden);
     };
+    if protocol == CredentialProtocol::Telnet {
+        return Ok(
+            document.telnet_endpoint() == Some((credentials.host.as_str(), credentials.port))
+        );
+    }
     if credentials.host != *host {
         return Ok(false);
     }
@@ -285,13 +314,21 @@ async fn matches_credential_endpoint(
     } else {
         Vec::new()
     };
-    Ok(document.ssh_port_in(&groups) == Some(credentials.port))
+    Ok(document.ssh_enabled() && document.ssh_port_in(&groups) == Some(credentials.port))
 }
 
-fn credential_aad(vault: Uuid, host: Uuid, revision: Uuid) -> Aad<Vec<u8>> {
+fn credential_aad(
+    vault: Uuid,
+    host: Uuid,
+    protocol: CredentialProtocol,
+    revision: Uuid,
+) -> Aad<Vec<u8>> {
     Aad::from(
         [
-            b"alumnus-team-host-credentials-v1".as_slice(),
+            match protocol {
+                CredentialProtocol::Ssh => b"alumnus-team-host-credentials-v1".as_slice(),
+                CredentialProtocol::Telnet => b"alumnus-team-telnet-credentials-v1".as_slice(),
+            },
             vault.as_bytes(),
             host.as_bytes(),
             revision.as_bytes(),

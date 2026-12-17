@@ -182,7 +182,7 @@ impl Hosts {
     pub(super) fn forwarding_host(&self, library: Library, id: Uuid) -> Option<&Document> {
         self.library_documents(library)
             .iter()
-            .find(|doc| matches!(doc, Document::Profile { id: host, .. } if *host == id))
+            .find(|doc| doc.ssh_enabled() && doc.key().id == id)
     }
 
     pub(super) fn new_forwarding(

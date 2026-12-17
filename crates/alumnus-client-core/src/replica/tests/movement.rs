@@ -219,6 +219,9 @@ pub(super) async fn personal_copy_remaps_jump_hosts_and_keeps_local_records_on_f
     };
     *group_id = None;
     *jump_hosts = Some(vec![jump_key.id]);
+    if let Document::Profile { terminal, .. } = &mut host {
+        terminal.telnet = Some(Default::default());
+    }
     store.save_local(&jump).await.unwrap();
     store.save_local(&host).await.unwrap();
     let (host_id, target) = profile_target(&host).unwrap();
@@ -235,6 +238,18 @@ pub(super) async fn personal_copy_remaps_jump_hosts_and_keeps_local_records_on_f
     };
     let local_vault = PrivateVault::local(store.clone()).with_ephemeral_keyring_key(Some([6; 32]));
     let identity_id = Uuid::new_v4();
+    let login = crate::private_vault::TelnetLogin {
+        identity: Some(identity_id),
+        ..Default::default()
+    };
+    local_vault
+        .set_telnet_login(
+            &crate::credentials::telnet_profile_id("local", &host).unwrap(),
+            &Default::default(),
+            login,
+        )
+        .await
+        .unwrap();
     let old = local_vault
         .save(
             identity_id,
@@ -281,7 +296,14 @@ pub(super) async fn personal_copy_remaps_jump_hosts_and_keeps_local_records_on_f
         })
         .unwrap();
     let mut credentials = keyring.records().await.unwrap();
+    let restored = keyring
+        .telnet_login(&crate::credentials::telnet_profile_id(scope, copied_host).unwrap())
+        .await
+        .unwrap();
+    credentials.retain(|r| matches!(r.value, Credential::Identity(_)));
     assert_eq!(credentials.len(), 1);
+    assert_eq!(restored.identity, Some(credentials[0].document.key().id));
+    assert_ne!(restored.identity, Some(identity_id));
     let Credential::Identity(copied) = credentials.remove(0).value else {
         panic!("The copied host has no linked identity");
     };
@@ -294,7 +316,82 @@ pub(super) async fn personal_copy_remaps_jump_hosts_and_keeps_local_records_on_f
             }]
     );
     assert_eq!(store.local_documents().await.unwrap().len(), 2);
-    assert!(local_vault.records().await.unwrap()[0].value == Credential::Identity(identity));
+    assert!(
+        local_vault
+            .records()
+            .await
+            .unwrap()
+            .into_iter()
+            .any(|r| r.value == Credential::Identity(identity.clone()))
+    );
+}
+
+#[tokio::test]
+async fn a_telnet_only_identity_does_not_copy_an_ssh_key() {
+    use crate::{
+        credentials::telnet_profile_id,
+        private_vault::{Credential, Identity, PrivateVault, TelnetLogin},
+    };
+    let (store, replica) = storage_replica(Vec::new()).await;
+    let personal = PrivateVault::personal(
+        "personal".into(),
+        std::sync::Arc::new(replica.credentials()),
+    )
+    .with_ephemeral_keyring_key(Some([7; 32]));
+    let replica = replica.with_private_vault("personal".into(), personal.clone());
+    let local = PrivateVault::local(store.clone()).with_ephemeral_keyring_key(Some([6; 32]));
+    let mut host = profile(Uuid::new_v4(), Uuid::new_v4())
+        .into_document()
+        .unwrap();
+    if let Document::Profile {
+        terminal,
+        group_id,
+        username,
+        ..
+    } = &mut host
+    {
+        *group_id = None;
+        username.clear();
+        terminal.ssh_disabled = true;
+        terminal.telnet = Some(Default::default());
+    }
+    store.save_local(&host).await.unwrap();
+    let id = Uuid::new_v4();
+    local
+        .save(
+            id,
+            &Credential::Identity(Identity {
+                label: "Example".into(),
+                username: "alice".into(),
+                password: Some(zeroize::Zeroizing::new("example".into())),
+                key: Some(Uuid::new_v4()),
+                links: vec![],
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    local
+        .set_telnet_login(
+            &telnet_profile_id("local", &host).unwrap(),
+            &Default::default(),
+            TelnetLogin {
+                identity: Some(id),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    replica
+        .copy_local([host.key()].into(), &local)
+        .await
+        .unwrap();
+    let records = personal.records().await.unwrap();
+    assert_eq!(records.len(), 2);
+    assert!(records.iter().any(|record| {
+        matches!(&record.value, Credential::Identity(identity)
+            if identity.key.is_none() && identity.password.is_some())
+    }));
 }
 
 #[tokio::test]

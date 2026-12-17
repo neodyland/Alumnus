@@ -8,7 +8,8 @@ use alumnus_client_core::{
     store::Store,
 };
 use alumnus_sync_protocol::{
-    ErrorCode, TeamCredentialEditRecord, TeamCredentialUpdate, TeamHostCredentials, TeamPrivateKey,
+    CredentialProtocol, ErrorCode, TeamCredentialEditRecord, TeamCredentialUpdate,
+    TeamHostCredentials, TeamPrivateKey,
 };
 use gpui::{PathPromptOptions, ScrollHandle, Subscription};
 use gpui_component::{WindowExt as _, input::InputEvent};
@@ -54,38 +55,109 @@ impl TeamCredentialStorage {
     }
 }
 
+#[derive(Default)]
+pub(super) struct StorageState {
+    current: Option<TeamCredentialStorage>,
+    request: Option<Uuid>,
+}
+
+impl CredentialForm {
+    fn storage(&self, protocol: CredentialProtocol) -> &StorageState {
+        match protocol {
+            CredentialProtocol::Ssh => &self.team_storage,
+            CredentialProtocol::Telnet => &self.telnet_storage,
+        }
+    }
+
+    fn storage_mut(&mut self, protocol: CredentialProtocol) -> &mut StorageState {
+        match protocol {
+            CredentialProtocol::Ssh => &mut self.team_storage,
+            CredentialProtocol::Telnet => &mut self.telnet_storage,
+        }
+    }
+}
+
 impl Hosts {
-    fn team_credential_editor_target(&self, editor: &Editor, cx: &App) -> Option<(Uuid, Target)> {
+    fn protocol_target(
+        &self,
+        library: Library,
+        document: &Document,
+        protocol: CredentialProtocol,
+    ) -> Option<(Uuid, Target)> {
+        match protocol {
+            CredentialProtocol::Ssh => self.effective_profile_target(library, document),
+            CredentialProtocol::Telnet => {
+                let (host, port) = document.telnet_endpoint()?;
+                Some((
+                    document.key().id,
+                    Target {
+                        host: host.to_owned(),
+                        port,
+                        username: String::new(),
+                    },
+                ))
+            }
+        }
+    }
+
+    fn team_credential_editor_target(
+        &self,
+        editor: &Editor,
+        protocol: CredentialProtocol,
+        cx: &App,
+    ) -> Option<(Uuid, Target)> {
         if editor.save_error.is_some() || self.autosave.saving_draft(editor.draft) {
             return None;
         }
         let saved = editor.original.as_ref()?;
         let draft = editor.document(cx).ok()?;
-        let (id, saved) = self.effective_profile_target(editor.library, saved)?;
-        let (_, draft) = self.effective_profile_target(editor.library, &draft)?;
+        let (id, saved) = self.protocol_target(editor.library, saved, protocol)?;
+        let (_, draft) = self.protocol_target(editor.library, &draft, protocol)?;
         (saved.host == draft.host && saved.port == draft.port).then_some((id, saved))
     }
 
     pub(in crate::hosts) fn uses_shared_team_credentials(&self, editor: &Editor, cx: &App) -> bool {
+        self.uses_shared_credentials(editor, CredentialProtocol::Ssh, cx)
+    }
+
+    pub(in crate::hosts) fn uses_shared_credentials(
+        &self,
+        editor: &Editor,
+        protocol: CredentialProtocol,
+        cx: &App,
+    ) -> bool {
         editor
             .profile
             .as_ref()
-            .and_then(|profile| profile.credentials.team_storage.as_ref())
+            .and_then(|profile| profile.credentials.storage(protocol).current.as_ref())
             .is_some_and(|storage| {
                 editor
                     .document(cx)
                     .ok()
-                    .and_then(|document| self.effective_profile_target(editor.library, &document))
+                    .and_then(|document| self.protocol_target(editor.library, &document, protocol))
                     .is_some_and(|(_, target)| storage.applies_to(&target))
             })
     }
 
     pub(in crate::hosts) fn refresh_team_credential_storage(&mut self, cx: &mut Context<Self>) {
+        for protocol in [CredentialProtocol::Ssh, CredentialProtocol::Telnet] {
+            self.refresh_storage_for(protocol, cx);
+        }
+    }
+
+    fn refresh_storage_for(&mut self, protocol: CredentialProtocol, cx: &mut Context<Self>) {
         let Some(editor) = &self.editor else { return };
         let Some(profile) = &editor.profile else {
             return;
         };
-        if editor.original.is_none() || profile.credentials.team_storage_request.is_some() {
+        let enabled = match protocol {
+            CredentialProtocol::Ssh => profile.ssh_enabled,
+            CredentialProtocol::Telnet => profile.telnet.enabled,
+        };
+        if !enabled
+            || editor.original.is_none()
+            || profile.credentials.storage(protocol).request.is_some()
+        {
             return;
         }
         let Some(access) = self
@@ -97,23 +169,26 @@ impl Hosts {
         let draft = editor.draft;
         let request = Uuid::new_v4();
         if let Some(form) = self.team_credential_form(draft) {
-            form.team_storage_request = Some(request);
+            form.storage_mut(protocol).request = Some(request);
         }
-        let job = self.runtime.spawn(async move { access.load().await });
+        let job = self
+            .runtime
+            .spawn(async move { access.for_protocol(protocol).load().await });
         cx.spawn(async move |hosts, cx| {
             let result = job.await;
             let _ = hosts.update(cx, |hosts, cx| {
-                let Some(form) = hosts
+                let Some(state) = hosts
                     .team_credential_form(draft)
-                    .filter(|form| form.team_storage_request == Some(request))
+                    .map(|form| form.storage_mut(protocol))
+                    .filter(|state| state.request == Some(request))
                 else {
                     return;
                 };
-                form.team_storage_request = None;
+                state.request = None;
                 if let Ok(Ok(record)) = result {
                     let storage = TeamCredentialStorage::from_record(record.as_ref());
-                    if form.team_storage.as_ref() != Some(&storage) {
-                        form.team_storage = Some(storage);
+                    if state.current.as_ref() != Some(&storage) {
+                        state.current = Some(storage);
                         cx.notify();
                     }
                 }
@@ -122,20 +197,21 @@ impl Hosts {
         .detach();
     }
 
-    pub(super) fn team_credential_storage(
+    pub(in crate::hosts) fn team_credential_storage(
         &self,
         editor: &Editor,
         profile: &ProfileFields,
         editable: bool,
+        protocol: CredentialProtocol,
         cx: &Context<Self>,
     ) -> Option<Div> {
         if !matches!(editor.library, Library::Team(..)) {
             return None;
         }
         let draft = editor.draft;
-        let label = match profile.credentials.team_storage.as_ref() {
+        let label = match profile.credentials.storage(protocol).current.as_ref() {
             Some(TeamCredentialStorage::Shared { .. })
-                if !self.uses_shared_team_credentials(editor, cx) =>
+                if !self.uses_shared_credentials(editor, protocol, cx) =>
             {
                 self.text(tr!("team_credential_previous_address"))
             }
@@ -156,14 +232,22 @@ impl Hosts {
         };
         Some(
             div().child(
-                Button::new("host-credential-storage")
-                    .outline()
-                    .h(px(ui::FIELD_HEIGHT))
-                    .label(label)
-                    .disabled(!editable || self.team_credential_editor_target(editor, cx).is_none())
-                    .on_click(cx.listener(move |hosts, _, window, cx| {
-                        hosts.open_team_credential_dialog(draft, window, cx);
-                    })),
+                Button::new(match protocol {
+                    CredentialProtocol::Ssh => "host-credential-storage",
+                    CredentialProtocol::Telnet => "telnet-credential-storage",
+                })
+                .outline()
+                .h(px(ui::FIELD_HEIGHT))
+                .label(label)
+                .disabled(
+                    !editable
+                        || self
+                            .team_credential_editor_target(editor, protocol, cx)
+                            .is_none(),
+                )
+                .on_click(cx.listener(move |hosts, _, window, cx| {
+                    hosts.open_team_credential_dialog(draft, protocol, window, cx);
+                })),
             ),
         )
     }
@@ -179,6 +263,7 @@ impl Hosts {
     fn open_team_credential_dialog(
         &mut self,
         draft: Uuid,
+        protocol: CredentialProtocol,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -188,7 +273,7 @@ impl Hosts {
         if !self.can_edit_draft() || !self.cloud.can_write(editor.library) {
             return;
         }
-        let Some((id, target)) = self.team_credential_editor_target(editor, cx) else {
+        let Some((id, target)) = self.team_credential_editor_target(editor, protocol, cx) else {
             return;
         };
         let Some(access) = self.cloud.team_credential_access(editor.library, id) else {
@@ -200,15 +285,16 @@ impl Hosts {
         let hosts = cx.weak_entity();
         let dialog = cx.new(|cx| {
             TeamCredentialDialog::new(
-                access,
+                access.for_protocol(protocol),
                 target,
                 store,
                 self,
                 Box::new(move |storage, cx| {
                     let _ = hosts.update(cx, |hosts, cx| {
                         if let Some(form) = hosts.team_credential_form(draft) {
-                            form.team_storage_request = None;
-                            form.team_storage = Some(storage);
+                            let state = form.storage_mut(protocol);
+                            state.request = None;
+                            state.current = Some(storage);
                             cx.notify();
                         }
                     });
@@ -312,12 +398,16 @@ impl TeamCredentialDialog {
         let store = self.store.clone();
         let job = self.runtime.spawn(async move {
             let record = access.load_for_editing(&target).await?;
-            let fingerprint = store
-                .saved_host_key(&target.host, target.port)
-                .await
-                .ok()
-                .flatten()
-                .map(|key| key.fingerprint);
+            let fingerprint = if access.protocol() == CredentialProtocol::Telnet {
+                None
+            } else {
+                store
+                    .saved_host_key(&target.host, target.port)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|key| key.fingerprint)
+            };
             Ok::<_, VaultError>((record, fingerprint))
         });
         cx.spawn_in(window, async move |dialog, cx| {
@@ -523,9 +613,15 @@ impl TeamCredentialDialog {
         let credentials = self.shared.then(|| self.values(cx));
         if credentials
             .as_ref()
-            .is_some_and(|value| !value.is_valid(|text| text.as_str()))
+            .is_some_and(|value| !value.valid_for(self.access.protocol(), |text| text.as_str()))
         {
-            self.feedback = Some(self.text(tr!("team_credential_invalid_values")));
+            self.feedback = Some(self.text(
+                if self.access.protocol() == CredentialProtocol::Telnet {
+                    tr!("telnet_invalid_shared")
+                } else {
+                    tr!("team_credential_invalid_values")
+                },
+            ));
             cx.notify();
             return;
         }
@@ -539,7 +635,9 @@ impl TeamCredentialDialog {
         self.busy = true;
         self.feedback = None;
         let job = self.runtime.spawn(async move {
-            if let Some(value) = &mut update.credentials {
+            if access.protocol() == CredentialProtocol::Ssh
+                && let Some(value) = &mut update.credentials
+            {
                 if let Some(key) = value.key.clone() {
                     let valid = tokio::task::spawn_blocking(move || {
                         keys::is_shareable_private_key(
@@ -616,6 +714,7 @@ enum WriteError {
 
 impl Render for TeamCredentialDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let telnet = self.access.protocol() == CredentialProtocol::Telnet;
         let save_enabled = self.loaded
             && !self.busy
             && !self.reload
@@ -635,7 +734,11 @@ impl Render for TeamCredentialDialog {
             .flex()
             .flex_col()
             .child(dialog_heading(
-                self.text(tr!("credential_storage")),
+                self.text(if telnet {
+                    tr!("telnet_storage")
+                } else {
+                    tr!("credential_storage")
+                }),
                 self.text(tr!("close")),
                 None,
                 false,
@@ -652,6 +755,7 @@ impl Render for TeamCredentialDialog {
                     .when(!self.loaded && self.busy, |body| {
                         body.child(self.text(tr!("team_credential_loading")))
                     })
+                    .when(telnet, |body| body.child(self.text(tr!("telnet_insecure"))))
                     .when(self.loaded, |body| {
                         body.child(div().flex().gap_2().children([false, true].map(|shared| {
                             Button::new(if shared {
@@ -678,6 +782,8 @@ impl Render for TeamCredentialDialog {
                                     tr!("team_credential_shared_detail")
                                 } else if self.revision.is_some() {
                                     tr!("team_credential_unshare_detail")
+                                } else if telnet {
+                                    tr!("telnet_personal")
                                 } else {
                                     tr!("team_credential_personal_detail")
                                 })),
@@ -685,48 +791,52 @@ impl Render for TeamCredentialDialog {
                         .when(self.shared, |body| {
                             body.child(field(&self.username, tr!("username")))
                                 .child(field(&self.password, tr!("password")).mask_toggle())
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_wrap()
-                                        .items_center()
-                                        .gap_2()
-                                        .children(self.key_label.clone())
-                                        .child(
-                                            Button::new("choose-team-key")
-                                                .outline()
-                                                .label(self.text(tr!("select_private_key")))
-                                                .disabled(self.busy)
-                                                .on_click(cx.listener(|dialog, _, window, cx| {
-                                                    dialog.select_key(window, cx);
-                                                })),
-                                        )
-                                        .when(self.key.is_some(), |row| {
-                                            row.child(
-                                                Button::new("clear-team-key")
-                                                    .ghost()
-                                                    .label(
-                                                        self.text(tr!(
-                                                            "team_credential_remove_key"
-                                                        )),
-                                                    )
+                                .when(!telnet, |body| {
+                                    body.child(
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap_2()
+                                            .children(self.key_label.clone())
+                                            .child(
+                                                Button::new("choose-team-key")
+                                                    .outline()
+                                                    .label(self.text(tr!("select_private_key")))
                                                     .disabled(self.busy)
                                                     .on_click(cx.listener(
                                                         |dialog, _, window, cx| {
-                                                            dialog.key = None;
-                                                            dialog.key_label = None;
-                                                            dialog.passphrase.update(
-                                                                cx,
-                                                                |input, cx| {
-                                                                    input.set_value("", window, cx)
-                                                                },
-                                                            );
-                                                            cx.notify();
+                                                            dialog.select_key(window, cx);
                                                         },
                                                     )),
                                             )
-                                        }),
-                                )
+                                            .when(self.key.is_some(), |row| {
+                                                row.child(
+                                                    Button::new("clear-team-key")
+                                                        .ghost()
+                                                        .label(self.text(tr!(
+                                                            "team_credential_remove_key"
+                                                        )))
+                                                        .disabled(self.busy)
+                                                        .on_click(cx.listener(
+                                                            |dialog, _, window, cx| {
+                                                                dialog.key = None;
+                                                                dialog.key_label = None;
+                                                                dialog.passphrase.update(
+                                                                    cx,
+                                                                    |input, cx| {
+                                                                        input.set_value(
+                                                                            "", window, cx,
+                                                                        )
+                                                                    },
+                                                                );
+                                                                cx.notify();
+                                                            },
+                                                        )),
+                                                )
+                                            }),
+                                    )
+                                })
                                 .when(self.key.is_some(), |body| {
                                     body.child(
                                         field(&self.passphrase, tr!("key_passphrase"))

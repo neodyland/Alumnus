@@ -36,6 +36,7 @@ pub(super) use strip::{TAB_GAP, TabStrip};
 pub(super) use switcher::TabSwitcher;
 
 mod launcher;
+mod protocol;
 mod state;
 
 use launcher::Launcher;

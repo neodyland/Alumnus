@@ -441,6 +441,9 @@ impl Render for Hosts {
         let tab = self.active_tab();
         let no_tab = tab.is_none();
         let body = match (tab.map(|tab| &tab.pane), self.shell.workspace) {
+            (Some(TabPane::Protocol(choice)), _) => {
+                self.protocol_view(choice, cx).into_any_element()
+            }
             (Some(TabPane::Session { session, .. }), _) => session.clone().into_any_element(),
             (Some(TabPane::Local { terminal, .. }), _) => terminal.clone().into_any_element(),
             (Some(TabPane::SerialSetup { setup, .. }), _) => setup.clone().into_any_element(),

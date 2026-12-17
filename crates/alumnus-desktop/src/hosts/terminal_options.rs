@@ -23,6 +23,7 @@ const THEME_ROW_HEIGHT: f32 = 56.;
 
 pub(super) enum TerminalPanel {
     Theme,
+    TelnetTheme,
     Compatibility(ui::ssh_compatibility::Editor),
 }
 
@@ -260,7 +261,7 @@ impl Hosts {
                 terminal_option_row(
                     THEME_ROW_HEIGHT,
                     offset,
-                    self.terminal_theme_field(editor, theme, !row_enabled(theme_pinned), cx),
+                    self.terminal_theme_field(editor, theme, !row_enabled(theme_pinned), false, cx),
                 )
             }))
             .when(!show_all && has_more, |options| {
@@ -378,40 +379,53 @@ impl Hosts {
         }))
     }
 
-    fn terminal_theme_field(
+    pub(super) fn terminal_theme_field(
         &self,
         editor: &Editor,
         theme: TerminalTheme,
         disabled: bool,
+        telnet: bool,
         cx: &Context<Self>,
     ) -> Button {
         let draft = editor.draft;
         let name = theme_label(theme, &self.messages);
-        Button::new("host-terminal-theme")
-            .ghost()
-            .w_full()
-            .h(px(THEME_ROW_HEIGHT))
-            .px_2()
-            .accessibility_label(self.text(tr!("terminal_theme_selection", theme = name.as_str())))
-            .track_focus(&editor.terminal.theme_trigger)
-            .disabled(disabled)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .w_full()
-                    .gap_2()
-                    .child(theme_preview(theme, false))
-                    .child(div().flex_1().truncate().child(name))
-                    .child(ui::icon(IconName::ChevronRight, 14.).text_color(MUTED.rgb())),
-            )
-            .on_click(cx.listener(move |hosts, _, window, cx| {
-                if let Some(fields) = hosts.terminal_fields_mut(draft) {
-                    fields.panel = Some(TerminalPanel::Theme);
-                    fields.panel_back.focus(window, cx);
-                    cx.notify();
-                }
-            }))
+        Button::new(if telnet {
+            "telnet-theme"
+        } else {
+            "host-terminal-theme"
+        })
+        .ghost()
+        .w_full()
+        .h(px(THEME_ROW_HEIGHT))
+        .px_2()
+        .accessibility_label(self.text(tr!("terminal_theme_selection", theme = name.as_str())))
+        .track_focus(if telnet {
+            &editor.profile.as_ref().unwrap().telnet.theme_focus
+        } else {
+            &editor.terminal.theme_trigger
+        })
+        .disabled(disabled)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .w_full()
+                .gap_2()
+                .child(theme_preview(theme, false))
+                .child(div().flex_1().truncate().child(name))
+                .child(ui::icon(IconName::ChevronRight, 14.).text_color(MUTED.rgb())),
+        )
+        .on_click(cx.listener(move |hosts, _, window, cx| {
+            if let Some(fields) = hosts.terminal_fields_mut(draft) {
+                fields.panel = Some(if telnet {
+                    TerminalPanel::TelnetTheme
+                } else {
+                    TerminalPanel::Theme
+                });
+                fields.panel_back.focus(window, cx);
+                cx.notify();
+            }
+        }))
     }
 
     pub(super) fn terminal_option_panel(
@@ -425,7 +439,7 @@ impl Hosts {
         let fields = &editor.terminal;
         let draft = editor.draft;
         let (title, saving, content) = match option {
-            TerminalPanel::Theme => (
+            TerminalPanel::Theme | TerminalPanel::TelnetTheme => (
                 self.text(tr!("select_terminal_theme")),
                 false,
                 self.terminal_themes(editor, disabled, cx)
@@ -480,6 +494,14 @@ impl Hosts {
 
     fn terminal_themes(&self, editor: &Editor, disabled: bool, cx: &Context<Self>) -> Div {
         let fields = &editor.terminal;
+        let selected = if matches!(fields.panel, Some(TerminalPanel::TelnetTheme)) {
+            editor
+                .profile
+                .as_ref()
+                .and_then(|profile| profile.telnet.theme)
+        } else {
+            fields.theme
+        };
         let draft = editor.draft;
         ui::section_surface()
             .gap_2()
@@ -487,7 +509,7 @@ impl Hosts {
                 theme_option(
                     "host-theme-inherited",
                     self.inherited_terminal_theme(editor, cx),
-                    fields.theme.is_none(),
+                    selected.is_none(),
                     self.text(tr!("inherit_setting")),
                 )
                 .h(px(THEME_ROW_HEIGHT))
@@ -497,7 +519,7 @@ impl Hosts {
                 })),
             )
             .children(THEMES.map(|theme| {
-                theme_button(theme, fields.theme == Some(theme), &self.messages)
+                theme_button(theme, selected == Some(theme), &self.messages)
                     .h(px(THEME_ROW_HEIGHT))
                     .disabled(disabled)
                     .on_click(cx.listener(move |hosts, _, window, cx| {
@@ -522,7 +544,16 @@ impl Hosts {
         let Some(fields) = self.terminal_fields_mut(draft) else {
             return;
         };
-        if fields.theme != theme {
+        if matches!(fields.panel, Some(TerminalPanel::TelnetTheme)) {
+            if let Some(profile) = self
+                .editor
+                .as_mut()
+                .and_then(|editor| editor.profile.as_mut())
+            {
+                profile.telnet.theme = theme;
+                self.schedule_editor_save(cx);
+            }
+        } else if fields.theme != theme {
             fields.theme = theme;
             self.schedule_editor_save(cx);
         }
@@ -535,6 +566,19 @@ impl Hosts {
         };
         match &fields.panel {
             Some(TerminalPanel::Theme) => fields.theme_trigger.focus(window, cx),
+            Some(TerminalPanel::TelnetTheme) => {
+                fields.panel = None;
+                fields.panel_scroll.set_offset(gpui::Point::default());
+                if let Some(profile) = self
+                    .editor
+                    .as_ref()
+                    .and_then(|editor| editor.profile.as_ref())
+                {
+                    profile.telnet.theme_focus.focus(window, cx);
+                }
+                cx.notify();
+                return;
+            }
             Some(TerminalPanel::Compatibility(settings)) if !settings.saving(cx) => {
                 fields.compatibility_trigger.focus(window, cx);
             }

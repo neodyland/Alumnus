@@ -409,7 +409,8 @@ impl Hosts {
                     group_id,
                     tags,
                     ..
-                } if *id != editor.key.id
+                } if document.ssh_enabled()
+                    && *id != editor.key.id
                     && !chosen.contains(id)
                     && group.is_none_or(|group| *group_id == Some(group))
                     && chain.tags.read(cx).matches(tags)

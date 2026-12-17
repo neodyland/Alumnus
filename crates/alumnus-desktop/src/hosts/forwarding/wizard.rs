@@ -334,6 +334,7 @@ impl Hosts {
         let mut matches: Vec<_> = self
             .library_documents(editor.library)
             .iter()
+            .filter(|record| record.ssh_enabled())
             .filter_map(|record| {
                 let Document::Profile {
                     id,

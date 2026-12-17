@@ -8,7 +8,7 @@ struct GroupCredentials {
     preferred: bool,
 }
 
-struct ProfileSession {
+pub(super) struct ProfileSession {
     profile: Option<RecentHost>,
     plan: ConnectionPlan,
     credentials: GroupCredentials,
@@ -68,6 +68,9 @@ impl Hosts {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.choose_protocol(library, document, window, cx) {
+            return;
+        }
         if let Some(id) = self.add_profile_tab(library, document, window, cx) {
             self.switch_tab(Some(id), window, cx);
         }
@@ -115,12 +118,15 @@ impl Hosts {
         self.add_session_tab(connection, self.active_launcher(), window, cx)
     }
 
-    fn profile_session(
+    pub(super) fn profile_session(
         &self,
         library: Library,
         document: &Document,
         cx: &App,
     ) -> Option<ProfileSession> {
+        if !document.ssh_enabled() {
+            return None;
+        }
         let Document::Profile {
             name,
             backspace,
@@ -220,7 +226,7 @@ impl Hosts {
         }
     }
 
-    fn active_launcher(&self) -> Option<Uuid> {
+    pub(super) fn active_launcher(&self) -> Option<Uuid> {
         self.active_tab()
             .filter(|tab| matches!(tab.pane, TabPane::Launcher(_)))
             .map(|tab| tab.id)
@@ -239,7 +245,13 @@ impl Hosts {
                 self.open_launcher(query, window, cx);
                 return;
             }
-            TabPane::Local { .. } => return self.open_local_terminal(window, cx),
+            TabPane::Protocol(_) => return,
+            TabPane::Local { terminal, .. } => {
+                if let Some(target) = terminal.read(cx).telnet.clone() {
+                    return self.duplicate_telnet(target, window, cx);
+                }
+                return self.open_local_terminal(window, cx);
+            }
             TabPane::SerialSetup { .. } => return,
             TabPane::Session {
                 profile: Some(host),
@@ -268,8 +280,13 @@ impl Hosts {
     pub(super) fn can_duplicate_tab(&self, tab: &Tab, cx: &App) -> bool {
         match &tab.pane {
             TabPane::Launcher(_) => true,
-            TabPane::Local { .. } => {
-                !tab.is_serial(cx) && self.appearance.read(cx).local_terminal_ready()
+            TabPane::Protocol(_) => false,
+            TabPane::Local { terminal, .. } => {
+                if let Some(target) = &terminal.read(cx).telnet {
+                    self.telnet_source(target).is_some()
+                } else {
+                    !tab.is_serial(cx) && self.appearance.read(cx).local_terminal_ready()
+                }
             }
             TabPane::SerialSetup { .. } => false,
             TabPane::Session { profile, .. } => {
@@ -293,7 +310,7 @@ impl Hosts {
         })
     }
 
-    fn add_session_tab(
+    pub(super) fn add_session_tab(
         &mut self,
         connection: ProfileSession,
         replace: Option<Uuid>,
@@ -370,12 +387,8 @@ impl Hosts {
                                 );
                             });
                         }
-                        if let Some(profile) = profile
-                            && this.saved_host(profile).is_some()
-                        {
-                            this.shell.recent_hosts.retain(|recent| *recent != profile);
-                            this.shell.recent_hosts.push_front(profile);
-                            this.shell.recent_hosts.truncate(12);
+                        if let Some(profile) = profile {
+                            this.remember_recent(profile);
                         }
                         cx.notify();
                     }
@@ -414,15 +427,22 @@ impl Hosts {
                 _status_updates: status_updates,
             },
         };
-        if let Some(index) =
-            replace.and_then(|id| self.shell.tabs.iter().position(|tab| tab.id == id))
+        self.install_tab(tab);
+        Some(id)
+    }
+
+    pub(super) fn install_tab(&mut self, tab: Tab) {
+        if let Some(index) = self
+            .shell
+            .tabs
+            .iter()
+            .position(|current| current.id == tab.id)
         {
             let width = self.shell.tabs[index].width;
             self.shell.tabs[index] = Tab { width, ..tab };
         } else {
             self.shell.tabs.push(tab);
         }
-        Some(id)
     }
 
     fn session_hops(
@@ -456,6 +476,9 @@ impl Hosts {
                 else {
                     return Err(*id);
                 };
+                if !document.ssh_enabled() {
+                    return Err(*id);
+                }
                 let (_, mut target) = self
                     .effective_profile_target(library, document)
                     .ok_or(*id)?;
@@ -590,8 +613,11 @@ impl Hosts {
         if !self.cloud.can_read(host.library) {
             return None;
         }
-        self.effective_profile_target(host.library, self.saved_host(host)?)
-            .map(|(_, target)| target)
+        self.effective_profile_target(
+            host.library,
+            self.saved_host(host).filter(|doc| doc.ssh_enabled())?,
+        )
+        .map(|(_, target)| target)
     }
 
     pub(in crate::hosts) fn saved_host(&self, host: RecentHost) -> Option<&Document> {

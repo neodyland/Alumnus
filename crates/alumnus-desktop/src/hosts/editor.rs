@@ -54,6 +54,8 @@ impl ConnectionFields {
 }
 
 pub(super) struct ProfileFields {
+    pub(super) ssh_enabled: bool,
+    pub(super) telnet: telnet::Fields,
     pub(super) agent_forwarding: agent_forwarding::AgentForwardingField,
     pub(super) chain: host_chain::ChainEditor,
     pub(super) host: Entity<InputState>,
@@ -157,6 +159,8 @@ impl Editor {
             } => (
                 name,
                 Some(ProfileFields {
+                    ssh_enabled: !terminal.ssh_disabled,
+                    telnet: telnet::Fields::new(terminal.telnet, messages, window, cx),
                     agent_forwarding: agent_forwarding::AgentForwardingField::new(cx),
                     chain: host_chain::ChainEditor::new(jump_hosts, messages.clone(), window, cx),
                     host: cx.new(|cx| {
@@ -209,6 +213,9 @@ impl Editor {
                     &profile.port,
                     &profile.username,
                     &profile.credentials.password,
+                    &profile.telnet.port,
+                    &profile.telnet.username,
+                    &profile.telnet.password,
                 ]
             }))
             .map(|input| {
@@ -317,6 +324,8 @@ impl Editor {
                     backspace: self.backspace.value,
                     jump_hosts: profile.chain.saved.clone(),
                     terminal: alumnus_sync_protocol::TerminalSettings {
+                        ssh_disabled: !profile.ssh_enabled,
+                        telnet: profile.telnet.settings(cx)?,
                         encoding: self.terminal.encoding,
                         theme: self.terminal.theme,
                         startup_snippet: self.connection.startup_snippet,

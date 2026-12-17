@@ -1,3 +1,4 @@
+use alumnus_sync_protocol::CredentialProtocol;
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -79,6 +80,7 @@ pub struct TeamCredentialAccess {
     replica: Arc<Replica>,
     vault: Uuid,
     host: Uuid,
+    protocol: CredentialProtocol,
 }
 
 impl TeamCredentialAccess {
@@ -93,7 +95,17 @@ impl TeamCredentialAccess {
             replica,
             vault,
             host,
+            protocol: CredentialProtocol::Ssh,
         }
+    }
+
+    pub fn for_protocol(mut self, protocol: CredentialProtocol) -> Self {
+        self.protocol = protocol;
+        self
+    }
+
+    pub fn protocol(&self) -> CredentialProtocol {
+        self.protocol
     }
 
     pub async fn load(
@@ -139,10 +151,12 @@ impl TeamCredentialAccess {
                     if time::Instant::now() >= deadline {
                         return Ok(None);
                     }
-                    let request = self
-                        .replica
-                        .api()
-                        .team_host_credentials(&access, self.vault, self.host);
+                    let request = self.replica.api().team_host_credentials_for(
+                        &access,
+                        self.vault,
+                        self.host,
+                        self.protocol,
+                    );
                     time::timeout_at(deadline, request)
                         .await
                         .unwrap_or(Ok(None))
@@ -168,7 +182,7 @@ impl TeamCredentialAccess {
         };
         if !self
             .replica
-            .has_synced_ssh_endpoint(key, target)
+            .has_synced_endpoint(key, target, self.protocol)
             .await
             .map_err(|_| VaultError::Status(Status::Offline))?
         {
@@ -186,7 +200,12 @@ impl TeamCredentialAccess {
                 |access| async move {
                     self.replica
                         .api()
-                        .team_host_credential_record(&access, self.vault, self.host)
+                        .team_host_credential_record_for(
+                            &access,
+                            self.vault,
+                            self.host,
+                            self.protocol,
+                        )
                         .await
                 },
                 sync_api::Error::is_unauthorized,
@@ -206,7 +225,13 @@ impl TeamCredentialAccess {
                 |access| async move {
                     self.replica
                         .api()
-                        .set_team_host_credentials(&access, self.vault, self.host, update)
+                        .set_team_host_credentials_for(
+                            &access,
+                            self.vault,
+                            self.host,
+                            self.protocol,
+                            update,
+                        )
                         .await
                 },
                 sync_api::Error::is_unauthorized,

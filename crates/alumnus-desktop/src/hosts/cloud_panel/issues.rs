@@ -457,6 +457,33 @@ impl Hosts {
                 |variables| environment::summarize_environment(variables),
             ),
             change(
+                self.text(tr!("ssh")),
+                &old_terminal.ssh_disabled,
+                &terminal.ssh_disabled,
+                |disabled| self.mosh_label(!disabled).to_string(),
+            ),
+            change(
+                self.text(tr!("telnet")),
+                &old_terminal.telnet,
+                &terminal.telnet,
+                |value| {
+                    value.map_or_else(
+                        || self.text(tr!("option_disabled")),
+                        |settings| {
+                            let encoding = settings.encoding.map_or_else(
+                                || self.text(tr!("inherit_setting")),
+                                |e| terminal::encoding::label(e).to_owned(),
+                            );
+                            let theme = settings.theme.map_or_else(
+                                || self.text(tr!("inherit_setting")),
+                                |t| terminal::appearance::theme_label(t, &self.messages),
+                            );
+                            format!("{} · {encoding} · {theme}", settings.port)
+                        },
+                    )
+                },
+            ),
+            change(
                 self.text(tr!("host_mosh")),
                 &old_terminal.mosh,
                 &terminal.mosh,

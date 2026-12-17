@@ -1,3 +1,4 @@
+use alumnus_sync_protocol::CredentialProtocol;
 use std::{sync::OnceLock, time::Duration};
 
 use alumnus_sync_protocol::{
@@ -260,8 +261,20 @@ impl SyncApi {
         vault: Uuid,
         host: Uuid,
     ) -> Result<Option<TeamCredentialRecord<Zeroizing<String>>>, Error> {
+        self.team_host_credentials_for(token, vault, host, CredentialProtocol::Ssh)
+            .await
+    }
+
+    pub async fn team_host_credentials_for(
+        &self,
+        token: &str,
+        vault: Uuid,
+        host: Uuid,
+        protocol: CredentialProtocol,
+    ) -> Result<Option<TeamCredentialRecord<Zeroizing<String>>>, Error> {
+        let resource = protocol.resource();
         let url = self.url(&format!(
-            "v1/vaults/{vault}/hosts/{host}/credentials/connection"
+            "v1/vaults/{vault}/hosts/{host}/{resource}/connection"
         ))?;
         let request = self.http.get(url).bearer_auth(token);
         match receive_up_to(request, alumnus_sync_protocol::MAX_TEAM_CREDENTIAL_REQUEST).await {
@@ -280,7 +293,19 @@ impl SyncApi {
         vault: Uuid,
         host: Uuid,
     ) -> Result<Option<TeamCredentialEditRecord<Zeroizing<String>>>, Error> {
-        let url = self.url(&format!("v1/vaults/{vault}/hosts/{host}/credentials/edit"))?;
+        self.team_host_credential_record_for(token, vault, host, CredentialProtocol::Ssh)
+            .await
+    }
+
+    pub async fn team_host_credential_record_for(
+        &self,
+        token: &str,
+        vault: Uuid,
+        host: Uuid,
+        protocol: CredentialProtocol,
+    ) -> Result<Option<TeamCredentialEditRecord<Zeroizing<String>>>, Error> {
+        let resource = protocol.resource();
+        let url = self.url(&format!("v1/vaults/{vault}/hosts/{host}/{resource}/edit"))?;
         receive_up_to(
             self.http.get(url).bearer_auth(token),
             alumnus_sync_protocol::MAX_TEAM_CREDENTIAL_REQUEST,
@@ -295,7 +320,20 @@ impl SyncApi {
         host: Uuid,
         update: &TeamCredentialUpdate<Zeroizing<String>>,
     ) -> Result<Option<Uuid>, Error> {
-        let url = self.url(&format!("v1/vaults/{vault}/hosts/{host}/credentials"))?;
+        self.set_team_host_credentials_for(token, vault, host, CredentialProtocol::Ssh, update)
+            .await
+    }
+
+    pub async fn set_team_host_credentials_for(
+        &self,
+        token: &str,
+        vault: Uuid,
+        host: Uuid,
+        protocol: CredentialProtocol,
+        update: &TeamCredentialUpdate<Zeroizing<String>>,
+    ) -> Result<Option<Uuid>, Error> {
+        let resource = protocol.resource();
+        let url = self.url(&format!("v1/vaults/{vault}/hosts/{host}/{resource}"))?;
         send(self.http.put(url).json(update), token).await
     }
 

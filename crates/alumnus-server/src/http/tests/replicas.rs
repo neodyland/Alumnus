@@ -331,6 +331,8 @@ pub(super) async fn two_desktops_preserve_offline_edits_when_sync_requires_a_sna
         username: "developer".into(),
         backspace: None,
         terminal: TerminalSettings {
+            ssh_disabled: false,
+            telnet: Some(alumnus_sync_protocol::TelnetSettings::default()),
             encoding: Some(TerminalEncoding::ShiftJis),
             theme: Some(TerminalTheme::Forest),
             startup_snippet: Some(snippet_id),

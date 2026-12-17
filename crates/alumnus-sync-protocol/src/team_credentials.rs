@@ -87,3 +87,42 @@ pub struct TeamCredentialUpdate<Secret> {
     pub revision: Option<Uuid>,
     pub credentials: Option<TeamHostCredentials<Secret>>,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CredentialProtocol {
+    Ssh,
+    Telnet,
+}
+
+impl CredentialProtocol {
+    pub fn resource(self) -> &'static str {
+        match self {
+            Self::Ssh => "credentials",
+            Self::Telnet => "telnet-credentials",
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Ssh => "ssh",
+            Self::Telnet => "telnet",
+        }
+    }
+}
+
+impl<Secret> TeamHostCredentials<Secret> {
+    pub fn valid_for(
+        &self,
+        protocol: CredentialProtocol,
+        plaintext: impl Fn(&Secret) -> &str + Copy,
+    ) -> bool {
+        self.is_valid(plaintext)
+            && (protocol == CredentialProtocol::Ssh
+                || (self.key.is_none()
+                    && self.host_fingerprint.is_none()
+                    && self
+                        .password
+                        .as_ref()
+                        .is_some_and(|password| !plaintext(password).contains(['\r', '\n']))))
+    }
+}

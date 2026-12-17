@@ -17,6 +17,7 @@ pub use removal::{RecordRemoval, RemovalError, RemovalOutcome};
 
 pub(crate) mod local_secrets;
 mod storage;
+mod windows_text;
 
 pub use local_secrets::use_local_secrets;
 

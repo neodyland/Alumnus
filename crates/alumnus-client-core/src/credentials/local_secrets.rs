@@ -4,7 +4,7 @@ use sqlx::SqlitePool;
 use tokio::runtime::Handle;
 use zeroize::Zeroizing;
 
-use super::{SecretStore, SystemKeychain};
+use super::{SecretStore, SystemKeychain, windows_text};
 use crate::{crypto, store::Store};
 
 const MASTER_SERVICE: &str = "Alumnus secrets";
@@ -90,7 +90,12 @@ impl LocalSecrets {
         Ok(Some(key))
     }
 
-    fn lookup(&self, category: &str, id: &str) -> keyring::Result<Option<Zeroizing<Vec<u8>>>> {
+    fn lookup(
+        &self,
+        category: &str,
+        id: &str,
+        repair: bool,
+    ) -> keyring::Result<Option<Zeroizing<Vec<u8>>>> {
         let sealed: Option<Vec<u8>> = self
             .runtime
             .block_on(
@@ -108,26 +113,57 @@ impl LocalSecrets {
         let Some(key) = self.cipher(false)? else {
             return Ok(None);
         };
+        let windows_text = windows_text::applies(category);
+        let original = (repair && windows_text).then(|| sealed.clone());
         let mut sealed = Zeroizing::new(sealed);
-        match crypto::open_framed(&*key, aad(category, id), &mut sealed) {
-            Ok(plaintext) => Ok(Some(Zeroizing::new(plaintext.to_vec()))),
-            Err(_) => {
-                tracing::warn!("Ignoring a saved secret that could not be decrypted");
-                Ok(None)
+        let Ok(plaintext) = crypto::open_framed(&*key, aad(category, id), &mut sealed) else {
+            tracing::warn!("Ignoring a saved secret that could not be decrypted");
+            return Ok(None);
+        };
+        if windows_text && windows_text::needs_repair(category, plaintext) {
+            // Retry under the same write lock as first-time keychain migration.
+            let Some(original) = original else {
+                return Ok(None);
+            };
+            let repaired = windows_text::decode(category, id, plaintext)?;
+            let replacement = self.seal(category, id, &repaired)?;
+            // A concurrent edit or sign-out must win over this lazy repair.
+            let result = self
+                .runtime
+                .block_on(
+                    sqlx::query(
+                        "UPDATE local_secrets SET sealed = ?
+                         WHERE category = ? AND id = ? AND sealed = ?",
+                    )
+                    .bind(replacement)
+                    .bind(category)
+                    .bind(id)
+                    .bind(original)
+                    .execute(&self.pool),
+                )
+                .map_err(database)?;
+            if result.rows_affected() == 0 {
+                return Err(failure("credential changed during repair"));
             }
+            return Ok(Some(repaired));
         }
+        Ok(Some(Zeroizing::new(plaintext.to_vec())))
     }
 
-    fn store(&self, category: &str, id: &str, value: &[u8]) -> keyring::Result<()> {
+    fn seal(&self, category: &str, id: &str, value: &[u8]) -> keyring::Result<Vec<u8>> {
         let key = self.cipher(true)?.ok_or_else(|| failure("master key"))?;
         let nonce = crypto::random().map_err(|_| failure("random"))?;
-        let sealed = crypto::seal_framed(
+        crypto::seal_framed(
             &*key,
             nonce,
             aad(category, id),
             Zeroizing::new(value.to_vec()),
         )
-        .map_err(|_| failure("seal"))?;
+        .map_err(|_| failure("seal"))
+    }
+
+    fn store(&self, category: &str, id: &str, value: &[u8]) -> keyring::Result<()> {
+        let sealed = self.seal(category, id, value)?;
         self.runtime
             .block_on(
                 sqlx::query(
@@ -146,14 +182,19 @@ impl LocalSecrets {
 
 impl SecretStore for LocalSecrets {
     fn read(&self, category: &str, id: &str) -> keyring::Result<Zeroizing<Vec<u8>>> {
-        if let Some(value) = self.lookup(category, id)? {
+        if let Some(value) = self.lookup(category, id, false)? {
             return Ok(value);
         }
         let _writes = self.writes.lock().map_err(|_| failure("lock"))?;
-        if let Some(value) = self.lookup(category, id)? {
+        if let Some(value) = self.lookup(category, id, true)? {
             return Ok(value);
         }
         let legacy = self.keychain.read(category, id)?;
+        let legacy = if windows_text::applies(category) {
+            windows_text::decode(category, id, &legacy)?
+        } else {
+            legacy
+        };
         self.store(category, id, &legacy)?;
         if self.keychain.remove(category, id).is_err() {
             tracing::warn!("Could not remove a migrated keychain item");
@@ -395,9 +436,14 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_legacy_item_moves_into_the_table_on_first_read() {
+        let password = if cfg!(windows) {
+            utf16le("hunter2")
+        } else {
+            b"hunter2".to_vec()
+        };
         let store = store().await;
         let keychain = FakeKeychain::with(&[
-            ("Alumnus SSH password", "migrated", b"hunter2"),
+            ("Alumnus SSH password", "migrated", &password),
             ("Alumnus SSH profile", "replaced", b"stale"),
             ("Alumnus SSH agent forwarding", "removed", b"enabled"),
         ]);
@@ -447,6 +493,104 @@ pub(crate) mod tests {
             None
         );
         assert_eq!(keychain.reads_of("Alumnus SSH profile"), 0);
+    }
+
+    fn utf16le(value: &str) -> Vec<u8> {
+        value.encode_utf16().flat_map(u16::to_le_bytes).collect()
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn invalid_windows_profiles_leave_both_sources_intact() {
+        use crate::credentials::PROFILE_CREDENTIALS as PROFILE;
+
+        let store = store().await;
+        let truncated = utf16le(r#"{"username":"alice""#);
+        let keychain = FakeKeychain::with(&[(PROFILE, "legacy", &truncated)]);
+        let secrets = local_secrets(&store, keychain.clone()).await;
+        blocking(&secrets, |secrets| {
+            secrets
+                .store(PROFILE, "migrated", b"{\0\"\0\x00\xd8")
+                .unwrap();
+        })
+        .await;
+        let before = sealed_rows(&store).await;
+        blocking(&secrets, |secrets| {
+            for id in ["legacy", "migrated"] {
+                assert!(matches!(
+                    secrets.read(PROFILE, id),
+                    Err(keyring::Error::Invalid(..))
+                ));
+            }
+        })
+        .await;
+        assert_eq!(keychain.item(PROFILE, "legacy"), Some(truncated));
+        assert_eq!(sealed_rows(&store).await, before);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_repairs_only_legacy_text_and_preserves_binary_keys() {
+        use crate::credentials::{PROFILE_CREDENTIALS, SSH_PASSWORD};
+
+        let store = store().await;
+        let binary = utf16le("0123456789abcdef");
+        let wrapping = "Alumnus SSH key encryption";
+        let keychain = FakeKeychain::with(&[(wrapping, "legacy", &binary)]);
+        let secrets = local_secrets(&store, keychain).await;
+        blocking(&secrets, move |secrets| {
+            for (category, id, value) in [
+                (PROFILE_CREDENTIALS, "profile", r#"{"username":"alice"}"#),
+                (
+                    PROFILE_CREDENTIALS,
+                    "proxy-test",
+                    r#"{"direct":{"username":"bob","password":"密碼"}}"#,
+                ),
+                (SSH_PASSWORD, "password", "secret🔑"),
+                (crate::cloud::REFRESH_TOKEN, "refresh", "abc.def"),
+                (crate::ssh::agent_forwarding::PREFERENCE, "agent", "enabled"),
+                (
+                    crate::ssh::startup_snippet::STARTUP_SNIPPET_APPROVAL,
+                    "snippet",
+                    "abcdef",
+                ),
+            ] {
+                secrets.store(category, id, &utf16le(value)).unwrap();
+                assert_eq!(&*secrets.read(category, id).unwrap(), value.as_bytes());
+            }
+            for _ in 0..2 {
+                assert_eq!(*secrets.read(wrapping, "legacy").unwrap(), binary);
+            }
+        })
+        .await;
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_profiles_migrate_and_repair_once_without_losing_fields() {
+        use crate::credentials::PROFILE_CREDENTIALS as PROFILE;
+
+        let store = store().await;
+        const RECORD: &str = r#"{"username":"alice","password":"秘密🔑","key":"11223344-5566-7788-99aa-bbccddeeff00","host_fingerprint":"SHA256:test"}"#;
+        let keychain = FakeKeychain::with(&[(PROFILE, "legacy", &utf16le(RECORD))]);
+        let secrets = local_secrets(&store, keychain.clone()).await;
+        blocking(&secrets, |secrets| {
+            secrets
+                .store(PROFILE, "migrated", &utf16le(RECORD))
+                .unwrap();
+        })
+        .await;
+        let read = |secrets: &LocalSecrets| {
+            for id in ["legacy", "migrated"] {
+                assert_eq!(&*secrets.read(PROFILE, id).unwrap(), RECORD.as_bytes());
+            }
+        };
+        tokio::join!(blocking(&secrets, read), blocking(&secrets, read));
+        assert!(keychain.item(PROFILE, "legacy").is_none());
+        let repaired = sealed_rows(&store).await;
+        let reopened = local_secrets(&store, keychain).await;
+        blocking(&reopened, read).await;
+        assert_eq!(sealed_rows(&store).await, repaired);
     }
 
     #[tokio::test]

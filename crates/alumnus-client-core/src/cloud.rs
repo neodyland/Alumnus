@@ -20,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-const REFRESH_TOKEN: &str = "Alumnus OIDC refresh token";
+pub(crate) const REFRESH_TOKEN: &str = "Alumnus OIDC refresh token";
 static REFRESH_TOKEN_WRITES: Mutex<()> = Mutex::const_new(());
 
 #[derive(Clone, Copy, Default)]

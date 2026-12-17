@@ -28,18 +28,6 @@ fn selection_type(event: &gpui::MouseDownEvent) -> SelectionType {
     }
 }
 
-fn web_link(uri: &str) -> Option<url::Url> {
-    if uri.len() > 4096 || uri.chars().any(char::is_control) {
-        return None;
-    }
-    let url = url::Url::parse(uri).ok()?;
-    (matches!(url.scheme(), "http" | "https")
-        && url.host().is_some()
-        && url.username().is_empty()
-        && url.password().is_none())
-    .then_some(url)
-}
-
 impl Terminal {
     fn follow_link(
         &self,
@@ -59,10 +47,7 @@ impl Terminal {
             return false;
         }
         let (point, _) = self.mouse_cell(event.position);
-        let Some(link) = self.term.grid()[point].hyperlink() else {
-            return false;
-        };
-        let Some(url) = web_link(link.uri()) else {
+        let Some(url) = super::links::at(&self.term, point) else {
             return false;
         };
         // A remote process can put any label over the actual destination.
@@ -468,21 +453,13 @@ impl Render for Terminal {
 
 #[cfg(test)]
 mod tests {
-    use alacritty_terminal::{Term, index::Line, term::Config, vte::ansi::Processor};
+    use alacritty_terminal::index::Line;
 
     use super::*;
 
     #[test]
     fn alt_drag_selects_only_the_requested_columns_across_rows() {
-        let grid = GridSize {
-            columns: 8,
-            rows: 2,
-            width: 0,
-            height: 0,
-        };
-        let mut term = Term::new(Config::default(), &grid, Replies::default());
-        let mut parser: Processor = Processor::new();
-        parser.advance(&mut term, b"abcde\r\nfghij");
+        let mut term = screen("abcde\r\nfghij", 8, 2);
         let mut event = gpui::MouseDownEvent::default();
         event.modifiers.alt = true;
         event.modifiers.shift = true;
@@ -494,35 +471,5 @@ mod tests {
         selection.update(Point::new(Line(1), Column(2)), Side::Right);
         term.selection = Some(selection);
         assert_eq!(term.selection_to_string().as_deref(), Some("bc\ngh"));
-    }
-
-    #[test]
-    fn osc8_links_end_at_the_terminator_and_only_web_destinations_can_open() {
-        let grid = GridSize {
-            columns: 80,
-            rows: 24,
-            width: 0,
-            height: 0,
-        };
-        let mut term = Term::new(Config::default(), &grid, Replies::default());
-        let mut parser: Processor = Processor::new();
-        parser.advance(
-            &mut term,
-            b"\x1b]8;id=a;https://example.org/#ok\x1b\\X\x1b]8;;\x1b\\Y",
-        );
-        let link = term.grid()[Line(0)][Column(0)].hyperlink().unwrap();
-        assert_eq!(
-            web_link(link.uri()).unwrap().as_str(),
-            "https://example.org/#ok"
-        );
-        assert!(term.grid()[Line(0)][Column(1)].hyperlink().is_none());
-        for uri in [
-            "file:///test",
-            "javascript:void(0)",
-            "https://user@example.org",
-            "https://example.org/\n",
-        ] {
-            assert!(web_link(uri).is_none());
-        }
     }
 }

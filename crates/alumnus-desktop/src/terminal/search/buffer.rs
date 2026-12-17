@@ -37,19 +37,7 @@ impl Snapshot {
             let row = &term.grid()[Line(line)];
             let start = text.len();
             for idx in 0..row.line_length().0 {
-                let cell = &row[Column(idx)];
-                if cell
-                    .flags
-                    .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
-                {
-                    continue;
-                }
-                if cell.flags.contains(Flags::HIDDEN) || cell.c == ' ' {
-                    text.push(' ');
-                } else {
-                    text.push(cell.c);
-                    text.extend(cell.zerowidth().into_iter().flatten());
-                }
+                crate::terminal::emulator::append_cell_text(&mut text, &row[Column(idx)]);
             }
             rows.push(start..text.len());
             if !row[term.last_column()].flags.contains(Flags::WRAPLINE) {
@@ -192,21 +180,8 @@ impl Highlights<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::terminal::emulator::{GridSize, Replies};
-    use alacritty_terminal::{term::Config, vte::ansi::Processor};
-
-    fn screen(text: &str, columns: usize, rows: usize) -> Term<Replies> {
-        let size = GridSize {
-            columns,
-            rows,
-            width: 0,
-            height: 0,
-        };
-        let mut term = Term::new(Config::default(), &size, Replies::default());
-        let mut parser: Processor = Processor::new();
-        parser.advance(&mut term, text.as_bytes());
-        term
-    }
+    use crate::terminal::emulator::{Replies, screen};
+    use alacritty_terminal::vte::ansi::Processor;
 
     #[test]
     fn navigation_wraps_and_follows_results_into_scrollback() {

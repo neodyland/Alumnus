@@ -8,6 +8,7 @@ mod ime;
 mod keyboard;
 mod keypad;
 mod keys;
+mod links;
 pub(crate) mod local;
 mod local_pty;
 pub(crate) mod mosh;

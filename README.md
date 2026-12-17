@@ -138,8 +138,9 @@ footer arrows to move between commands and **Select command output** to highligh
 output for copying. The footer shows the exit code when the shell reports one.
 These values come from the terminal session and are cleared on disconnect.
 
-Ctrl-click an underlined OSC 8 link (Cmd-click on macOS) to review the destination before
-opening it. Only HTTP and HTTPS links without embedded credentials are allowed.
+Ctrl-click a plain HTTP or HTTPS URL or an underlined OSC 8 link (Cmd-click on macOS)
+to review the destination before opening it. URLs can wrap across terminal rows.
+Only HTTP and HTTPS links without embedded credentials are allowed.
 
 To let terminal applications copy text to your system clipboard, enable **Allow the focused
 terminal to copy text to the clipboard (OSC 52)** in **Settings → General → Terminal settings**.

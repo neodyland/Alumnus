@@ -11,7 +11,10 @@ use alacritty_terminal::{
     grid::{Dimensions, Scroll},
     index::{Column, Point, Side},
     selection::{Selection, SelectionType},
-    term::{ClipboardType, Config, Osc52, TermMode},
+    term::{
+        ClipboardType, Config, Osc52, TermMode,
+        cell::{Cell, Flags},
+    },
     vte::ansi::{ClearMode, Handler, Processor},
 };
 use alumnus_client_core::ssh::{Command, TerminalSize};
@@ -31,6 +34,21 @@ use super::{
     keys::encode_key,
     mouse::Mouse,
 };
+
+pub(super) fn append_cell_text(text: &mut String, cell: &Cell) {
+    if cell
+        .flags
+        .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+    {
+        return;
+    }
+    if cell.flags.contains(Flags::HIDDEN) || cell.c == ' ' {
+        text.push(' ');
+    } else {
+        text.push(cell.c);
+        text.extend(cell.zerowidth().into_iter().flatten());
+    }
+}
 
 fn select_buffer(term: &mut Term<Replies>) {
     let mut selection = Selection::new(
@@ -901,6 +919,20 @@ fn sanitize_paste(text: &str) -> String {
     text.chars()
         .filter(|ch| !ch.is_control() || matches!(ch, '\t' | '\n' | '\r'))
         .collect()
+}
+
+#[cfg(test)]
+pub(super) fn screen(text: &str, columns: usize, rows: usize) -> Term<Replies> {
+    let size = GridSize {
+        columns,
+        rows,
+        width: 0,
+        height: 0,
+    };
+    let mut term = Term::new(Config::default(), &size, Replies::default());
+    let mut parser: Processor = Processor::new();
+    parser.advance(&mut term, text.as_bytes());
+    term
 }
 
 #[cfg(test)]

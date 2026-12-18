@@ -454,6 +454,25 @@ async fn shared_credentials_can_be_replaced_or_removed_after_losing_the_key(pool
         .unwrap()
         .unwrap();
 
+    let rotation = SyncService::new(
+        pool.clone(),
+        CursorCodec::new(&[1; 32], Uuid::new_v4()).unwrap(),
+    )
+    .with_team_credential_key(&[20; 32])
+    .unwrap();
+    assert!(rotation.rotate_team_credentials().await.is_err());
+    let rotation = rotation.with_team_credential_key(&[17; 32]).unwrap();
+    assert_eq!(rotation.rotate_team_credentials().await.unwrap(), 1);
+    assert_eq!(rotation.rotate_team_credentials().await.unwrap(), 0);
+    fixture.restart_with_team_key(pool.clone(), [20; 32]).await;
+    let restored = api
+        .team_host_credentials(&viewer, vault.id, host)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(restored.revision, initial);
+    assert_eq!(restored.credentials.password.as_deref().unwrap(), "old");
+
     fixture.restart_with_team_key(pool.clone(), [18; 32]).await;
     assert!(
         api.team_host_credentials(&viewer, vault.id, host)

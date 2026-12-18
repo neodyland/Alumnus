@@ -79,7 +79,7 @@ pub struct SyncService {
     pub(super) snapshot_slots: tokio::sync::Semaphore,
     snapshot_accounts: Mutex<HashSet<i64>>,
     snapshot_limit: RateLimit<i64>,
-    pub(super) team_credential_key: Option<aws_lc_rs::aead::LessSafeKey>,
+    pub(super) credential_keys: credential_keys::Keys,
 }
 
 pub(crate) struct SnapshotSlot<'a> {
@@ -109,7 +109,7 @@ impl SyncService {
             snapshot_slots: tokio::sync::Semaphore::new(2),
             snapshot_accounts: Mutex::default(),
             snapshot_limit: RateLimit::default(),
-            team_credential_key: None,
+            credential_keys: Default::default(),
         }
     }
 

@@ -117,8 +117,8 @@ hold:
 
 - `algorithm` is not `"argon2id"`.
 - The salt is shorter than 16 bytes or longer than 64.
-- `m` is greater than 1,048,576 (1 GiB).
-- `t` or `p` is greater than 16.
+- `m` is greater than 262,144 (256 MiB).
+- `t` is greater than 8 or `p` is greater than 4.
 
 These limits stop a crafted file from making the importer use unbounded memory or time.
 

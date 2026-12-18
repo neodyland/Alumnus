@@ -421,13 +421,27 @@ fn documents_digest(documents: &[Document]) -> Result<[u8; 32], Error> {
     Ok(Sha256::digest(json).into())
 }
 
+#[test]
+fn oversized_kdf_costs_are_rejected_before_hashing() {
+    for (m, t, p) in [(256 * 1024 + 1, 1, 1), (64, 9, 1), (64, 1, 5)] {
+        let kdf = Kdf {
+            algorithm: KDF_ALGORITHM.into(),
+            m,
+            t,
+            p,
+            salt: STANDARD.encode([0; SALT_BYTES]),
+        };
+        assert!(matches!(derive_key("pass", &kdf), Err(Error::Format)));
+    }
+}
+
 fn derive_key(passphrase: &str, kdf: &Kdf) -> Result<Zeroizing<[u8; 32]>, Error> {
     let salt = STANDARD.decode(&kdf.salt).map_err(|_| Error::Format)?;
     if kdf.algorithm != KDF_ALGORITHM
         || !(SALT_BYTES..=64).contains(&salt.len())
-        || kdf.m > 1024 * 1024
-        || kdf.t > 16
-        || kdf.p > 16
+        || kdf.m > 256 * 1024
+        || kdf.t > 8
+        || kdf.p > 4
     {
         return Err(Error::Format);
     }

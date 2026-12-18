@@ -42,17 +42,47 @@ async fn main() -> Result<(), Box<dyn Error>> {
         );
     }
     let generation: Uuid = env::var("ALUMNUS_SYNC_GENERATION")?.parse()?;
+    let pool = PgPoolOptions::new()
+        .acquire_timeout(Duration::from_secs(5))
+        .connect(&env::var("DATABASE_URL")?)
+        .await?;
+    sqlx::migrate!().run(&pool).await?;
+    let mut sync = SyncService::new(pool.clone(), CursorCodec::new(&cursor_secret, generation)?);
+    let active = optional_secret("ALUMNUS_TEAM_CREDENTIAL_KEY")?;
+    let previous = optional_secret("ALUMNUS_TEAM_CREDENTIAL_PREVIOUS_KEYS")?;
+    if active.is_empty() && !previous.is_empty() {
+        return Err("Previous Team keys require ALUMNUS_TEAM_CREDENTIAL_KEY".into());
+    }
+    if !active.is_empty() {
+        for encoded in std::iter::once(active.as_str()).chain(previous.split_terminator(',')) {
+            let decoded = zeroize::Zeroizing::new(
+                STANDARD
+                    .decode(encoded.trim())
+                    .map_err(|_| "Invalid Team credential key encoding")?,
+            );
+            if decoded.len() != 32 {
+                return Err(
+                    "Each Team credential key must contain 32 base64-encoded random bytes".into(),
+                );
+            }
+            sync = sync.with_team_credential_key(&decoded)?;
+        }
+    }
+    drop((active, previous));
+    if env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--rotate-team-credentials")
+    {
+        let changed = sync.rotate_team_credentials().await?;
+        println!("Re-encrypted {changed} Team credential records");
+        return Ok(());
+    }
     let path = admin::Configuration::data_path();
     let settings = identity::Settings::load(&path)?;
     let admin = admin::Configuration::from_env(path)?;
     let client = identity::http_client().build()?;
     let identity = identity::Identity::new(client, settings).await?;
 
-    let pool = PgPoolOptions::new()
-        .acquire_timeout(Duration::from_secs(5))
-        .connect(&env::var("DATABASE_URL")?)
-        .await?;
-    sqlx::migrate!().run(&pool).await?;
     let password = password_auth::PasswordAuth::new(pool.clone());
     if identity.active().await.is_none() && admin.is_none() && !password.available().await? {
         return Err(
@@ -61,20 +91,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
     let state = Arc::new(http::AppState {
         password,
-        sync: {
-            let sync = SyncService::new(pool, CursorCodec::new(&cursor_secret, generation)?);
-            match env::var("ALUMNUS_TEAM_CREDENTIAL_KEY") {
-                Ok(value) if !value.is_empty() => {
-                    let decoded = zeroize::Zeroizing::new(STANDARD.decode(value)?);
-                    if decoded.len() != 32 {
-                        return Err("ALUMNUS_TEAM_CREDENTIAL_KEY must contain 32 base64-encoded random bytes".into());
-                    }
-                    sync.with_team_credential_key(&decoded)?
-                }
-                Ok(_) | Err(env::VarError::NotPresent) => sync,
-                Err(error) => return Err(error.into()),
-            }
-        },
+        sync,
         identity,
     });
 
@@ -136,4 +153,12 @@ async fn shutdown() {
         return;
     }
     let _ = signal::ctrl_c().await;
+}
+
+fn optional_secret(name: &str) -> Result<zeroize::Zeroizing<String>, env::VarError> {
+    match env::var(name) {
+        Ok(value) => Ok(zeroize::Zeroizing::new(value)),
+        Err(env::VarError::NotPresent) => Ok(Default::default()),
+        Err(error) => Err(error),
+    }
 }

@@ -291,22 +291,43 @@ impl PasswordAuth {
     pub async fn refresh(&self, refresh: &str) -> Result<PasswordTokens<Zeroizing<String>>, Error> {
         let hash = token_hash(refresh, REFRESH_PREFIX).ok_or(Error::Unauthorized)?;
         let access_token = token(ACCESS_PREFIX);
-        let (subject, username) = sqlx::query_as::<_, (Uuid, String)>(
-            "UPDATE local_sessions AS s SET access_hash = $2, access_until = clock_timestamp() + make_interval(secs => $3)
+        let refresh_token = token(REFRESH_PREFIX);
+        let mut tx = self.pool.begin().await?;
+        let rotated = sqlx::query_as::<_, (i64, Uuid, String)>(
+            "UPDATE local_sessions AS s SET access_hash = $2,
+                access_until = clock_timestamp() + make_interval(secs => $3), refresh_hash = $4
              FROM local_users AS users WHERE s.refresh_hash = $1 AND s.user_id = users.id AND NOT users.disabled
-               AND s.refresh_until > clock_timestamp() RETURNING users.id, users.username",
+               AND s.refresh_until > clock_timestamp() RETURNING s.session_id, users.id, users.username",
         )
-        .bind(hash)
+        .bind(&hash)
         .bind(Sha256::digest(access_token.as_bytes()).to_vec())
         .bind(ACCESS_SECONDS as f64)
-        .fetch_optional(&self.pool)
-        .await?
-        .ok_or(Error::Unauthorized)?;
+        .bind(Sha256::digest(refresh_token.as_bytes()).to_vec())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((session, subject, username)) = rotated else {
+            // A separate READ COMMITTED statement sees the winner of a concurrent rotation.
+            sqlx::query(
+                "DELETE FROM local_sessions WHERE session_id =
+                (SELECT session_id FROM spent_refresh_tokens WHERE refresh_hash = $1)",
+            )
+            .bind(hash)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            return Err(Error::Unauthorized);
+        };
+        sqlx::query("INSERT INTO spent_refresh_tokens (refresh_hash, session_id) VALUES ($1, $2)")
+            .bind(hash)
+            .bind(session)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
         Ok(PasswordTokens {
             subject,
             username,
             access_token,
-            refresh_token: None,
+            refresh_token: Some(refresh_token),
             expires_in: ACCESS_SECONDS,
         })
     }
@@ -380,4 +401,41 @@ fn token_hash(token: &str, prefix: &str) -> Option<Vec<u8>> {
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte)))
     .then(|| Sha256::digest(token.as_bytes()).to_vec())
+}
+
+#[sqlx::test]
+#[ignore = "requires a PostgreSQL DATABASE_URL"]
+async fn replay_revokes_only_the_rotated_session_even_on_concurrent_refresh(pool: PgPool) {
+    let auth = PasswordAuth::new(pool);
+    let password = || Zeroizing::new("fixture-passphrase-one".to_owned());
+    auth.create("alice".into(), password()).await.unwrap();
+    let login = || auth.login("alice".into(), password());
+    let first = login().await.unwrap();
+    let other = login().await.unwrap();
+    let original = first.refresh_token.unwrap();
+    let next = auth.refresh(&original).await.unwrap();
+    let latest = auth.refresh(&next.refresh_token.unwrap()).await.unwrap();
+    assert!(matches!(
+        auth.refresh(&original).await,
+        Err(Error::Unauthorized)
+    ));
+    assert!(auth.verify(&latest.access_token).await.unwrap().is_none());
+    assert!(matches!(
+        auth.refresh(&latest.refresh_token.unwrap()).await,
+        Err(Error::Unauthorized)
+    ));
+    assert!(auth.verify(&other.access_token).await.unwrap().is_some());
+
+    let secret = other.refresh_token.unwrap();
+    let (a, b) = tokio::join!(auth.refresh(&secret), auth.refresh(&secret));
+    assert_ne!(a.is_ok(), b.is_ok());
+    let winner = a.or(b).unwrap();
+    assert!(auth.verify(&winner.access_token).await.unwrap().is_none());
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM spent_refresh_tokens")
+            .fetch_one(&auth.pool)
+            .await
+            .unwrap(),
+        0
+    );
 }

@@ -1,5 +1,6 @@
 use std::{
     collections::{BTreeSet, HashMap},
+    hash::{BuildHasher, RandomState},
     net::{IpAddr, Ipv6Addr, SocketAddr},
     sync::Mutex,
     time::{Duration, Instant},
@@ -20,7 +21,8 @@ pub(crate) struct RateLimit<K = Source>(Mutex<Sources<K>>);
 struct Sources<K> {
     counts: HashMap<K, (Instant, u16)>,
     windows: BTreeSet<(Instant, K)>,
-    overflow: Option<(Instant, u16)>,
+    overflow: HashMap<(u8, u16), (Instant, u16)>,
+    hash: RandomState,
 }
 
 impl<K> Default for RateLimit<K> {
@@ -28,7 +30,8 @@ impl<K> Default for RateLimit<K> {
         Self(Mutex::new(Sources {
             counts: HashMap::new(),
             windows: BTreeSet::new(),
-            overflow: None,
+            overflow: HashMap::new(),
+            hash: RandomState::new(),
         }))
     }
 }
@@ -43,31 +46,39 @@ fn prefix(source: Source) -> Source {
 impl<K: Copy + Ord + std::hash::Hash> RateLimit<K> {
     pub(crate) fn limited(&self, source: K, per_minute: u16) -> bool {
         let mut sources = self.0.lock().unwrap_or_else(|error| error.into_inner());
-        sources.expire(Instant::now());
+        let now = Instant::now();
+        sources.expire(now);
         sources
             .counts
             .get(&source)
-            .copied()
-            .or_else(|| {
-                (sources.counts.len() >= MAX_SOURCES)
-                    .then_some(sources.overflow)
-                    .flatten()
-            })
-            .is_some_and(|(_, count)| count >= per_minute)
+            .map(|entry| entry.1)
+            .unwrap_or_else(|| sources.estimate(source, now))
+            >= per_minute
     }
 
     pub(crate) fn allow(&self, source: K, per_minute: u16) -> bool {
         let mut sources = self.0.lock().unwrap_or_else(|error| error.into_inner());
         let now = Instant::now();
         sources.expire(now);
-        let entry = if let Some(entry) = sources.counts.get_mut(&source) {
-            entry
-        } else if sources.counts.len() >= MAX_SOURCES {
-            sources.overflow.get_or_insert((now, 0))
-        } else {
+        if !sources.counts.contains_key(&source) {
+            let count = sources.estimate(source, now);
+            if count >= per_minute {
+                return false;
+            }
+            if sources.counts.len() >= MAX_SOURCES {
+                for bucket in sources.buckets(source) {
+                    let entry = sources.overflow.entry(bucket).or_insert((now, 0));
+                    if now.duration_since(entry.0) >= WINDOW {
+                        *entry = (now, 0);
+                    }
+                    entry.1 = entry.1.max(count + 1);
+                }
+                return true;
+            }
             sources.windows.insert((now, source));
-            sources.counts.entry(source).or_insert((now, 0))
-        };
+            sources.counts.insert(source, (now, count));
+        }
+        let entry = sources.counts.get_mut(&source).unwrap();
         if entry.1 >= per_minute {
             return false;
         }
@@ -77,18 +88,34 @@ impl<K: Copy + Ord + std::hash::Hash> RateLimit<K> {
 }
 
 impl<K: Copy + Ord + std::hash::Hash> Sources<K> {
+    // Three independently indexed counters bound memory and isolate single collisions.
+    fn buckets(&self, source: K) -> [(u8, u16); 3] {
+        let hash = self.hash.hash_one(source);
+        [0, 1, 2].map(|i| (i, ((hash >> (16 * i)) & 0x3fff) as u16))
+    }
+
+    fn estimate(&self, source: K, now: Instant) -> u16 {
+        if self.overflow.is_empty() {
+            return 0;
+        }
+        self.buckets(source)
+            .into_iter()
+            .map(|key| {
+                self.overflow
+                    .get(&key)
+                    .filter(|entry| now.duration_since(entry.0) < WINDOW)
+                    .map_or(0, |entry| entry.1)
+            })
+            .min()
+            .unwrap_or(0)
+    }
+
     fn expire(&mut self, now: Instant) {
         while let Some(&(start, key)) = self.windows.first()
             && now.duration_since(start) >= WINDOW
         {
             self.windows.pop_first();
             self.counts.remove(&key);
-        }
-        if self
-            .overflow
-            .is_some_and(|(start, _)| now.duration_since(start) >= WINDOW)
-        {
-            self.overflow = None;
         }
     }
 }
@@ -140,7 +167,9 @@ mod tests {
             assert!(limit.allow(source(index), 1));
         }
         assert!(limit.allow(source(MAX_SOURCES), 1));
-        assert!(!limit.allow(source(MAX_SOURCES + 1), 1));
+        assert!(limit.allow(source(MAX_SOURCES + 1), 1));
+        assert!(limit.limited(source(MAX_SOURCES), 1));
+        assert!(!limit.allow(source(MAX_SOURCES), 1));
         assert!(limit.limited(source(0), 1));
         assert!(limit.limited(source(MAX_SOURCES - 1), 1));
     }

@@ -1,5 +1,3 @@
-use std::time::{Duration, Instant};
-
 use jsonwebtoken::{
     Algorithm, DecodingKey, Validation, decode, decode_header,
     jwk::{JwkSet, KeyOperations, PublicKeyUse},
@@ -8,7 +6,6 @@ use reqwest::{Client, Url};
 use serde::Deserialize;
 use tokio::sync::{Mutex, RwLock};
 
-const KEY_REFRESH_COOLDOWN: Duration = Duration::from_secs(5);
 const MAX_JWKS_BYTES: usize = 256 * 1024;
 const MAX_SIGNING_KEYS: usize = 64;
 const SIGNING_ALGORITHMS: &[Algorithm] = &[
@@ -33,7 +30,7 @@ pub struct JwtVerifier {
     client: Client,
     jwks_url: Url,
     keys: RwLock<JwkSet>,
-    last_refresh: Mutex<Option<Instant>>,
+    refreshing: Mutex<()>,
     validation: Validation,
 }
 
@@ -70,18 +67,13 @@ impl JwtVerifier {
             client,
             jwks_url,
             keys: RwLock::new(keys),
-            last_refresh: Mutex::new(None),
+            refreshing: Mutex::new(()),
             validation,
         })
     }
 
     pub async fn refresh(&self) -> Result<(), KeyLoadError> {
-        let mut last_refresh = self.last_refresh.lock().await;
-        *last_refresh = Some(Instant::now());
-        self.reload().await
-    }
-
-    async fn reload(&self) -> Result<(), KeyLoadError> {
+        let _guard = self.refreshing.lock().await;
         let keys = load_keys(&self.client, &self.jwks_url).await?;
         *self.keys.write().await = keys;
         Ok(())
@@ -122,18 +114,8 @@ impl JwtVerifier {
         if let Some(key) = self.cached_key(kid, algorithm).await {
             return Some(key);
         }
-        let mut last_refresh = self.last_refresh.try_lock().ok()?;
-        if let Some(key) = self.cached_key(kid, algorithm).await {
-            return Some(key);
-        }
-        if last_refresh.is_some_and(|instant| instant.elapsed() < KEY_REFRESH_COOLDOWN) {
-            return None;
-        }
-        *last_refresh = Some(Instant::now());
-        if let Err(error) = self.reload().await {
-            tracing::warn!(%error, "Signing key refresh failed");
-            return None;
-        }
+        // Only scheduled refreshes contact the provider. Join an in-flight rotation.
+        let _guard = self.refreshing.lock().await;
         self.cached_key(kid, algorithm).await
     }
 

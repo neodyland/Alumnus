@@ -86,7 +86,20 @@ The desktop app and sync server ship in lockstep under the same `vX.Y.Z` tag. St
 
 Always update `alumnus-server` before updating desktop clients (`docker compose pull && docker compose up -d`). The record API checks the numeric `Alumnus-Sync-Format` header on each request. Update both the server and desktop clients when a release changes the record format. Incompatible versions stop syncing, and current clients indicate which side needs an update. SQLx migrations are append-only LF files.
 
+### Local sign-in sessions
+
+Local accounts receive a new access token and refresh token on every refresh.
+Save the returned refresh token before the next request. The original 30-day
+session deadline stays fixed. Reusing any spent refresh token revokes that
+login, including its latest access token. Other logins remain active. Serialize
+refreshes per session. If the response is lost, sign in again.
+
 ## OpenID Connect
+
+The server loads signing keys on initialization and refreshes them every two
+minutes. Unknown key IDs wait for any refresh in progress and never trigger a
+network request. Publish a new signing key before using it and allow at least
+one successful refresh on every instance.
 
 Register a public native OIDC client with authorization code flow, PKCE `S256`, refresh tokens, and dynamic loopback ports for `http://127.0.0.1:<port>/callback`. Configure the provider to issue RS256 JWT access tokens for a dedicated sync API audience such as `alumnus-sync` using the same `sub` claim as the ID token.
 
@@ -104,6 +117,39 @@ Under a Team Vault host's **Credentials → Credential storage**, owners and edi
 
 Telnet has its own **Credential storage** setting. For synced hosts, the **Personal** option encrypts direct Telnet logins and Identity selections on the client and syncs them through the member's Personal Vault. Local hosts use local credentials and local Identities. Telnet uses the Identity's username and password only. To share a Telnet login, an owner or editor must explicitly select **Team Vault** and enter a separate username and password. The app always asks before sending saved login details because Telnet transmits them in plain text. Update the sync server and all clients before using Telnet sync.
 
+### Rotate Team credential keys
+
+New records include an authenticated key ID derived from the first 16 bytes
+of the SHA-256 digest of the encryption key. The server also reads older
+records without IDs. All instances must run a compatible version before any
+writes in the new format. Avoid mixed-version deployments.
+
+1. Stop all API instances and leave PostgreSQL running. Take a database
+   backup and store the old keys separately. Schedule enough time for one
+   transaction that locks the credential table against writes.
+2. Set `ALUMNUS_TEAM_CREDENTIAL_PREVIOUS_KEYS` to the old key, followed by
+   any earlier keys still in use, separated by commas. Generate a fresh
+   `ALUMNUS_TEAM_CREDENTIAL_KEY` with `openssl rand -base64 32`. Update
+   the environment on every instance and ensure Compose passes both variables.
+3. Run the new server image once with the updated settings.
+
+   ```sh
+   docker compose run --rm --no-deps alumnus-server --rotate-team-credentials
+   ```
+
+   The binary also accepts `alumnus-server --rotate-team-credentials` directly.
+   It validates all SSH and Telnet records, including archived vaults, and
+   re-encrypts older records without changing revisions. Any unreadable row
+   aborts the transaction. Check the configured keys before retrying.
+4. After success, clear `ALUMNUS_TEAM_CREDENTIAL_PREVIOUS_KEYS` and run the
+   same command again. Expect zero re-encrypted records. Restart the API
+   instances with only the active key and take a new backup.
+
+Rotation leaves existing dumps and backups unchanged. Keep old keys in
+protected offline storage for as long as those backups must be restorable.
+After a suspected leak, replace the affected SSH keys and passwords on the
+hosts as well. Re-encryption cannot revoke copies of exposed credentials.
+
 ### Archiving
 
 Owners can archive a Team Vault from **Cloud sync** and view or restore it under **Archived Team Vaults**. Archiving hides the vault from regular lists, keeps its saved records available to the owner, and suspends editing and member access. Use `PUT /v1/vaults/{vault}/archive` with `{"archived":true}` or `{"archived":false}` to change the state and `GET /v1/vaults?include_archived=true` to include the caller's archived vaults.
@@ -115,6 +161,7 @@ Owners can archive a Team Vault from **Cloud sync** and view or restore it under
 | `DATABASE_URL` | PostgreSQL connection URL (add `sslmode=verify-full` and a trusted CA for remote servers) |
 | `ALUMNUS_CURSOR_SECRET` | At least 32 random bytes encoded as standard Base64 |
 | `ALUMNUS_TEAM_CREDENTIAL_KEY` | Optional shared credential encryption key. Exactly 32 random bytes encoded as standard Base64 |
+| `ALUMNUS_TEAM_CREDENTIAL_PREVIOUS_KEYS` | Optional comma-separated list of previous Base64 keys for [rotation](#rotate-team-credential-keys). Used only for decryption |
 | `ALUMNUS_SYNC_GENERATION` | UUID shared across all server instances using the same database |
 | `ALUMNUS_ADMIN_TOKEN` | Administrator key (at least 32 characters) enabling the web console at `/` |
 | `ALUMNUS_ADMIN_CONFIG` | Saved OIDC config file (defaults to `alumnus-oidc.json` or `/var/lib/alumnus/oidc.json` in the container; overrides OIDC env vars) |

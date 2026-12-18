@@ -9,6 +9,7 @@ use sqlx::{PgPool, Postgres, Transaction, types::Json};
 mod tests;
 mod vaults;
 
+mod credential_keys;
 mod directory;
 mod service;
 mod team_credentials;

@@ -2,10 +2,6 @@ use alumnus_sync_protocol::{
     CredentialProtocol, TeamCredentialEditRecord, TeamCredentialRecord, TeamCredentialUpdate,
     TeamHostCredentials,
 };
-use aws_lc_rs::{
-    aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey},
-    rand::{SecureRandom, SystemRandom},
-};
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -19,13 +15,6 @@ use super::{
 type Secret = Zeroizing<String>;
 
 impl SyncService {
-    pub(crate) fn with_team_credential_key(mut self, key: &[u8]) -> Result<Self, Error> {
-        self.team_credential_key = Some(LessSafeKey::new(
-            UnboundKey::new(&AES_256_GCM, key).map_err(|_| Error::TeamCredentialEncryption)?,
-        ));
-        Ok(self)
-    }
-
     pub(crate) async fn team_host_credentials(
         &self,
         account: i64,
@@ -127,21 +116,10 @@ impl SyncService {
         revision: Uuid,
         ciphertext: Vec<u8>,
     ) -> Result<TeamHostCredentials<Secret>, Error> {
-        let key = self.team_credential_key()?;
-        let mut ciphertext = Zeroizing::new(ciphertext);
-        let (nonce, payload) = ciphertext
-            .split_at_mut_checked(12)
-            .ok_or(Error::TeamCredentialEncryption)?;
-        let nonce =
-            Nonce::try_assume_unique_for_key(nonce).map_err(|_| Error::TeamCredentialEncryption)?;
-        let plaintext = key
-            .open_in_place(
-                nonce,
-                credential_aad(vault, host, protocol, revision),
-                payload,
-            )
-            .map_err(|_| Error::TeamCredentialEncryption)?;
-        serde_json::from_slice(plaintext).map_err(|_| Error::TeamCredentialEncryption)
+        let plaintext = self
+            .credential_keys
+            .open(vault, host, protocol, revision, &ciphertext)?;
+        serde_json::from_slice(&plaintext).map_err(|_| Error::TeamCredentialEncryption)
     }
 
     pub(crate) async fn set_team_host_credentials(
@@ -212,8 +190,13 @@ impl SyncService {
                 return Err(Error::Conflict(None));
             }
             let revision = Uuid::new_v4();
-            let ciphertext =
-                self.seal_team_credentials(vault, host, protocol, revision, &credentials)?;
+            let ciphertext = self.credential_keys.seal(
+                vault,
+                host,
+                protocol,
+                revision,
+                Zeroizing::new(serde_json::to_vec(&credentials)?),
+            )?;
             sqlx::query(
                 "INSERT INTO team_host_credentials (vault_id, host_id, revision, ciphertext, protocol)
                  VALUES ($1, $2, $3, $4, $5)
@@ -239,38 +222,6 @@ impl SyncService {
         };
         tx.commit().await?;
         Ok(revision)
-    }
-
-    fn team_credential_key(&self) -> Result<&LessSafeKey, Error> {
-        self.team_credential_key
-            .as_ref()
-            .ok_or(Error::TeamCredentialsUnavailable)
-    }
-
-    fn seal_team_credentials(
-        &self,
-        vault: Uuid,
-        host: Uuid,
-        protocol: CredentialProtocol,
-        revision: Uuid,
-        credentials: &TeamHostCredentials<Secret>,
-    ) -> Result<Vec<u8>, Error> {
-        let key = self.team_credential_key()?;
-        let mut plaintext = Zeroizing::new(serde_json::to_vec(credentials)?);
-        let mut nonce = [0; 12];
-        SystemRandom::new()
-            .fill(&mut nonce)
-            .map_err(|_| Error::TeamCredentialEncryption)?;
-        key.seal_in_place_append_tag(
-            Nonce::assume_unique_for_key(nonce),
-            credential_aad(vault, host, protocol, revision),
-            &mut *plaintext,
-        )
-        .map_err(|_| Error::TeamCredentialEncryption)?;
-        let mut ciphertext = Vec::with_capacity(nonce.len() + plaintext.len());
-        ciphertext.extend_from_slice(&nonce);
-        ciphertext.extend_from_slice(&plaintext);
-        Ok(ciphertext)
     }
 }
 
@@ -315,24 +266,4 @@ async fn matches_credential_endpoint(
         Vec::new()
     };
     Ok(document.ssh_enabled() && document.ssh_port_in(&groups) == Some(credentials.port))
-}
-
-fn credential_aad(
-    vault: Uuid,
-    host: Uuid,
-    protocol: CredentialProtocol,
-    revision: Uuid,
-) -> Aad<Vec<u8>> {
-    Aad::from(
-        [
-            match protocol {
-                CredentialProtocol::Ssh => b"alumnus-team-host-credentials-v1".as_slice(),
-                CredentialProtocol::Telnet => b"alumnus-team-telnet-credentials-v1".as_slice(),
-            },
-            vault.as_bytes(),
-            host.as_bytes(),
-            revision.as_bytes(),
-        ]
-        .concat(),
-    )
 }

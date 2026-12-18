@@ -165,6 +165,10 @@ pub(super) async fn local_users_sign_in_without_oidc_and_reset_revokes_sessions(
             .len(),
         1
     );
+    let next = renewed.refresh_token.as_deref().unwrap();
+    assert_ne!(refresh, next);
+    assert!(api.snapshot(&alice.access_token).await.is_err());
+    let refresh = next;
     let id = created["id"].as_str().unwrap();
     let reset = client
         .put(format!("{users}/{id}/password"))
@@ -293,7 +297,10 @@ pub(super) async fn verifier_refreshes_a_rotated_signing_key_and_ignores_encrypt
     keys.write().await.keys = vec![signing, encryption];
 
     let token = token_with_key_id(&rotated, "alice", AUDIENCE, "rotated-signing-key");
-    assert!(auth.verify(&token).await.is_some());
+    assert!(auth.verify(&token).await.is_none());
+    let (refreshed, verified) = tokio::join!(biased; auth.refresh(), auth.verify(&token));
+    refreshed.unwrap();
+    assert!(verified.is_some());
     let token = token_with_key_id(&rotated, "alice", AUDIENCE, "encryption-key");
     assert!(auth.verify(&token).await.is_none());
     handle.shutdown();

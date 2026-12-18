@@ -1,6 +1,7 @@
 pub(crate) mod cli;
 pub(crate) mod ipc;
 mod mcp;
+pub(crate) mod pty;
 
 use alumnus_client_core::ssh::{
     automation::{MAX_READ, Operation, Output},

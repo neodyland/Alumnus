@@ -1,5 +1,6 @@
 mod jobs;
 mod setup;
+mod terminals;
 mod view;
 
 use super::{Hosts, Library, RecentHost, Uuid};
@@ -78,6 +79,8 @@ pub(super) struct Agents {
     editing: bool,
     service: Option<(Bridge, Task<()>)>,
     jobs: BTreeMap<Uuid, jobs::Job>,
+    clients: BTreeMap<Uuid, terminals::Client>,
+    shared: BTreeMap<Uuid, terminals::Share>,
     history: VecDeque<Activity>,
     scroll: ScrollHandle,
     search: Entity<InputState>,
@@ -96,6 +99,8 @@ impl Agents {
             editing: true,
             service: None,
             jobs: BTreeMap::new(),
+            clients: BTreeMap::new(),
+            shared: BTreeMap::new(),
             history: VecDeque::new(),
             scroll: ScrollHandle::new(),
             _search_updates: cx.observe(&search, |_, _, cx| cx.notify()),
@@ -180,7 +185,9 @@ impl Hosts {
             let listener = cx.spawn_in(window, async move |owner, cx| {
                 while let Some(call) = incoming.recv().await {
                     if owner
-                        .update_in(cx, |hosts, window, cx| hosts.handle_agent(call, window, cx))
+                        .update_in(cx, |hosts, window, cx| {
+                            hosts.agent_message(call, window, cx)
+                        })
                         .is_err()
                     {
                         return;
@@ -210,6 +217,7 @@ impl Hosts {
     }
 
     fn stop_agents(&mut self, save: bool, cx: &mut Context<Self>) {
+        self.agents.clients.clear();
         self.agents.access = None;
         self.agents.editing = true;
         self.cancel_agent_jobs(cx);

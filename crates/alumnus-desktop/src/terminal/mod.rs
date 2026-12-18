@@ -1,3 +1,4 @@
+mod agent;
 pub(crate) mod appearance;
 mod emulator;
 pub(crate) mod encoding;

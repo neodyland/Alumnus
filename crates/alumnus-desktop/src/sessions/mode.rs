@@ -30,6 +30,7 @@ pub(super) enum SessionMode {
 #[derive(Default)]
 pub(super) struct ShellSession {
     pub(super) mosh: bool,
+    pub(super) shared: bool,
     pub(super) terminal: Option<Entity<Terminal>>,
     pub(super) reconnect: Option<Reconnect>,
     pub(super) reached_shell: bool,
@@ -44,6 +45,22 @@ pub(super) enum ExportPhase {
 }
 
 impl Session {
+    pub(crate) fn can_share_pty(&self) -> bool {
+        matches!(self.phase, Phase::Connected)
+            && self
+                .shell()
+                .is_some_and(|s| !s.mosh && s.terminal.is_some())
+    }
+
+    pub(crate) fn share_pty(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if let Some(shell) = self.shell_mut() {
+            shell.shared = enabled;
+            if let Some(terminal) = &shell.terminal {
+                terminal.update(cx, |term, cx| term.share_pty(enabled, cx));
+            }
+        }
+    }
+
     pub(super) fn shell(&self) -> Option<&ShellSession> {
         match &self.mode {
             SessionMode::Shell(shell) => Some(shell),

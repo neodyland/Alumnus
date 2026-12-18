@@ -57,7 +57,7 @@ impl Hosts {
             );
             return;
         };
-        if self.agents.jobs.len() >= 4 {
+        if self.agents.at_capacity() {
             self.agent_reply(
                 call,
                 Some(host.id),
@@ -130,7 +130,19 @@ impl Hosts {
         reply: Reply,
         cx: &mut Context<Self>,
     ) {
-        let outcome = match &reply {
+        let tool = call.request.tool();
+        self.record_agent_action(tool, host, &reply, cx);
+        let _ = call.reply.send(reply);
+    }
+
+    pub(super) fn record_agent_action(
+        &mut self,
+        tool: &str,
+        host: Option<String>,
+        reply: &Reply,
+        cx: &mut Context<Self>,
+    ) {
+        let outcome = match reply {
             Err(_) => self.text(tr!("agents_failed")),
             Ok(result) if result.get("exit_code").is_some() => result["exit_code"]
                 .as_u64()
@@ -138,14 +150,13 @@ impl Hosts {
                 .unwrap_or_else(|| self.text(tr!("agents_no_status"))),
             Ok(_) => self.text(tr!("agents_completed")),
         };
-        let _ = call.reply.send(reply);
         let time = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs() as i64;
         self.agents.history.push_front(Activity {
             time,
-            tool: call.request.tool().to_owned(),
+            tool: tool.to_owned(),
             host,
             outcome,
         });
@@ -164,6 +175,7 @@ impl Hosts {
     }
 
     pub(super) fn cancel_agent_jobs(&mut self, cx: &mut Context<Self>) {
+        self.detach_agent_tabs(|_| true, cx);
         for id in self.agents.jobs.keys().copied().collect::<Vec<_>>() {
             self.cancel_agent(id, cx);
         }
@@ -174,6 +186,10 @@ impl Hosts {
         connection: Uuid,
         cx: &mut Context<Self>,
     ) {
+        self.detach_agent_tabs(
+            |share| share.host.profile.library.connection() == Some(connection),
+            cx,
+        );
         let ids: Vec<_> = self
             .agents
             .jobs

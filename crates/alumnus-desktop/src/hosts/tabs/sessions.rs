@@ -118,6 +118,18 @@ impl Hosts {
         self.add_session_tab(connection, self.active_launcher(), window, cx)
     }
 
+    pub(in crate::hosts) fn add_agent_tab(
+        &mut self,
+        host: RecentHost,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Uuid> {
+        let mut connection = self.profile_session(host.library, self.saved_host(host)?, cx)?;
+        connection.plan.terminal.mosh = Some(false);
+        connection.plan.terminal.startup_snippet = None;
+        self.add_session_tab(connection, None, window, cx)
+    }
+
     pub(super) fn profile_session(
         &self,
         library: Library,
@@ -393,7 +405,10 @@ impl Hosts {
                         }
                         cx.notify();
                     }
-                    SessionEvent::ConnectionEnded => this.snippets.remove_pending_run(id),
+                    SessionEvent::ConnectionEnded => {
+                        this.snippets.remove_pending_run(id);
+                        this.unshare_agent_tab(id, cx);
+                    }
                     SessionEvent::PlatformDetected => cx.notify(),
                     SessionEvent::KeyExported => {}
                 },

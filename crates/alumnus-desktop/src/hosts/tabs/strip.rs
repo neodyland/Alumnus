@@ -150,6 +150,7 @@ impl Hosts {
     pub(in crate::hosts) fn strip_tab(&self, tab: &Tab, cx: &Context<Self>) -> impl IntoElement {
         let id = tab.id;
         let label = tab.label(cx);
+        let shared = self.agent_shared(id);
         let selected = self.shell.active_tab == Some(id);
         let local = matches!(&tab.pane, TabPane::Local { terminal, .. } if terminal.read(cx).telnet.is_none());
         let serial = tab.is_serial(cx);
@@ -194,7 +195,9 @@ impl Hosts {
                     .accessibility_label(close.clone())
                     .tooltip(close.clone())
                     .child(session_icon(
-                        if serial {
+                        if shared {
+                            IconName::Bot
+                        } else if serial {
                             SERIAL_ICON
                         } else if local {
                             IconName::SquareTerminal
@@ -217,6 +220,7 @@ impl Hosts {
             .h(px(crate::ui::BUTTON_HEIGHT))
             .w(tab.width.current)
             .rounded(px(crate::ui::CONTROL_RADIUS))
+            .when(shared, |tab| tab.border_1().border_color(ui::ACCENT.rgb()))
             .bg((if pending {
                 crate::ui::SUCCESS_SURFACE
             } else if selected {
@@ -229,7 +233,24 @@ impl Hosts {
                 close_button.ghost().on_click(
                     cx.listener(move |this, _, window, cx| this.close_tab(id, window, cx)),
                 ),
-            ));
+            ))
+            .when(shared, |tab| {
+                tab.child(
+                    div()
+                        .id(SharedString::from(format!("ai-tab-{id}")))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.switch_tab(Some(id), window, cx)
+                        }))
+                        .flex_shrink_0()
+                        .rounded(px(4.))
+                        .px_1()
+                        .bg(ui::ACCENT.rgb())
+                        .text_color(ui::ACCENT_TEXT.rgb())
+                        .text_size(px(ui::TEXT_XS))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child("AI"),
+                )
+            });
         if let Some(editor) = self.tab_name_input(tab, cx) {
             return frame.child(editor).into_any_element();
         }
@@ -242,7 +263,11 @@ impl Hosts {
                     .h_full()
                     .pl_1()
                     .pr_2()
-                    .accessibility_label(label.clone())
+                    .accessibility_label(if shared {
+                        format!("AI · {label}")
+                    } else {
+                        label.clone()
+                    })
                     .tooltip(if tab.title.custom.is_some() {
                         format!("{label} · {}", tab.default_label(cx))
                     } else {

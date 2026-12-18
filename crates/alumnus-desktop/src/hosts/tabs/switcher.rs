@@ -124,6 +124,7 @@ impl Hosts {
                 TabPane::Protocol(_) => IconName::Server,
                 TabPane::Local { .. } if !tab.is_serial(cx) => IconName::SquareTerminal,
                 TabPane::Local { .. } | TabPane::SerialSetup { .. } => SERIAL_ICON,
+                TabPane::Session { .. } if self.agent_shared(tab.id) => IconName::Bot,
                 TabPane::Session { .. } => IconName::Server,
             };
             let name = tab.label(cx);

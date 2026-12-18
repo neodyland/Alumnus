@@ -44,7 +44,8 @@ impl Hosts {
                 move |hosts, window, cx| action(hosts, id, window, cx),
             )
         };
-        menu.min_w(px(180.))
+        let mut menu = menu
+            .min_w(px(180.))
             .item(
                 item(
                     hosts.text(tr!("duplicate")),
@@ -57,11 +58,29 @@ impl Hosts {
                 hosts.text(tr!("rename_tab")),
                 IconName::Pencil,
                 Self::rename_tab,
-            ))
-            .item(
-                item(hosts.text(tr!("close")), IconName::X, Self::close_tab)
-                    .disabled(!tab.can_close(cx)),
-            )
+            ));
+        if hosts.agent_shared(id) {
+            menu = menu.item(item(
+                hosts.text(tr!("agents_unshare")),
+                IconName::Bot,
+                |hosts, id, _, cx| hosts.unshare_agent_tab(id, cx),
+            ));
+        } else {
+            for (client, label) in hosts.sharing_clients(tab, cx) {
+                menu = menu.item(ui::menu_action(
+                    ui::popup_menu_item(
+                        hosts.text(tr!("agents_share_with", client = label.as_str())),
+                        IconName::Bot,
+                    ),
+                    owner.clone(),
+                    move |hosts, window, cx| hosts.confirm_tab_share(id, client, window, cx),
+                ));
+            }
+        }
+        menu.item(
+            item(hosts.text(tr!("close")), IconName::X, Self::close_tab)
+                .disabled(!tab.can_close(cx)),
+        )
     }
 
     fn rename_tab(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {

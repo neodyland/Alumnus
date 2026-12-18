@@ -23,10 +23,11 @@ fn note(text: String) -> Div {
 
 impl Hosts {
     pub(in crate::hosts) fn agents_label(&self) -> String {
-        if self.agents.jobs.is_empty() {
+        let count = self.agents.jobs.len() + self.agents.shared.len();
+        if count == 0 {
             self.text(tr!("ai_agents"))
         } else {
-            self.text(tr!("agents_busy", count = self.agents.jobs.len() as u64))
+            self.text(tr!("agents_busy", count = count as u64))
         }
     }
 
@@ -44,6 +45,40 @@ impl Hosts {
             .when_some(state.error.clone(), |body, error| {
                 body.child(div().text_color(ui::ERROR.rgb()).child(error))
             });
+        if state.access.is_some() {
+            body = body.child(
+                ui::section(self.text(tr!("agents_shared_tabs")))
+                    .child(note(self.text(tr!("agents_shared_hint"))))
+                    .children(state.shared.iter().filter_map(|(&id, share)| {
+                        let client = state.clients.get(&share.owner)?;
+                        Some(
+                            row()
+                                .child(ui::record_labels(
+                                    share.host.name.clone(),
+                                    client.label.clone(),
+                                ))
+                                .child(
+                                    Button::new(gpui::SharedString::from(format!(
+                                        "agent-open-{id}"
+                                    )))
+                                    .label(self.text(tr!("open_ssh_tab")))
+                                    .on_click(cx.listener(move |hosts, _, window, cx| {
+                                        hosts.switch_tab(Some(id), window, cx)
+                                    })),
+                                )
+                                .child(
+                                    Button::new(gpui::SharedString::from(format!(
+                                        "agent-stop-{id}"
+                                    )))
+                                    .label(self.text(tr!("agents_unshare")))
+                                    .on_click(cx.listener(move |hosts, _, _, cx| {
+                                        hosts.unshare_agent_tab(id, cx)
+                                    })),
+                                ),
+                        )
+                    })),
+            );
+        }
         if !state.jobs.is_empty() {
             body = body.child(ui::section(self.text(tr!("agents_active"))).children(
                 state.jobs.iter().map(|(&id, job)| {

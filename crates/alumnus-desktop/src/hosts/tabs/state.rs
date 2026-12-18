@@ -305,6 +305,7 @@ impl Hosts {
             return;
         }
         self.snippets.remove_pending_run(id);
+        self.unshare_agent_tab(id, cx);
         if let Some(session) = self.shell.tabs.remove(index).session() {
             session.update(cx, |session, cx| {
                 session.cancel_startup_prompt(window, cx);

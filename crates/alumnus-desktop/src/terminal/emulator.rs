@@ -117,6 +117,13 @@ pub const START_SIZE: TerminalSize = TerminalSize {
 };
 
 impl GridSize {
+    pub(super) const INITIAL: Self = Self {
+        columns: START_SIZE.columns as usize,
+        rows: START_SIZE.rows as usize,
+        width: 0,
+        height: 0,
+    };
+
     pub(super) fn from_viewport(
         viewport: gpui::Size<Pixels>,
         column_width: Pixels,
@@ -224,6 +231,7 @@ pub struct Terminal {
     pub(super) viewport: Bounds<Pixels>,
     pub(super) column_width: Pixels,
     pub(super) mouse: Mouse,
+    pub(super) shared: Option<super::agent::Shared>,
     pub(super) search: super::search::Search,
     pub(super) shell: super::shell::Shell,
     pub(super) shell_labels: super::shell::Labels,
@@ -264,12 +272,7 @@ impl Terminal {
         encoding: TerminalEncoding,
         cx: &mut Context<Self>,
     ) -> Self {
-        let grid = GridSize {
-            columns: START_SIZE.columns as usize,
-            rows: START_SIZE.rows as usize,
-            width: 0,
-            height: 0,
-        };
+        let grid = GridSize::INITIAL;
         let replies = Replies::default();
         let preferences = crate::appearance::terminal_preferences(cx);
         let scrollback_limit = preferences.scrollback_limit();
@@ -297,6 +300,7 @@ impl Terminal {
             viewport: Bounds::default(),
             column_width: px(8.),
             mouse: Mouse::default(),
+            shared: None,
             search: super::search::Search::new(messages),
             shell: Default::default(),
             shell_labels: super::shell::Labels::new(messages),
@@ -442,6 +446,9 @@ impl Terminal {
             self.scrollback_limit,
         );
         let decoded = self.codec.decode(bytes);
+        if let Some(shared) = &mut self.shared {
+            shared.append(decoded);
+        }
         if let Some(recording) = recording {
             recording.output(decoded, cx);
         }
@@ -692,7 +699,7 @@ impl Terminal {
         self.send_input(text, editing, None, cx)
     }
 
-    fn send_input(
+    pub(super) fn send_input(
         &mut self,
         text: &str,
         editing: Option<bool>,

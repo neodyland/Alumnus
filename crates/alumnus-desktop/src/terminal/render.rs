@@ -80,6 +80,15 @@ impl Terminal {
     ) {
         self.viewport = viewport;
         self.column_width = column_width;
+        let grid = self
+            .shared
+            .as_ref()
+            .and_then(|state| state.size)
+            .unwrap_or(grid);
+        self.resize_grid(grid, cx);
+    }
+
+    pub(super) fn resize_grid(&mut self, grid: GridSize, cx: &mut Context<Self>) {
         if self.grid != grid {
             self.shell.resize(&mut self.term, grid);
             self.search.invalidate();
@@ -346,7 +355,8 @@ impl Render for Terminal {
                         );
                         let needs_update = view.viewport != bounds
                             || view.column_width != column_width
-                            || view.grid != grid;
+                            || (view.grid != grid
+                                && view.shared.as_ref().is_none_or(|s| s.size.is_none()));
                         if needs_update {
                             let terminal = terminal.downgrade();
                             cx.defer(move |cx| {

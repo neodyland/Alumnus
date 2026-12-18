@@ -642,6 +642,7 @@ impl Session {
                         .as_ref()
                         .filter(|_| {
                             !matches!(self.mode, SessionMode::Automation { .. })
+                                && !self.shell().is_some_and(|shell| shell.shared)
                                 && self
                                     .team_credentials
                                     .get(&self.jumps.len())
@@ -672,14 +673,18 @@ impl Session {
         self.cancellation = Some(cancellation);
         if let SessionMode::Shell(shell) = &mut self.mode {
             shell.terminal = Some(cx.new(|cx| {
-                Terminal::new(
+                let mut terminal = Terminal::new(
                     sender.clone(),
                     &self.messages,
                     self.appearance,
                     self.backspace,
                     self.encoding,
                     cx,
-                )
+                );
+                if shell.shared {
+                    terminal.share_pty(true, cx);
+                }
+                terminal
             }));
         }
         self.task = Some(cx.spawn_in(window, async move |this, cx| {

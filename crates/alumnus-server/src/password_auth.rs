@@ -246,26 +246,19 @@ impl PasswordAuth {
         .bind(id)
         .execute(&mut *tx)
         .await?;
-        let refresh_token = token(REFRESH_PREFIX);
-        let access_token = token(ACCESS_PREFIX);
+        let pair = SessionTokens::new();
         sqlx::query(
             "INSERT INTO local_sessions (refresh_hash, access_hash, user_id, access_until, refresh_until)
              VALUES ($1, $2, $3, clock_timestamp() + make_interval(secs => $4), clock_timestamp() + interval '30 days')",
         )
-        .bind(Sha256::digest(refresh_token.as_bytes()).to_vec())
-        .bind(Sha256::digest(access_token.as_bytes()).to_vec())
+        .bind(digest_token(&pair.refresh))
+        .bind(digest_token(&pair.access))
         .bind(id)
         .bind(ACCESS_SECONDS as f64)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
-        Ok(PasswordTokens {
-            subject: id,
-            username,
-            access_token,
-            refresh_token: Some(refresh_token),
-            expires_in: ACCESS_SECONDS,
-        })
+        Ok(pair.response(id, username))
     }
 
     pub fn is_local(token: &str) -> bool {
@@ -290,8 +283,7 @@ impl PasswordAuth {
 
     pub async fn refresh(&self, refresh: &str) -> Result<PasswordTokens<Zeroizing<String>>, Error> {
         let hash = token_hash(refresh, REFRESH_PREFIX).ok_or(Error::Unauthorized)?;
-        let access_token = token(ACCESS_PREFIX);
-        let refresh_token = token(REFRESH_PREFIX);
+        let pair = SessionTokens::new();
         let mut tx = self.pool.begin().await?;
         let rotated = sqlx::query_as::<_, (i64, Uuid, String)>(
             "UPDATE local_sessions AS s SET access_hash = $2,
@@ -300,9 +292,9 @@ impl PasswordAuth {
                AND s.refresh_until > clock_timestamp() RETURNING s.session_id, users.id, users.username",
         )
         .bind(&hash)
-        .bind(Sha256::digest(access_token.as_bytes()).to_vec())
+        .bind(digest_token(&pair.access))
         .bind(ACCESS_SECONDS as f64)
-        .bind(Sha256::digest(refresh_token.as_bytes()).to_vec())
+        .bind(digest_token(&pair.refresh))
         .fetch_optional(&mut *tx)
         .await?;
         let Some((session, subject, username)) = rotated else {
@@ -323,13 +315,7 @@ impl PasswordAuth {
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
-        Ok(PasswordTokens {
-            subject,
-            username,
-            access_token,
-            refresh_token: Some(refresh_token),
-            expires_in: ACCESS_SECONDS,
-        })
+        Ok(pair.response(subject, username))
     }
 
     pub async fn revoke(&self, refresh: &str) -> Result<(), Error> {
@@ -387,6 +373,34 @@ fn username(name: &str) -> Result<String, Error> {
     }
 }
 
+struct SessionTokens {
+    access: Zeroizing<String>,
+    refresh: Zeroizing<String>,
+}
+
+impl SessionTokens {
+    fn new() -> Self {
+        Self {
+            access: token(ACCESS_PREFIX),
+            refresh: token(REFRESH_PREFIX),
+        }
+    }
+
+    fn response(self, subject: Uuid, username: String) -> PasswordTokens<Zeroizing<String>> {
+        PasswordTokens {
+            subject,
+            username,
+            access_token: self.access,
+            refresh_token: Some(self.refresh),
+            expires_in: ACCESS_SECONDS,
+        }
+    }
+}
+
+fn digest_token(value: &str) -> Vec<u8> {
+    Sha256::digest(value.as_bytes()).to_vec()
+}
+
 fn token(prefix: &str) -> Zeroizing<String> {
     Zeroizing::new(format!(
         "{prefix}{}",
@@ -400,7 +414,7 @@ fn token_hash(token: &str, prefix: &str) -> Option<Vec<u8>> {
         && secret
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte)))
-    .then(|| Sha256::digest(token.as_bytes()).to_vec())
+    .then(|| digest_token(token))
 }
 
 #[sqlx::test]

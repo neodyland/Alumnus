@@ -27,15 +27,16 @@ impl Plan {
 
     /// For each of [`Plan::keys`], the first Keychain entry with the same public-key fingerprint.
     pub fn existing_keys(&self, entries: &[KeyEntry]) -> Vec<Option<Uuid>> {
+        if self.keys.is_empty() {
+            return Vec::new();
+        }
+        let mut first = HashMap::new();
+        for entry in entries {
+            first.entry(entry.fingerprint.as_str()).or_insert(entry.id);
+        }
         self.keys
             .iter()
-            .map(|key| {
-                let fingerprint = key.fingerprint.as_deref()?;
-                entries
-                    .iter()
-                    .find(|entry| entry.fingerprint == fingerprint)
-                    .map(|entry| entry.id)
-            })
+            .map(|key| first.get(key.fingerprint.as_deref()?).copied())
             .collect()
     }
 

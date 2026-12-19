@@ -32,6 +32,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 mod editor;
+mod key_save;
 
 pub use editor::*;
 

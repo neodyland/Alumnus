@@ -19,6 +19,8 @@ pub mod session_logs;
 mod tests;
 
 mod database;
+mod preferences;
 
 pub use database::*;
 pub use host_stars::HostStar;
+pub use preferences::*;

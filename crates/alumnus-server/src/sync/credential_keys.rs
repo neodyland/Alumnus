@@ -33,64 +33,16 @@ impl SyncService {
         self.credential_keys.0.push(Key { header, cipher });
         Ok(self)
     }
-
-    pub(crate) async fn rotate_team_credentials(&self) -> Result<u64, Error> {
-        let active = self.credential_keys.active()?;
-        let mut tx = self.pool.begin().await?;
-        // Keep writers out until every row, including archived vaults, has authenticated.
-        sqlx::query("LOCK TABLE team_host_credentials IN SHARE ROW EXCLUSIVE MODE")
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query(
-            "DECLARE credentials NO SCROLL CURSOR FOR
-             SELECT vault_id, host_id, protocol, revision, ciphertext FROM team_host_credentials",
-        )
-        .execute(&mut *tx)
-        .await?;
-        let mut changed = 0;
-        loop {
-            let rows = sqlx::query_as::<_, (Uuid, Uuid, String, Uuid, Vec<u8>)>(
-                "FETCH FORWARD 32 FROM credentials",
-            )
-            .fetch_all(&mut *tx)
-            .await?;
-            if rows.is_empty() {
-                break;
-            }
-            for (vault, host, name, revision, data) in rows {
-                let protocol = match name.as_str() {
-                    "ssh" => CredentialProtocol::Ssh,
-                    "telnet" => CredentialProtocol::Telnet,
-                    _ => return Err(Error::TeamCredentialEncryption),
-                };
-                let plaintext = self
-                    .credential_keys
-                    .open(vault, host, protocol, revision, &data)?;
-                if data.starts_with(&active.header) {
-                    continue;
-                }
-                let sealed = self
-                    .credential_keys
-                    .seal(vault, host, protocol, revision, plaintext)?;
-                sqlx::query(
-                    "UPDATE team_host_credentials SET ciphertext = $1
-                     WHERE vault_id = $2 AND host_id = $3 AND protocol = $4",
-                )
-                .bind(sealed)
-                .bind(vault)
-                .bind(host)
-                .bind(name)
-                .execute(&mut *tx)
-                .await?;
-                changed += 1;
-            }
-        }
-        tx.commit().await?;
-        Ok(changed)
-    }
 }
-
 impl Keys {
+    pub(super) fn require_active(&self) -> Result<(), Error> {
+        self.active().map(|_| ())
+    }
+
+    pub(super) fn is_current(&self, data: &[u8]) -> Result<bool, Error> {
+        Ok(data.starts_with(&self.active()?.header))
+    }
+
     fn active(&self) -> Result<&Key, Error> {
         self.0.first().ok_or(Error::TeamCredentialsUnavailable)
     }

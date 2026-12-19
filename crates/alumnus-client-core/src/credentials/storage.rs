@@ -12,7 +12,7 @@ pub struct ProfileCredentials {
     pub host_fingerprint: Option<String>,
 }
 
-pub(super) fn team_login_username<'a>(
+pub fn team_login_username<'a>(
     profile: Option<&'a ProfileCredentials>,
     linked_username: Option<&'a str>,
 ) -> Option<&'a str> {
@@ -29,6 +29,19 @@ pub(super) struct ProfileRecord<P> {
 }
 
 impl ProfileCredentials {
+    /// Call off the UI thread. A preferred group must bypass even stale stored host secrets.
+    pub fn resolve_host(
+        association: &str,
+        prefer_group: bool,
+        configured: Option<Self>,
+    ) -> Result<Option<Self>, CredentialError> {
+        match (prefer_group, configured) {
+            (true, _) => Ok(None),
+            (_, Some(host)) => Ok(Some(host)),
+            (_, None) => Self::load(association),
+        }
+    }
+
     pub async fn save_for_connection(
         &self,
         store: &crate::store::Store,
@@ -401,4 +414,23 @@ mod tests {
                 })
         );
     }
+}
+
+#[test]
+fn preferred_group_suppresses_a_configured_host_and_linked_login_wins() {
+    let host = ProfileCredentials {
+        username: Some("personal".into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        team_login_username(Some(&host), Some("linked")),
+        Some("linked")
+    );
+    assert_eq!(team_login_username(Some(&host), None), Some("personal"));
+    assert!(
+        ProfileCredentials::resolve_host("", true, Some(host.clone()))
+            .unwrap()
+            .is_none()
+    );
+    assert!(ProfileCredentials::resolve_host("", false, Some(host.clone())).unwrap() == Some(host));
 }

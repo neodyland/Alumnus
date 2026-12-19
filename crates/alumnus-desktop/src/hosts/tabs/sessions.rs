@@ -637,10 +637,53 @@ impl Hosts {
     }
 
     pub(in crate::hosts) fn saved_host(&self, host: RecentHost) -> Option<&Document> {
-        self.library_documents(host.library)
-            .iter()
-            .find(|document| matches!(document, Document::Profile { id, .. } if *id == host.id))
+        host.find_in(self.library_documents(host.library), None)
     }
+}
+
+impl RecentHost {
+    pub(in crate::hosts) fn find_in<'a>(
+        self,
+        docs: &'a [Document],
+        hint: Option<&std::cell::Cell<usize>>,
+    ) -> Option<&'a Document> {
+        // Positions can move after a sync. Only the profile ID identifies a host.
+        let matches =
+            |doc: &Document| matches!(doc, Document::Profile { id, .. } if *id == self.id);
+        if let Some(doc) = hint
+            .and_then(|i| docs.get(i.get()))
+            .filter(|doc| matches(doc))
+        {
+            return Some(doc);
+        }
+        let index = docs.iter().position(matches)?;
+        if let Some(hint) = hint {
+            hint.set(index);
+        }
+        docs.get(index)
+    }
+}
+
+#[test]
+fn cached_positions_follow_reordered_profiles_and_reject_deleted_hosts() {
+    let id = Uuid::new_v4();
+    let profile = RecentHost {
+        library: Library::Local,
+        id,
+    };
+    let make = |id: Uuid| {
+        serde_json::from_value::<Document>(serde_json::json!({
+            "kind":"profile","id":id,"name":"Build","host":"build.example.test","username":"alice"
+        }))
+        .unwrap()
+    };
+    let mut docs = [make(Uuid::new_v4()), make(id)];
+    let hint = std::cell::Cell::new(0);
+    assert_eq!(profile.find_in(&docs, Some(&hint)), Some(&docs[1]));
+    assert_eq!(hint.get(), 1);
+    docs.swap(0, 1);
+    assert_eq!(profile.find_in(&docs, Some(&hint)), Some(&docs[0]));
+    assert!(profile.find_in(&docs[1..], Some(&hint)).is_none());
 }
 
 pub(in crate::hosts) enum ServiceSession {

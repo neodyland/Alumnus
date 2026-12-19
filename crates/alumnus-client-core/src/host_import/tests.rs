@@ -845,6 +845,10 @@ mod reconciling {
 
         let reconciled = reconcile(preview.documents(), &existing, Mode::Replace);
 
+        let (counts, replacements) =
+            super::super::duplicate_counts(preview.documents(), &existing, &Default::default());
+        assert_eq!(counts, reconciled.duplicates);
+        assert_eq!(replacements, reconciled.remap.len());
         assert_eq!(reconciled.remap[&claimed], Uuid::from_u128(2));
         assert_eq!(reconciled.changes.updated.len(), 1);
         assert_eq!(reconciled.changes.added[0].key().id, extra);

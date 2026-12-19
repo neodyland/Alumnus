@@ -1,3 +1,4 @@
+mod activity;
 mod jobs;
 mod setup;
 mod terminals;
@@ -82,6 +83,8 @@ pub(super) struct Agents {
     clients: BTreeMap<Uuid, terminals::Client>,
     shared: BTreeMap<Uuid, terminals::Share>,
     history: VecDeque<Activity>,
+    history_write: Option<Task<()>>,
+    history_dirty: bool,
     scroll: ScrollHandle,
     search: Entity<InputState>,
     _search_updates: Subscription,
@@ -102,6 +105,8 @@ impl Agents {
             clients: BTreeMap::new(),
             shared: BTreeMap::new(),
             history: VecDeque::new(),
+            history_write: None,
+            history_dirty: false,
             scroll: ScrollHandle::new(),
             _search_updates: cx.observe(&search, |_, _, cx| cx.notify()),
             search,
@@ -111,12 +116,20 @@ impl Agents {
     }
 
     fn save(&self, file: &str, value: &impl Serialize) -> io::Result<()> {
-        let mut tmp = tempfile::NamedTempFile::new_in(&self.directory)?;
-        use std::io::Write as _;
-        tmp.write_all(&serde_json::to_vec(value)?)?;
-        tmp.persist(self.directory.join(file))?;
-        Ok(())
+        save_json(&self.directory, file, value)
     }
+
+    pub(super) fn saving_history(&self) -> bool {
+        self.history_write.is_some()
+    }
+}
+
+fn save_json(directory: &Path, file: &str, value: &impl Serialize) -> io::Result<()> {
+    let mut tmp = tempfile::NamedTempFile::new_in(directory)?;
+    use std::io::Write as _;
+    tmp.write_all(&serde_json::to_vec(value)?)?;
+    tmp.persist(directory.join(file))?;
+    Ok(())
 }
 
 fn load<T: serde::de::DeserializeOwned + Default>(path: &Path) -> io::Result<T> {
@@ -127,30 +140,87 @@ fn load<T: serde::de::DeserializeOwned + Default>(path: &Path) -> io::Result<T> 
     }
 }
 
+impl RecentHost {
+    fn agent_id(self) -> String {
+        let id = self.id;
+        match self.library {
+            Library::Local => format!("local/{id}"),
+            Library::Cloud(account) => format!("{account}/{id}"),
+            Library::Team(account, team) => format!("{account}/{team}/{id}"),
+        }
+    }
+
+    fn from_agent_id(value: &str) -> Option<Self> {
+        let (scope, id) = value.rsplit_once('/')?;
+        let library = match scope.split_once('/') {
+            Some((account, team)) => Library::Team(account.parse().ok()?, team.parse().ok()?),
+            None if scope == "local" => Library::Local,
+            None => Library::Cloud(scope.parse().ok()?),
+        };
+        Some(Self {
+            library,
+            id: id.parse().ok()?,
+        })
+    }
+}
+
+#[test]
+fn agent_ids_preserve_vault_scope() {
+    let account = Uuid::new_v4();
+    for library in [
+        Library::Local,
+        Library::Cloud(account),
+        Library::Team(account, Uuid::new_v4()),
+    ] {
+        let profile = RecentHost {
+            library,
+            id: Uuid::new_v4(),
+        };
+        assert!(RecentHost::from_agent_id(&profile.agent_id()) == Some(profile));
+    }
+    assert!(RecentHost::from_agent_id("local/other/host").is_none());
+}
+
 impl Hosts {
     fn agent_hosts(&self) -> impl Iterator<Item = Host> + '_ {
-        self.documents().filter_map(|(library, doc)| {
-            let Document::Profile { name, .. } = doc else {
-                return None;
-            };
-            if !doc.ssh_enabled() || !self.cloud.can_read(library) {
-                return None;
-            }
-            let (id, target) = self.effective_profile_target(library, doc)?;
-            let key = match library {
-                Library::Local => format!("local/{id}"),
-                Library::Cloud(account) => format!("{account}/{id}"),
-                Library::Team(account, team) => format!("{account}/{team}/{id}"),
-            };
-            Some(Host {
-                profile: RecentHost { library, id },
-                id: key,
-                vault: library.label(self),
-                name: ui::visible_text(if name.is_empty() { &target.host } else { name }, false),
-                address: target.host,
-                port: target.port,
-            })
+        self.documents()
+            .filter_map(|(library, doc)| self.agent_host(library, doc))
+    }
+
+    fn agent_host(&self, library: Library, doc: &Document) -> Option<Host> {
+        let Document::Profile { name, .. } = doc else {
+            return None;
+        };
+        if !doc.ssh_enabled() || !self.cloud.can_read(library) {
+            return None;
+        }
+        let (id, target) = self.effective_profile_target(library, doc)?;
+        let profile = RecentHost { library, id };
+        Some(Host {
+            profile,
+            id: profile.agent_id(),
+            vault: library.label(self),
+            name: ui::visible_text(if name.is_empty() { &target.host } else { name }, false),
+            address: target.host,
+            port: target.port,
         })
+    }
+
+    fn authorized_agent_host(&self, id: &str) -> Option<Host> {
+        let profile = RecentHost::from_agent_id(id)?;
+        let host = self.authorized_profile(profile, None)?;
+        (host.id == id).then_some(host)
+    }
+
+    fn authorized_profile(
+        &self,
+        profile: RecentHost,
+        hint: Option<&std::cell::Cell<usize>>,
+    ) -> Option<Host> {
+        let access = self.agents.access.as_ref()?;
+        let doc = profile.find_in(self.library_documents(profile.library), hint)?;
+        self.agent_host(profile.library, doc)
+            .filter(|host| access.allows(host))
     }
 
     pub(super) fn restore_agents(&mut self, window: &mut Window, cx: &mut Context<Self>) {

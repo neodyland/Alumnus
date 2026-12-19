@@ -10,6 +10,7 @@ mod fixtures;
 mod imports;
 mod movement;
 mod reconciliation;
+mod snippet_movement;
 mod validation;
 
 use fixtures::*;

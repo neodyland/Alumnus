@@ -45,9 +45,10 @@ impl Hosts {
             self.agent_reply(call, None, Ok(json!({"hosts":hosts})), cx);
             return;
         }
-        let host = self
-            .agent_hosts()
-            .find(|host| Some(host.id.as_str()) == call.request.target() && access.allows(host));
+        let host = call
+            .request
+            .target()
+            .and_then(|id| self.authorized_agent_host(id));
         let Some(host) = host else {
             self.agent_reply(
                 call,
@@ -161,10 +162,10 @@ impl Hosts {
             outcome,
         });
         self.agents.history.truncate(100);
-        if self.agents.save(ACTIVITY, &self.agents.history).is_err() {
-            self.agents.error = Some(self.text(tr!("agents_history_error")));
+        self.queue_activity_save(cx);
+        if self.shell.workspace == crate::hosts::Workspace::AiAgents {
+            cx.notify();
         }
-        cx.notify();
     }
 
     pub(super) fn cancel_agent(&mut self, id: Uuid, cx: &mut Context<Self>) {

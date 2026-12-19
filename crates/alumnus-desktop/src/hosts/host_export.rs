@@ -73,11 +73,9 @@ struct ProfileSource {
 
 impl ProfileSource {
     fn load(self) -> Result<Option<ProfileCredentials>, ()> {
-        let host = match (self.prefer_group, self.host) {
-            (true, _) => None,
-            (_, Some(host)) => Some(host),
-            (_, None) => ProfileCredentials::load(&self.association).map_err(|_| ())?,
-        };
+        let host =
+            ProfileCredentials::resolve_host(&self.association, self.prefer_group, self.host)
+                .map_err(|_| ())?;
         let Some(mut credentials) = host.or(self.inherited) else {
             return Ok(None);
         };

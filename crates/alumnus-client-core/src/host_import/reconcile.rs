@@ -91,6 +91,14 @@ pub fn matching_profiles<'a>(
     imported: &[Document],
     existing: &'a [Document],
 ) -> impl Iterator<Item = (&'a Document, Uuid, Target)> {
+    matching_profile_positions(imported, existing)
+        .map(move |(index, id, target)| (&existing[index], id, target))
+}
+
+pub fn matching_profile_positions<'a>(
+    imported: &[Document],
+    existing: &'a [Document],
+) -> impl Iterator<Item = (usize, Uuid, Target)> + 'a {
     let endpoints: HashSet<_> = imported
         .iter()
         .filter_map(|document| {
@@ -98,12 +106,15 @@ pub fn matching_profiles<'a>(
             Some((address(&target.host), target.port))
         })
         .collect();
-    existing.iter().filter_map(move |document| {
-        let (id, target) = profile_target_in(document, existing)?;
-        endpoints
-            .contains(&(address(&target.host), target.port))
-            .then_some((document, id, target))
-    })
+    existing
+        .iter()
+        .enumerate()
+        .filter_map(move |(index, document)| {
+            let (id, target) = profile_target_in(document, existing)?;
+            endpoints
+                .contains(&(address(&target.host), target.port))
+                .then_some((index, id, target))
+        })
 }
 
 fn identities<'a>(
@@ -168,54 +179,18 @@ pub fn reconcile_with_usernames(
     mode: Mode,
     usernames: &HashMap<Uuid, String>,
 ) -> Reconciled {
-    let mut candidates: Vec<_> = identities(existing, usernames).collect();
-    candidates.sort_by_key(|(_, document)| (sort_name(document), document.key().id));
-    let mut index = HashMap::new();
-    for (identity, document) in candidates {
-        index.entry(identity).or_insert(document);
+    let (duplicates, mut replaced) = match_records(imported, existing, usernames);
+    if mode == Mode::Add {
+        replaced.clear();
     }
-    let mut reconciled = Reconciled::default();
-    let mut replaced: HashMap<Uuid, &Document> = HashMap::new();
-    let mut claimed = HashSet::new();
-    let mut containers = HashMap::new();
-    for (mut identity, document) in identities(imported, &HashMap::new()) {
-        if let Identity::Group {
-            parent: Some(id), ..
-        }
-        | Identity::Snippet {
-            package: Some(id), ..
-        } = &mut identity
-        {
-            // A newly added parent cannot have existing children, even under a duplicate name.
-            let Some(destination) = containers.get(id) else {
-                continue;
-            };
-            *id = *destination;
-        }
-        let Some(&found) = index.get(&identity) else {
-            continue;
-        };
-        let duplicates = &mut reconciled.duplicates;
-        match document {
-            Document::Profile { .. } => duplicates.hosts += 1,
-            Document::Group { .. } => duplicates.groups += 1,
-            Document::SnippetPackage { .. } => duplicates.packages += 1,
-            _ => duplicates.snippets += 1,
-        }
-        let first = claimed.insert(found.key());
-        if first
-            && matches!(
-                document,
-                Document::Group { .. } | Document::SnippetPackage { .. }
-            )
-        {
-            containers.insert(document.key().id, found.key().id);
-        }
-        if mode == Mode::Replace && first {
-            replaced.insert(document.key().id, found);
-            reconciled.remap.insert(document.key().id, found.key().id);
-        }
-    }
+    let mut reconciled = Reconciled {
+        duplicates,
+        remap: replaced
+            .iter()
+            .map(|(&id, doc)| (id, doc.key().id))
+            .collect(),
+        ..Default::default()
+    };
     let remap = |id: Uuid| Some(*reconciled.remap.get(&id).unwrap_or(&id));
     let mut destination_groups: Vec<_> = existing
         .iter()
@@ -335,4 +310,68 @@ fn preserve_port(
     {
         *port = Some(source.port);
     }
+}
+
+/// Preview counts do not require cloning documents or preparing any writes.
+pub fn duplicate_counts(
+    imported: &[Document],
+    existing: &[Document],
+    usernames: &HashMap<Uuid, String>,
+) -> (Duplicates, usize) {
+    let (duplicates, matched) = match_records(imported, existing, usernames);
+    (duplicates, matched.len())
+}
+
+fn match_records<'a>(
+    imported: &[Document],
+    existing: &'a [Document],
+    usernames: &'a HashMap<Uuid, String>,
+) -> (Duplicates, HashMap<Uuid, &'a Document>) {
+    let mut candidates: Vec<_> = identities(existing, usernames).collect();
+    candidates.sort_by_key(|(_, document)| (sort_name(document), document.key().id));
+    let mut index = HashMap::new();
+    for (identity, document) in candidates {
+        index.entry(identity).or_insert(document);
+    }
+    let mut duplicates = Duplicates::default();
+    let mut replaced: HashMap<Uuid, &Document> = HashMap::new();
+    let mut claimed = HashSet::new();
+    let mut containers = HashMap::new();
+    for (mut identity, document) in identities(imported, &HashMap::new()) {
+        if let Identity::Group {
+            parent: Some(id), ..
+        }
+        | Identity::Snippet {
+            package: Some(id), ..
+        } = &mut identity
+        {
+            // A newly added parent cannot have existing children, even under a duplicate name.
+            let Some(destination) = containers.get(id) else {
+                continue;
+            };
+            *id = *destination;
+        }
+        let Some(&found) = index.get(&identity) else {
+            continue;
+        };
+        match document {
+            Document::Profile { .. } => duplicates.hosts += 1,
+            Document::Group { .. } => duplicates.groups += 1,
+            Document::SnippetPackage { .. } => duplicates.packages += 1,
+            _ => duplicates.snippets += 1,
+        }
+        let first = claimed.insert(found.key());
+        if first
+            && matches!(
+                document,
+                Document::Group { .. } | Document::SnippetPackage { .. }
+            )
+        {
+            containers.insert(document.key().id, found.key().id);
+        }
+        if first {
+            replaced.insert(document.key().id, found);
+        }
+    }
+    (duplicates, replaced)
 }

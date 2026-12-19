@@ -1,7 +1,10 @@
 use alumnus_client_core::{
     credentials::ProfileCredentials,
     host_import::{self, Mode, Reconciled},
+    keychain::KeyEntry,
+    ssh::Target,
 };
+use alumnus_sync_protocol::Document;
 use gpui::{App, prelude::*};
 use std::collections::HashMap;
 use uuid::Uuid;
@@ -18,6 +21,35 @@ pub(super) struct ImportLogins {
     usernames: HashMap<Uuid, String>,
     loading: Option<gpui::Task<()>>,
     failed: bool,
+}
+
+#[derive(Default)]
+pub(super) struct ReviewIndex {
+    documents: Vec<Document>,
+    candidates: Vec<(usize, Uuid, Target)>,
+    entries: Vec<KeyEntry>,
+    fingerprints: Vec<Option<String>>,
+    duplicate_keys: usize,
+    counts: std::cell::OnceCell<(host_import::Duplicates, usize)>,
+}
+
+impl ReviewIndex {
+    fn update(&mut self, source: &Source, documents: &[Document], entries: &[KeyEntry]) {
+        if self.documents != documents {
+            self.documents = documents.to_vec();
+            self.candidates =
+                host_import::matching_profile_positions(source.preview().documents(), documents)
+                    .collect();
+            self.counts.take();
+        }
+        // Unlocking an imported key can reveal its fingerprint without changing Keychain.
+        let fingerprints = source.plan.keys.iter().map(|key| &key.fingerprint);
+        if self.entries != entries || !fingerprints.clone().eq(self.fingerprints.iter()) {
+            self.fingerprints = fingerprints.cloned().collect();
+            self.entries = entries.to_vec();
+            self.duplicate_keys = source.plan.existing_keys(entries).iter().flatten().count();
+        }
+    }
 }
 
 impl ImportLogins {
@@ -55,15 +87,6 @@ impl Matched {
             keys: source.plan.existing_keys(keychain.entries()),
         }
     }
-
-    fn duplicate_keys(&self) -> usize {
-        self.keys.iter().flatten().count()
-    }
-
-    /// Existing records the import updates, merges into, or reuses in Replace mode.
-    fn replaced(&self) -> usize {
-        self.reconciled.remap.len() + self.duplicate_keys()
-    }
 }
 
 impl ImportPage {
@@ -71,25 +94,31 @@ impl ImportPage {
         let library = self.destination;
         let Stage::Review(source) = &self.stage else {
             self.logins = ImportLogins::default();
+            self.review_index = Default::default();
             return;
         };
-        if source.preview().hosts == 0 {
-            self.logins = ImportLogins::default();
-            return;
-        }
         let Some(owner) = self.hosts.upgrade() else {
             return;
         };
         let hosts = owner.read(cx);
-        if self.destination_required || !hosts.cloud.can_write(library) {
-            self.logins = ImportLogins::default();
+        let keychain = hosts.keychain.read(cx);
+        let docs = hosts.library_documents(library);
+        self.review_index.update(source, docs, keychain.entries());
+        if source.preview().hosts == 0
+            || self.destination_required
+            || !hosts.cloud.can_write(library)
+        {
+            if !self.logins.usernames.is_empty() {
+                self.review_index.counts.take();
+            }
+            self.logins = Default::default();
             return;
         }
-        let keychain = hosts.keychain.read(cx);
-        let candidates = host_import::matching_profiles(
-            source.preview().documents(),
-            hosts.library_documents(library),
-        );
+        let candidates = self
+            .review_index
+            .candidates
+            .iter()
+            .map(|(index, id, target)| (&docs[*index], *id, target.clone()));
         if !matches!(library, Library::Team(..)) {
             let usernames = candidates
                 .filter_map(|(document, id, mut target)| {
@@ -102,6 +131,9 @@ impl ImportPage {
                     Some((id, target.username))
                 })
                 .collect();
+            if self.logins.usernames != usernames {
+                self.review_index.counts.take();
+            }
             self.logins = ImportLogins {
                 usernames,
                 ..Default::default()
@@ -111,10 +143,14 @@ impl ImportPage {
         let profiles: Vec<_> = candidates
             .filter_map(|(_, id, target)| {
                 let association = hosts.association(library, id, &target)?;
-                let username = keychain
-                    .linked_username(&association)
-                    .map(str::to_owned)
-                    .or_else(|| hosts.draft_credentials(&association, cx)?.username);
+                let linked = keychain.linked_username(&association);
+                let draft = linked
+                    .is_none()
+                    .then(|| hosts.draft_credentials(&association, cx))
+                    .flatten();
+                let username =
+                    alumnus_client_core::credentials::team_login_username(draft.as_ref(), linked)
+                        .map(str::to_owned);
                 Some((id, association, username))
             })
             .collect();
@@ -122,6 +158,7 @@ impl ImportPage {
             return;
         }
         self.logins = ImportLogins::default();
+        self.review_index.counts.take();
         if profiles.is_empty() {
             return;
         }
@@ -145,6 +182,7 @@ impl ImportPage {
             let result = job.await;
             let _ = page.update(cx, |page, cx| {
                 page.logins.loading = None;
+                page.review_index.counts.take();
                 match result {
                     Ok(Ok(names)) => page.logins.usernames = names,
                     _ => page.logins.failed = true,
@@ -167,10 +205,16 @@ impl ImportPage {
         if self.logins.failed {
             return Some(self.text(tr!("keychain_credential_error")));
         }
-        let matched = Matched::new(source, self.mode, self.destination, hosts, &self.logins, cx);
+        let &(duplicates, replaced) = self.review_index.counts.get_or_init(|| {
+            host_import::duplicate_counts(
+                source.preview().documents(),
+                &self.review_index.documents,
+                &self.logins.usernames,
+            )
+        });
+        let duplicate_keys = self.review_index.duplicate_keys;
         match self.mode {
             Mode::Add => {
-                let duplicates = matched.reconciled.duplicates;
                 let records: Vec<_> = [
                     (
                         duplicates.hosts,
@@ -181,8 +225,8 @@ impl ImportPage {
                         tr!("import_duplicate_groups", count = duplicates.groups),
                     ),
                     (
-                        matched.duplicate_keys(),
-                        tr!("import_duplicate_keys", count = matched.duplicate_keys()),
+                        duplicate_keys,
+                        tr!("import_duplicate_keys", count = duplicate_keys),
                     ),
                     (
                         duplicates.snippets,
@@ -210,9 +254,31 @@ impl ImportPage {
                 })
             }
             Mode::Replace => {
-                let count = matched.replaced();
+                let count = replaced + duplicate_keys;
                 (count != 0).then(|| self.text(tr!("import_duplicates_replace", count = count)))
             }
         }
     }
+}
+
+#[test]
+fn review_reuses_counts_only_for_unchanged_documents() {
+    let source = Source {
+        origin: super::Origin::File("sample".into()),
+        plan: Default::default(),
+    };
+    let mut docs = [Document::SnippetPackage {
+        id: Uuid::new_v4(),
+        name: "scripts".into(),
+    }];
+    let mut index = ReviewIndex::default();
+    index.update(&source, &docs, &[]);
+    index.counts.set((Default::default(), 1)).unwrap();
+    index.update(&source, &docs, &[]);
+    assert!(index.counts.get().is_some());
+    if let Document::SnippetPackage { name, .. } = &mut docs[0] {
+        name.push_str(" changed");
+    }
+    index.update(&source, &docs, &[]);
+    assert!(index.counts.get().is_none());
 }

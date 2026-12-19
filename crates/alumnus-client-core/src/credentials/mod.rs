@@ -5,13 +5,15 @@ use sha2::{Digest, Sha256};
 use std::sync::Mutex;
 use uuid::Uuid;
 use zeroize::Zeroizing;
+mod cleanup;
 mod membership;
 mod movement;
 pub use membership::ProfilePortMove;
 mod removal;
+pub use cleanup::forget_profile;
 pub use movement::{
-    CredentialMove, MoveFailure, MovedIdentityLogin, ProfilePreferences, forget_profile,
-    profile_target, profile_target_in, profile_target_with_port,
+    CredentialMove, MoveFailure, MovedIdentityLogin, ProfilePreferences, profile_target,
+    profile_target_in, profile_target_with_port,
 };
 pub use removal::{RecordRemoval, RemovalError, RemovalOutcome};
 

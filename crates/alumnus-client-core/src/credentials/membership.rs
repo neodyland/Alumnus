@@ -5,7 +5,7 @@ use crate::{
 
 use super::{
     MoveFailure, ProfileCredentials, SshSecret,
-    movement::{PasswordLoginCleanup, forget_profile_with_login},
+    cleanup::{PasswordLoginCleanup, forget_profile_with_login},
     profile_id, remove_passwords, session_password_id, stage_password,
     storage::team_login_username,
 };

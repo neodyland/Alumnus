@@ -20,6 +20,7 @@ pub(super) struct Share {
     pub(super) host: Host,
     session: Uuid,
     opened: bool,
+    position: std::cell::Cell<usize>,
 }
 
 impl Share {
@@ -30,6 +31,7 @@ impl Share {
             host,
             session: Uuid::new_v4(),
             opened,
+            position: Default::default(),
         }
     }
 
@@ -167,7 +169,7 @@ impl Hosts {
         if self.pending {
             return Err("MCP connection unavailable".into());
         }
-        let access = self.agents.access.as_ref().ok_or("AI Agents disabled")?;
+        self.agents.access.as_ref().ok_or("AI Agents disabled")?;
         match action {
             Pty::List {} => {
                 let tabs: Vec<_> = self
@@ -187,8 +189,7 @@ impl Hosts {
                     return Err("Four SSH operations are already running".into());
                 }
                 let host = self
-                    .agent_hosts()
-                    .find(|h| h.id == host && access.allows(h))
+                    .authorized_agent_host(&host)
                     .ok_or("Host unavailable or not authorized")?;
                 *host_id = Some(host.id.clone());
                 let id = self
@@ -259,20 +260,38 @@ impl Hosts {
     }
 
     fn share_allowed(&self, tab: &Tab, share: &Share, cx: &App) -> bool {
-        tab.matches_host(share.host.profile)
-            && self
-                .authorized_tab(tab, cx)
-                .is_some_and(|host| host.endpoint() == share.host.endpoint())
+        self.authorized_tab_at(tab, Some(&share.position), cx)
+            .is_some_and(|host| {
+                host.profile == share.host.profile
+                    && host.address == share.host.address
+                    && host.port == share.host.port
+            })
     }
 
     fn authorized_tab(&self, tab: &Tab, cx: &App) -> Option<Host> {
-        let access = self.agents.access.as_ref()?;
-        let target = tab.session()?.read(cx).target();
-        self.agent_hosts().find(|host| {
-            tab.matches_host(host.profile)
-                && access.allows(host)
-                && target.matches_endpoint(&host.address, host.port)
-        })
+        self.authorized_tab_at(tab, None, cx)
+    }
+
+    fn authorized_tab_at(
+        &self,
+        tab: &Tab,
+        hint: Option<&std::cell::Cell<usize>>,
+        cx: &App,
+    ) -> Option<Host> {
+        let crate::hosts::tabs::TabPane::Session {
+            profile: Some(profile),
+            session,
+            ..
+        } = &tab.pane
+        else {
+            return None;
+        };
+        let host = self.authorized_profile(*profile, hint)?;
+        session
+            .read(cx)
+            .target()
+            .matches_endpoint(&host.address, host.port)
+            .then_some(host)
     }
 
     pub(in crate::hosts) fn sharing_clients(&self, tab: &Tab, cx: &App) -> Vec<(Uuid, String)> {

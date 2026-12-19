@@ -350,10 +350,7 @@ impl Hosts {
                                 .label(self.text(tr!("agents_clear")))
                                 .on_click(cx.listener(|hosts, _, _, cx| {
                                     hosts.agents.history.clear();
-                                    if hosts.agents.save(ACTIVITY, &hosts.agents.history).is_err() {
-                                        hosts.agents.error =
-                                            Some(hosts.text(tr!("agents_history_error")));
-                                    }
+                                    hosts.queue_activity_save(cx);
                                     cx.notify();
                                 })),
                         )

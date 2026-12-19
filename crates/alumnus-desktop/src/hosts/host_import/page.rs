@@ -80,6 +80,7 @@ pub(in crate::hosts) struct ImportPage {
     pub(super) destination: Library,
     pub(super) destination_required: bool,
     pub(super) logins: ImportLogins,
+    pub(super) review_index: super::matching::ReviewIndex,
     pub(super) stage: Stage,
     pub(super) reading: Option<Reading>,
     pub(super) key_needed: bool,
@@ -173,6 +174,7 @@ impl Hosts {
             page.destination = destination;
             page.destination_required = unavailable;
             page.logins = ImportLogins::default();
+            page.review_index = Default::default();
             page.error = None;
             page.storage.refresh(options, destination, window, cx);
             cx.notify();
@@ -213,6 +215,7 @@ impl ImportPage {
             destination: Library::Local,
             destination_required: false,
             logins: ImportLogins::default(),
+            review_index: Default::default(),
             stage: Stage::Choose,
             reading: None,
             key_needed: false,
@@ -239,6 +242,8 @@ impl ImportPage {
         cx: &mut Context<Self>,
     ) {
         self.export.update(cx, |panel, cx| panel.reset(window, cx));
+        self.review_index = Default::default();
+        self.logins = Default::default();
         self.stage = Stage::Review(source);
     }
 

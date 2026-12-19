@@ -1,3 +1,4 @@
+mod auth_credentials;
 mod authentication;
 mod connection;
 mod events;

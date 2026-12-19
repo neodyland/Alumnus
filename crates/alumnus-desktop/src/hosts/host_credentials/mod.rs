@@ -24,9 +24,11 @@ mod fields;
 mod identity_picker;
 mod inheritance;
 mod team;
+mod team_dialog;
 mod telnet;
 pub(in crate::hosts) use telnet::load_login as load_telnet_login;
 
 mod form;
+mod identity_matches;
 
 pub(in crate::hosts) use form::{CredentialForm, CredentialWrites};

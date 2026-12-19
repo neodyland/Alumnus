@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use super::emulator::{GridSize, Terminal, append_cell_text};
 use crate::agents::{
     Reply,
-    pty::{MAX_INPUT, MAX_OUTPUT, Pty},
+    pty::{COLUMNS, MAX_INPUT, MAX_OUTPUT, Pty, ROWS},
 };
 
 const CAPACITY: usize = 512 * 1024;
@@ -109,7 +109,7 @@ impl Terminal {
             Pty::Screen { .. } => Ok(snapshot(&self.term)),
             _ if !self.connected => Err("SSH shell is not connected".into()),
             Pty::Resize { columns, rows, .. } => {
-                if !(2..=500).contains(&columns) || !(1..=250).contains(&rows) {
+                if !COLUMNS.contains(&columns) || !ROWS.contains(&rows) {
                     return Err("Expected 2–500 columns and 1–250 rows".into());
                 }
                 let grid = GridSize {

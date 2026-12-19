@@ -8,8 +8,7 @@ use crate::{
 };
 
 use super::{
-    ProfilePreferences,
-    movement::{PasswordLoginCleanup, forget_profile_and_preferences},
+    ProfilePreferences, cleanup::PasswordLoginCleanup, movement::forget_profile_and_preferences,
     profile_id, profile_target_in,
 };
 

@@ -375,7 +375,7 @@ impl Location {
         source: &Self,
         expected_digest: [u8; 32],
         cancel: &CancellationToken,
-        mut progress: impl FnMut(Progress),
+        progress: impl FnMut(Progress),
     ) -> Result<FileVersion, Error> {
         if !self.is_remote() || source.is_remote() {
             return Err(Error::UnsupportedKind);
@@ -385,35 +385,8 @@ impl Location {
             Err(error) if error.not_found() => {}
             Err(error) => return Err(error),
         }
-        let metadata = source.metadata().await?;
-        if metadata.kind != Kind::File {
-            return Err(Error::UnsupportedKind);
-        }
-        let temp = self.temporary_sibling()?;
-        let mut remaining = MAX_WORKING_COPY_BYTES;
-        let digest = source
-            .copy_file(
-                &temp,
-                metadata.size,
-                cancel,
-                &mut progress,
-                &mut remaining,
-                true,
-            )
-            .await?;
-        let result = async {
-            if digest != expected_digest {
-                return Err(Error::LocalModified);
-            }
-            let version = Self::version(temp.metadata().await?, digest);
-            if cancel.is_cancelled() {
-                return Err(Error::Cancelled);
-            }
-            temp.rename(self).await?;
-            Ok(version)
-        }
-        .await;
-        temp.cleanup_incomplete(result).await
+        self.upload_working_copy(source, None, expected_digest, cancel, progress)
+            .await
     }
 
     pub async fn replace_remote(
@@ -422,7 +395,7 @@ impl Location {
         baseline: FileVersion,
         expected_digest: [u8; 32],
         cancel: &CancellationToken,
-        mut progress: impl FnMut(Progress),
+        progress: impl FnMut(Progress),
     ) -> Result<FileVersion, Error> {
         if !self.is_remote() {
             return Err(Error::UnsupportedKind);
@@ -433,6 +406,18 @@ impl Location {
         if self.metadata().await? != baseline.metadata {
             return Err(Error::Modified);
         }
+        self.upload_working_copy(source, Some(baseline), expected_digest, cancel, progress)
+            .await
+    }
+
+    async fn upload_working_copy(
+        &self,
+        source: &Self,
+        baseline: Option<FileVersion>,
+        expected_digest: [u8; 32],
+        cancel: &CancellationToken,
+        mut progress: impl FnMut(Progress),
+    ) -> Result<FileVersion, Error> {
         let temp = self.temporary_sibling()?;
         let metadata = source.metadata().await?;
         if metadata.kind != Kind::File {
@@ -453,18 +438,24 @@ impl Location {
             if digest != expected_digest {
                 return Err(Error::LocalModified);
             }
-            let current = self.digest(cancel).await?;
-            if self.metadata().await? != baseline.metadata || current != baseline.digest {
-                return Err(Error::Modified);
-            }
-            if let Some(mode) = baseline.metadata.mode {
-                temp.chmod(mode & 0o777).await?;
+            if let Some(baseline) = baseline {
+                let current = self.digest(cancel).await?;
+                if self.metadata().await? != baseline.metadata || current != baseline.digest {
+                    return Err(Error::Modified);
+                }
+                if let Some(mode) = baseline.metadata.mode {
+                    temp.chmod(mode & 0o777).await?;
+                }
             }
             let version = Self::version(temp.metadata().await?, digest);
             if cancel.is_cancelled() {
                 return Err(Error::Cancelled);
             }
-            temp.commit_replace(self).await?;
+            if baseline.is_some() {
+                temp.commit_replace(self).await?;
+            } else {
+                temp.rename(self).await?;
+            }
             Ok(version)
         }
         .await;

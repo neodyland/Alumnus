@@ -10,6 +10,7 @@ mod tests;
 mod vaults;
 
 mod credential_keys;
+mod credential_rotation;
 mod directory;
 mod service;
 mod team_credentials;

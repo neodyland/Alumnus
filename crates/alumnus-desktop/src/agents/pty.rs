@@ -1,6 +1,9 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub(crate) const COLUMNS: std::ops::RangeInclusive<usize> = 2..=500;
+pub(crate) const ROWS: std::ops::RangeInclusive<usize> = 1..=250;
+
 pub(crate) const MAX_INPUT: usize = 64 * 1024;
 pub(crate) const MAX_OUTPUT: usize = 64 * 1024;
 

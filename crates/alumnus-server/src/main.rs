@@ -47,28 +47,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .connect(&env::var("DATABASE_URL")?)
         .await?;
     sqlx::migrate!().run(&pool).await?;
-    let mut sync = SyncService::new(pool.clone(), CursorCodec::new(&cursor_secret, generation)?);
-    let active = optional_secret("ALUMNUS_TEAM_CREDENTIAL_KEY")?;
-    let previous = optional_secret("ALUMNUS_TEAM_CREDENTIAL_PREVIOUS_KEYS")?;
-    if active.is_empty() && !previous.is_empty() {
-        return Err("Previous Team keys require ALUMNUS_TEAM_CREDENTIAL_KEY".into());
-    }
-    if !active.is_empty() {
-        for encoded in std::iter::once(active.as_str()).chain(previous.split_terminator(',')) {
-            let decoded = zeroize::Zeroizing::new(
-                STANDARD
-                    .decode(encoded.trim())
-                    .map_err(|_| "Invalid Team credential key encoding")?,
-            );
-            if decoded.len() != 32 {
-                return Err(
-                    "Each Team credential key must contain 32 base64-encoded random bytes".into(),
-                );
-            }
-            sync = sync.with_team_credential_key(&decoded)?;
-        }
-    }
-    drop((active, previous));
+    let sync = SyncService::new(pool.clone(), CursorCodec::new(&cursor_secret, generation)?);
+    let sync = configure_team_keys(sync)?;
     if env::args_os()
         .nth(1)
         .is_some_and(|arg| arg == "--rotate-team-credentials")
@@ -161,4 +141,28 @@ fn optional_secret(name: &str) -> Result<zeroize::Zeroizing<String>, env::VarErr
         Err(env::VarError::NotPresent) => Ok(Default::default()),
         Err(error) => Err(error),
     }
+}
+
+fn configure_team_keys(mut sync: SyncService) -> Result<SyncService, Box<dyn Error>> {
+    let active = optional_secret("ALUMNUS_TEAM_CREDENTIAL_KEY")?;
+    let previous = optional_secret("ALUMNUS_TEAM_CREDENTIAL_PREVIOUS_KEYS")?;
+    if active.is_empty() && !previous.is_empty() {
+        return Err("Previous Team keys require ALUMNUS_TEAM_CREDENTIAL_KEY".into());
+    }
+    if !active.is_empty() {
+        for encoded in std::iter::once(active.as_str()).chain(previous.split_terminator(',')) {
+            let decoded = zeroize::Zeroizing::new(
+                STANDARD
+                    .decode(encoded.trim())
+                    .map_err(|_| "Invalid Team credential key encoding")?,
+            );
+            if decoded.len() != 32 {
+                return Err(
+                    "Each Team credential key must contain 32 base64-encoded random bytes".into(),
+                );
+            }
+            sync = sync.with_team_credential_key(&decoded)?;
+        }
+    }
+    Ok(sync)
 }

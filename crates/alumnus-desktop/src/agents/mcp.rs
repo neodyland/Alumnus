@@ -88,11 +88,13 @@ async fn respond(msg: Value, client: &Mutex<ipc::Client>) -> Value {
         reply["error"]["data"] = json!({"supported":[CURRENT],"requested":version});
         return reply;
     }
-    let mut result = match msg["method"].as_str() {
-        Some("server/discover") => {
+    let method = msg["method"].as_str().unwrap_or_default();
+    let client_name = params["_meta"]["io.modelcontextprotocol/clientInfo"]["name"].as_str();
+    let result = match method {
+        "server/discover" => {
             json!({"supportedVersions":[CURRENT],"capabilities":{"tools":{}}})
         }
-        Some("initialize") => {
+        "initialize" => {
             if let Some(name) = params["clientInfo"]["name"].as_str() {
                 let _ = client.lock().await.attach(Some(name)).await;
             }
@@ -102,12 +104,12 @@ async fn respond(msg: Value, client: &Mutex<ipc::Client>) -> Value {
                 .unwrap_or(LEGACY[0]);
             json!({"protocolVersion":legacy,"capabilities":{"tools":{}},"serverInfo":info})
         }
-        Some("ping") => json!({}),
-        Some("tools/list") => {
-            let _ = client.lock().await.attach(None).await;
+        "ping" => json!({}),
+        "tools/list" => {
+            let _ = client.lock().await.attach(client_name).await;
             tools()
         }
-        Some("tools/call") => {
+        "tools/call" => {
             let Some(request) = parse_tool(params) else {
                 return error(id, -32602, "Unknown tool or invalid arguments");
             };
@@ -124,10 +126,23 @@ async fn respond(msg: Value, client: &Mutex<ipc::Client>) -> Value {
         }
         _ => return error(id, -32601, "Method not found"),
     };
-    if version == CURRENT {
-        result["_meta"] = json!({"io.modelcontextprotocol/serverInfo":info});
-    }
+    let result = if version == CURRENT || method == "server/discover" {
+        complete_result(method, result, info)
+    } else {
+        result
+    };
     json!({"jsonrpc":"2.0","id":id,"result":result})
+}
+
+fn complete_result(method: &str, mut result: Value, info: Value) -> Value {
+    result["resultType"] = json!("complete");
+    result["_meta"] = json!({"io.modelcontextprotocol/serverInfo":info});
+    if matches!(method, "server/discover" | "tools/list") {
+        // Keep discovery scoped to the connection and refresh on the next request.
+        result["cacheScope"] = json!("private");
+        result["ttlMs"] = json!(0);
+    }
+    result
 }
 
 pub(super) async fn serve() -> io::Result<()> {
@@ -222,9 +237,48 @@ mod tests {
         )
         .await;
         assert_eq!(legacy["result"]["protocolVersion"], "2025-06-18");
-        let current = respond(json!({"id":2,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":CURRENT}}}), &client).await;
-        assert_eq!(current["result"]["supportedVersions"][0], CURRENT);
-        assert_eq!(tools()["tools"].as_array().unwrap().len(), 12);
+        assert!(legacy["result"].get("resultType").is_none());
+        let request = |version: &str| {
+            json!({
+                "id": 2,
+                "method":"server/discover",
+                "params":{"_meta":{
+                    "io.modelcontextprotocol/protocolVersion":version,
+                    "io.modelcontextprotocol/clientCapabilities":{}
+                }}
+            })
+        };
+        let response = respond(request(CURRENT), &client).await;
+        let result = &response["result"];
+        assert_eq!(result["resultType"], "complete");
+        assert_eq!(
+            result["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+            "alumnus"
+        );
+        assert_eq!(result["cacheScope"], "private");
+        assert_eq!(result["ttlMs"], 0);
+        assert_eq!(result["supportedVersions"][0], CURRENT);
+        assert!(result["capabilities"]["tools"].is_object());
+        let unsupported = respond(request("unknown"), &client).await;
+        assert_eq!(unsupported["error"]["code"], -32022);
+        assert!(unsupported.get("result").is_none());
+    }
+
+    #[test]
+    fn only_discovery_and_tool_lists_include_cache_hints() {
+        let info = json!({"name":"alumnus","version":"test"});
+        let list = complete_result("tools/list", tools(), info.clone());
+        assert_eq!(list["tools"].as_array().unwrap().len(), 12);
+        assert_eq!(list["cacheScope"], "private");
+        assert_eq!(list["ttlMs"], 0);
+        assert_eq!(list["resultType"], "complete");
+        for method in ["tools/call", "ping"] {
+            let result = complete_result(method, json!({}), info.clone());
+            assert_eq!(result["resultType"], "complete");
+            assert_eq!(result["_meta"]["io.modelcontextprotocol/serverInfo"], info);
+            assert!(result.get("ttlMs").is_none());
+            assert!(result.get("cacheScope").is_none());
+        }
     }
     #[test]
     fn advertised_tools_accept_required_arguments_and_match_activity_names() {

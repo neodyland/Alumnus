@@ -9,7 +9,7 @@ use tokio::{runtime::Handle, sync::mpsc};
 use tokio_util::sync::DropGuard;
 
 use super::{
-    Terminal, TerminalAppearance,
+    ReplyBatch, Terminal, TerminalAppearance,
     appearance::{appearance_controls, appearance_rail_body},
     local_pty, serial, telnet,
 };
@@ -139,7 +139,7 @@ impl LocalTerminal {
                         Err(_) => break,
                     }
                 }
-                let mut replies = Vec::new();
+                let mut replies = ReplyBatch::default();
                 let update = this.update_in(cx, |this, window, cx| {
                     let mut state_changed = false;
                     this.terminal.clone().update(cx, |terminal, cx| {
@@ -185,9 +185,9 @@ impl LocalTerminal {
                 if update.is_err() {
                     break;
                 }
-                if !replies.is_empty()
+                if !replies.bytes.is_empty()
                     && matches!(
-                        commands.try_send(Command::Input(replies)),
+                        commands.try_send(Command::Input(replies.bytes)),
                         Err(tokio::sync::mpsc::error::TrySendError::Full(_))
                     )
                 {

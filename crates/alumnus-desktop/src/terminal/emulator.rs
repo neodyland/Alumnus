@@ -33,6 +33,7 @@ use super::{
     keyboard::Keyboard,
     keys::encode_key,
     mouse::Mouse,
+    replies::{MAX_REPLY_BYTES, ReplyBatch},
 };
 
 pub(super) fn append_cell_text(text: &mut String, cell: &Cell) {
@@ -172,7 +173,6 @@ struct ReplyQueue {
 const BELL_INTERVAL: Duration = Duration::from_millis(250);
 
 const MAX_REPLY_EVENTS: usize = 64;
-const MAX_REPLY_BYTES: usize = 4096;
 
 impl EventListener for Replies {
     fn send_event(&self, event: Event) {
@@ -415,12 +415,15 @@ impl Terminal {
                 .await;
             let _ = terminal.update_in(cx, |terminal, window, cx| {
                 terminal.sync_timer = None;
-                let mut replies = Vec::new();
+                let mut replies = ReplyBatch::default();
                 if terminal.receive(&[], &mut replies, None, window, cx) {
                     cx.refresh_windows();
                 }
-                if !replies.is_empty() {
-                    let _ = terminal.sender.try_send(Command::Input(replies));
+                replies.send(&terminal.sender, cx);
+                if replies.is_pending() {
+                    let sender = terminal.sender.clone();
+                    cx.background_spawn(async move { replies.flush(&sender).await })
+                        .detach();
                 }
                 cx.notify();
             });
@@ -430,7 +433,7 @@ impl Terminal {
     pub fn receive(
         &mut self,
         bytes: &[u8],
-        response: &mut Vec<u8>,
+        response: &mut ReplyBatch,
         recording: Option<&mut crate::session_logs::Recording>,
         window: &Window,
         cx: &mut Context<Self>,
@@ -521,8 +524,8 @@ impl Terminal {
                 }),
                 _ => continue,
             };
-            if reply.len() <= MAX_REPLY_BYTES - response.len() {
-                response.extend_from_slice(reply.as_bytes());
+            if reply.len() <= response.remaining() - response.bytes.len() {
+                response.bytes.extend_from_slice(reply.as_bytes());
             }
         }
         self.shell.update_title(replies.title)

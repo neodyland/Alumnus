@@ -16,6 +16,7 @@ pub(crate) mod mosh;
 mod mouse;
 mod paste;
 mod render;
+mod replies;
 mod search;
 pub(crate) mod serial;
 mod shell;
@@ -23,3 +24,4 @@ pub(crate) mod telnet;
 
 pub use appearance::TerminalAppearance;
 pub use emulator::{START_SIZE, Terminal, TerminalFont};
+pub(crate) use replies::ReplyBatch;

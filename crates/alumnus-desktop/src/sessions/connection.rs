@@ -7,9 +7,7 @@ use std::{
 
 use alumnus_client_core::{
     cloud::TeamCredentialAccess,
-    ssh::{
-        self, Authentication, Command, Event, MethodKind, Target, compatibility::LegacyRsaHostKey,
-    },
+    ssh::{self, Authentication, Event, MethodKind, Target, compatibility::LegacyRsaHostKey},
     store::{HostKey, Store},
 };
 use alumnus_sync_protocol::{
@@ -18,10 +16,7 @@ use alumnus_sync_protocol::{
 use gpui::{Entity, EventEmitter, Subscription, Task, Window, prelude::*};
 use gpui_component::input::{InputEvent, InputState};
 use mf2::{Message, native::NativeI18n};
-use tokio::{
-    runtime::Handle,
-    sync::{mpsc, oneshot},
-};
+use tokio::{runtime::Handle, sync::oneshot};
 use tokio_util::sync::DropGuard;
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -30,7 +25,7 @@ use crate::{
     appearance::{Appearance, terminal_preferences},
     credentials::ProfileCredentials,
     keychain::Keychain,
-    terminal::{START_SIZE, Terminal, TerminalAppearance},
+    terminal::{ReplyBatch, START_SIZE, Terminal, TerminalAppearance},
     tr,
 };
 
@@ -698,7 +693,7 @@ impl Session {
                     }
                 }
                 let has_backlog = batch.len() == 32 && !receiver.is_empty();
-                let mut responses = Vec::new();
+                let mut responses = ReplyBatch::default();
                 let update = cx.update(|window, cx| {
                     this.update(cx, |this, cx| {
                         let mut state_changed = false;
@@ -713,6 +708,7 @@ impl Session {
                                             window,
                                             cx,
                                         );
+                                        responses.send(&sender, cx);
                                         cx.notify();
                                     });
                                 }
@@ -729,17 +725,7 @@ impl Session {
                 if !matches!(update, Ok(Ok(()))) {
                     break;
                 }
-                if !responses.is_empty() {
-                    // Terminal queries are best effort when the connection is backlogged.
-                    if matches!(
-                        sender.try_send(Command::Input(responses)),
-                        Err(mpsc::error::TrySendError::Full(_))
-                    ) {
-                        tracing::debug!(
-                            "Dropped terminal query replies while the SSH send queue was full"
-                        );
-                    }
-                }
+                responses.flush(&sender).await;
                 if has_backlog {
                     cx.background_executor()
                         .timer(Duration::from_millis(1))

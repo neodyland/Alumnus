@@ -45,6 +45,11 @@ pub(super) fn initialize(data_dir: &Path) {
         .with_default(Level::WARN)
         .with_target("alumnus", Level::INFO)
         .with_target("alumnus_client_core", Level::INFO);
+    let filter = if std::env::var("ALUMNUS_TRACE_TERMINAL_REPLIES").as_deref() == Ok("1") {
+        filter.with_target("alumnus::terminal::replies", Level::DEBUG)
+    } else {
+        filter
+    };
     let subscriber = tracing_subscriber::registry().with(filter);
     let logger = tracing_subscriber::fmt::layer().compact().with_ansi(false);
     let path = data_dir.join(LOG_FILENAME);

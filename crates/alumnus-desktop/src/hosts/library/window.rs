@@ -20,6 +20,23 @@ use crate::{
     ui::{self, CANVAS, CHROME, CONTROL, DIVIDER, ERROR, MUTED, SELECTED, SURFACE, TEXT},
 };
 
+// Windows reserves the outer edge for resizing, even with a custom title bar.
+const WINDOWS_TOP_INSET: f32 = 6.;
+const WINDOWS_DRAG_WIDTH: f32 = 40.;
+
+fn title_control(control: impl IntoElement) -> gpui::AnyElement {
+    if cfg!(target_os = "windows") {
+        // Keep the caption hitbox behind the gaps, never behind an interactive control.
+        div()
+            .occlude()
+            .flex_shrink_0()
+            .child(control)
+            .into_any_element()
+    } else {
+        control.into_any_element()
+    }
+}
+
 impl Hosts {
     fn title_bar(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
         let active = self.active_tab();
@@ -48,7 +65,7 @@ impl Hosts {
             .min_w_0()
             .gap_1()
             .pr_2()
-            .child(self.app_menu())
+            .child(title_control(self.app_menu()))
             .when(*cx.global::<AppProfile>() == AppProfile::Dev, |bar| {
                 bar.child(
                     div()
@@ -61,21 +78,21 @@ impl Hosts {
                         .child(self.text(tr!("dev_badge"))),
                 )
             })
-            .child(if active.is_none() && self.library_ready() {
+            .child(title_control(if active.is_none() && self.library_ready() {
                 library.secondary()
             } else {
                 library
-            })
-            .child(sftp)
+            }))
+            .child(title_control(sftp))
             .when(self.returning_to_proxy(), |bar| {
-                bar.child(
+                bar.child(title_control(
                     ui::library_toolbar_button("return-to-proxy")
                         .icon(ui::icon(IconName::ArrowLeft, 14.))
                         .label(self.text(tr!("back_to_proxy")))
                         .on_click(cx.listener(|hosts, _, window, cx| {
                             hosts.go_to_hosts(window, cx);
                         })),
-                )
+                ))
             })
             .child(
                 self.shell.tab_strip.measure(
@@ -85,10 +102,14 @@ impl Hosts {
                         .items_center()
                         .min_w_0()
                         .h_full()
+                        .when(cfg!(target_os = "windows"), |row| {
+                            row.pr(px(WINDOWS_DRAG_WIDTH))
+                        })
                         .gap(tabs::TAB_GAP)
                         .child(
                             div()
                                 .id("session-tabs")
+                                .when(cfg!(target_os = "windows"), |strip| strip.occlude())
                                 .flex()
                                 .items_center()
                                 .min_w_0()
@@ -105,7 +126,7 @@ impl Hosts {
                                 .flex_shrink_0()
                                 .items_center()
                                 .gap(tabs::TAB_GAP)
-                                .child(
+                                .child(title_control(
                                     ui::icon_button(
                                         "add-tab",
                                         IconName::Plus,
@@ -115,25 +136,18 @@ impl Hosts {
                                     .on_click(cx.listener(
                                         |this, _, window, cx| this.new_launcher(window, cx),
                                     )),
-                                )
+                                ))
                                 .when(self.shell.tab_strip.is_overflowing(), |controls| {
-                                    controls.child(self.tab_switcher_button(cx))
+                                    controls.child(title_control(self.tab_switcher_button(cx)))
                                 }),
                         )
-                        .child(
-                            div()
-                                .flex_1()
-                                .h_full()
-                                .when(cfg!(target_os = "windows"), |space| {
-                                    space.window_control_area(WindowControlArea::Drag)
-                                }),
-                        ),
+                        .child(div().flex_1().h_full()),
                 ),
             )
             .when(
                 active.is_none() && self.library_ready() && self.editor.is_some(),
                 |bar| {
-                    bar.child(
+                    bar.child(title_control(
                         ui::icon_button(
                             "toggle-host-details",
                             IconName::PanelRight,
@@ -150,7 +164,7 @@ impl Hosts {
                             }
                             cx.notify();
                         })),
-                    )
+                    ))
                 },
             )
             .when_some(
@@ -164,7 +178,7 @@ impl Hosts {
                     if let Some(hint) = crate::shortcuts::Shortcut::Find.hint(cx) {
                         label.push_str(&format!(" ({hint})"));
                     }
-                    bar.child(
+                    bar.child(title_control(
                         ui::icon_button("find-in-terminal", IconName::Search, label)
                             .ghost()
                             .accessibility_label(self.text(tr!("terminal_find")))
@@ -172,8 +186,8 @@ impl Hosts {
                                 terminal
                                     .update(cx, |terminal, cx| terminal.open_search(window, cx));
                             }),
-                    )
-                    .child(
+                    ))
+                    .child(title_control(
                         ui::icon_button(
                             "terminal-actions",
                             IconName::Ellipsis,
@@ -196,8 +210,8 @@ impl Hosts {
                                         .action(Box::new(ResetTerminal)),
                                 )
                         }),
-                    )
-                    .child(self.terminal_panel_toggle_button(cx))
+                    ))
+                    .child(title_control(self.terminal_panel_toggle_button(cx)))
                 },
             );
         if cfg!(target_os = "windows") {
@@ -206,12 +220,21 @@ impl Hosts {
                 .flex()
                 .items_center()
                 .flex_shrink_0()
-                .h(px(ui::TAB_BAR_HEIGHT))
-                .pl(px(9.))
+                .h(px(ui::TAB_BAR_HEIGHT + WINDOWS_TOP_INSET))
                 .bg(CHROME.rgb())
                 .border_b_1()
                 .border_color(DIVIDER.rgb())
-                .child(div().flex().flex_1().min_w_0().h_full().child(content))
+                .child(
+                    div()
+                        .flex()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .window_control_area(WindowControlArea::Drag)
+                        .pl(px(9.))
+                        .pt(px(WINDOWS_TOP_INSET))
+                        .child(content),
+                )
                 .children(
                     [
                         ("windows-minimize", Min, IconName::WindowMinimize),

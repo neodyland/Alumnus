@@ -219,6 +219,18 @@ impl Hosts {
             .flex_shrink_0()
             .h(px(crate::ui::BUTTON_HEIGHT))
             .w(tab.width.current)
+            .when(cfg!(target_os = "windows"), |frame| {
+                // The scroll container shields the caption so wheel events reach the strip.
+                frame.relative().child(
+                    div()
+                        .absolute()
+                        .left_full()
+                        .top_0()
+                        .w(TAB_GAP)
+                        .h_full()
+                        .window_control_area(gpui::WindowControlArea::Drag),
+                )
+            })
             .rounded(px(crate::ui::CONTROL_RADIUS))
             .when(shared, |tab| tab.border_1().border_color(ui::ACCENT.rgb()))
             .bg((if pending {

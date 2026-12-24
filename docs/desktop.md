@@ -74,6 +74,10 @@ The default shortcuts for **Select all** and **Clear scrollback** are `Ctrl+Shif
 and `Ctrl+Shift+K` (`Cmd+A` and `Cmd+Shift+K` on macOS). You can also assign a reset
 shortcut in **Settings → Shortcuts**.
 
+On Windows, `Ctrl+C` copies when text is selected and otherwise interrupts the running
+command, and `Ctrl+V` pastes. `Ctrl+Shift+C` and `Ctrl+Shift+V` also work. To send
+`Ctrl+C` or `Ctrl+V` to the shell every time, set your own Copy or Paste shortcut.
+
 ### Terminal modes and rendering
 
 Applications can request application keypad mode to distinguish keypad digits,

@@ -54,6 +54,16 @@ impl Autosave {
                     || self.queue.iter().any(|save| save.draft == editor.draft)))
     }
 
+    pub(super) fn pending_connected_hosts(&self) -> impl Iterator<Item = (Library, &Document)> {
+        self.running
+            .iter()
+            .chain(self.queue.iter())
+            .filter_map(|save| {
+                matches!(save.kind, SaveKind::ConnectedHost)
+                    .then(|| (save.target.library(), &save.document))
+            })
+    }
+
     pub(super) fn saving_draft(&self, draft: Uuid) -> bool {
         self.running
             .as_ref()
@@ -69,6 +79,13 @@ enum SaveTarget {
 }
 
 impl SaveTarget {
+    fn library(&self) -> Library {
+        match self {
+            Self::Local(_) => Library::Local,
+            Self::Cloud(library, _) => *library,
+        }
+    }
+
     fn same_library(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Local(_), Self::Local(_)) => true,
@@ -93,6 +110,7 @@ enum SaveKind {
     Editor,
     Forwarding,
     Membership { undo: bool },
+    ConnectedHost,
 }
 
 enum SaveView {
@@ -244,6 +262,22 @@ impl Hosts {
         cx: &mut Context<Self>,
     ) {
         self.queue_save(library, draft, original, document, SaveKind::Editor, cx);
+    }
+
+    pub(super) fn queue_connected_host_save(
+        &mut self,
+        library: Library,
+        document: Document,
+        cx: &mut Context<Self>,
+    ) {
+        self.queue_save(
+            library,
+            Uuid::new_v4(),
+            None,
+            document,
+            SaveKind::ConnectedHost,
+            cx,
+        );
     }
 
     pub(super) fn queue_forwarding_save(
@@ -606,6 +640,11 @@ impl Hosts {
                     } else {
                         self.forwarding_save_error(request.draft, self.text(tr!("conflicts")));
                     }
+                }
+                if matches!(request.kind, SaveKind::ConnectedHost)
+                    && let Some(library) = updated_library
+                {
+                    self.finish_connected_host_save(library, &request.document, cx);
                 }
                 if updated_library.is_none() {
                     self.autosave.close_after = None;

@@ -255,16 +255,71 @@ impl Hosts {
                 let (id, saved) = self.effective_profile_target(library, document)?;
                 same_endpoint(&saved, target).then_some(RecentHost { library, id })
             });
-        if saved.is_some() {
-            return saved;
+        if let Some(host) = saved {
+            self.link_connected_host(host, target, cx);
+            return Some(host);
+        }
+        let library = self.cloud.writable_default_library();
+        let pending =
+            self.autosave
+                .pending_connected_hosts()
+                .find_map(|(pending_library, document)| {
+                    if pending_library != library {
+                        return None;
+                    }
+                    let saved = target_from_document(document)?;
+                    same_endpoint(&saved, target).then_some(RecentHost {
+                        library,
+                        id: document.key().id,
+                    })
+                });
+        if pending.is_some() {
+            return pending;
         }
         let document = connected_host(target);
         let host = RecentHost {
-            library: self.cloud.writable_default_library(),
+            library,
             id: document.key().id,
         };
-        self.queue_library_save(host.library, Uuid::new_v4(), None, document, cx);
+        self.queue_connected_host_save(library, document, cx);
         Some(host)
+    }
+
+    pub(in crate::hosts) fn finish_connected_host_save(
+        &mut self,
+        library: Library,
+        document: &Document,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target) = target_from_document(document) else {
+            return;
+        };
+        let host = RecentHost {
+            library,
+            id: document.key().id,
+        };
+        self.link_connected_host(host, &target, cx);
+    }
+
+    fn link_connected_host(&mut self, host: RecentHost, target: &Target, cx: &mut Context<Self>) {
+        self.remember_recent(host);
+        let scope = self.credential_scope(host.library);
+        for tab in &mut self.shell.tabs {
+            let TabPane::Session {
+                session, profile, ..
+            } = &mut tab.pane
+            else {
+                continue;
+            };
+            if profile.is_some() || !same_endpoint(&session.read(cx).target(), target) {
+                continue;
+            }
+            *profile = Some(host);
+            let scope = scope.clone();
+            session.update(cx, |session, cx| {
+                session.attach_saved_profile(host.library, host.id, scope, cx);
+            });
+        }
     }
 
     pub(super) fn active_launcher(&self) -> Option<Uuid> {
@@ -392,6 +447,15 @@ impl Hosts {
                 move |this, session, event, window, cx| match event {
                     SessionEvent::Close => this.close_tab(id, window, cx),
                     SessionEvent::EditHost => {
+                        let profile =
+                            this.shell
+                                .tabs
+                                .iter()
+                                .find(|tab| tab.id == id)
+                                .and_then(|tab| match &tab.pane {
+                                    TabPane::Session { profile, .. } => *profile,
+                                    _ => None,
+                                });
                         if let Some(profile) = profile {
                             let record = this.saved_host(profile).cloned();
                             this.switch_workspace_then(
@@ -703,6 +767,23 @@ fn same_endpoint(saved: &Target, target: &Target) -> bool {
     saved.port == target.port
         && saved.username == target.username
         && canonical_host(&saved.host) == canonical_host(&target.host)
+}
+
+fn target_from_document(document: &Document) -> Option<Target> {
+    let Document::Profile {
+        host,
+        port,
+        username,
+        ..
+    } = document
+    else {
+        return None;
+    };
+    Some(Target {
+        host: host.clone(),
+        port: port.unwrap_or(alumnus_client_core::ssh::DEFAULT_PORT),
+        username: username.clone(),
+    })
 }
 
 fn connected_host(target: &Target) -> Document {

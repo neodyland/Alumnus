@@ -13,8 +13,9 @@ use crate::hosts::{
 };
 use crate::{
     shortcuts::{
-        ClearScrollback, NextTab, OpenLocalTerminal, OpenSftp, OpenSnippets, PreviousTab,
-        ResetTerminal, SelectAllTerminal, SwitchToTab, ToggleTerminalPanel,
+        ClearScrollback, MinimizeWindow, NextTab, OpenLocalTerminal, OpenSftp, OpenSnippets,
+        PreviousTab, ResetTerminal, SelectAllTerminal, SwitchToTab, ToggleTerminalPanel,
+        ZoomWindow,
     },
     tr,
     ui::{self, CANVAS, CHROME, CONTROL, DIVIDER, ERROR, MUTED, SELECTED, SURFACE, TEXT},
@@ -65,7 +66,9 @@ impl Hosts {
             .min_w_0()
             .gap_1()
             .pr_2()
-            .child(title_control(self.app_menu()))
+            .when(!cfg!(target_os = "macos"), |bar| {
+                bar.child(title_control(self.app_menu()))
+            })
             .when(*cx.global::<AppProfile>() == AppProfile::Dev, |bar| {
                 bar.child(
                     div()
@@ -469,6 +472,7 @@ impl Render for Hosts {
             });
         let tab = self.active_tab();
         let no_tab = tab.is_none();
+        let has_active_tab = self.shell.active_tab.is_some();
         let body = match (tab.map(|tab| &tab.pane), self.shell.workspace) {
             (Some(TabPane::Protocol(choice)), _) => {
                 self.protocol_view(choice, cx).into_any_element()
@@ -584,17 +588,27 @@ impl Render for Hosts {
             .on_action(cx.listener(|this, _: &ToggleTerminalPanel, window, cx| {
                 this.toggle_terminal_panel(window, cx);
             }))
-            .on_action(cx.listener(|this, _: &tabs::CloseTab, window, cx| {
-                if let Some(id) = this.shell.active_tab {
-                    this.close_tab(id, window, cx);
-                }
+            .on_action(cx.listener(|_, _: &MinimizeWindow, window, _| {
+                window.minimize_window();
             }))
+            .on_action(cx.listener(|_, _: &ZoomWindow, window, _| {
+                window.zoom_window();
+            }))
+            .when(has_active_tab, |root| {
+                root.on_action(cx.listener(|this, _: &tabs::CloseTab, window, cx| {
+                    if let Some(id) = this.shell.active_tab {
+                        this.close_tab(id, window, cx);
+                    }
+                }))
+            })
             .on_action(cx.listener(|this, _: &tabs::ToggleSidebar, window, cx| {
                 if this.shell.active_tab.is_some() {
                     this.shell.show_sidebar = true;
                     this.go_to_hosts(window, cx);
                 } else {
                     this.shell.show_sidebar = !this.shell.show_sidebar;
+                    #[cfg(target_os = "macos")]
+                    this.refresh_macos_menu(cx);
                 }
                 cx.notify();
             }))

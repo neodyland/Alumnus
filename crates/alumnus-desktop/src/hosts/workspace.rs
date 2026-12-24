@@ -523,6 +523,15 @@ impl Hosts {
         self.switch_tab(None, window, cx);
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn refresh_macos_menu(&self, cx: &App) {
+        crate::install_macos_menu_bar(
+            cx,
+            &self.messages,
+            self.shell.active_tab.is_none() && self.shell.show_sidebar,
+        );
+    }
+
     pub(super) fn go_to_hosts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.shell.workspace == Workspace::Hosts {
             self.switch_tab(None, window, cx);

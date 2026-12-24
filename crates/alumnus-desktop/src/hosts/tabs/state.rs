@@ -261,7 +261,13 @@ impl Hosts {
         {
             terminal.update(cx, |terminal, _| terminal.deactivate());
         }
+        #[cfg(target_os = "macos")]
+        let sidebar_was_visible = self.shell.active_tab.is_none() && self.shell.show_sidebar;
         self.shell.active_tab = id;
+        #[cfg(target_os = "macos")]
+        if sidebar_was_visible != (self.shell.active_tab.is_none() && self.shell.show_sidebar) {
+            self.refresh_macos_menu(cx);
+        }
         let visible = id.is_none() && self.shell.workspace == Workspace::SessionLogs;
         self.session_logs.update(cx, |logs, cx| {
             logs.set_visible(visible, self.library_store.database.clone(), cx)

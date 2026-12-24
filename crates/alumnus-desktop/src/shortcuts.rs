@@ -31,7 +31,9 @@ actions!(
         ClearScrollback,
         ResetTerminal,
         FindTerminal,
-        PasteTerminal
+        PasteTerminal,
+        MinimizeWindow,
+        ZoomWindow
     ]
 );
 
@@ -403,6 +405,13 @@ pub(crate) fn init(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("tab", NoAction, terminal),
         KeyBinding::new("shift-tab", NoAction, terminal),
+    ]);
+    // Standard window shortcuts are not user-configurable, so they stay active when
+    // managed shortcuts are disabled and are preserved across `install` calls.
+    #[cfg(target_os = "macos")]
+    cx.bind_keys([
+        KeyBinding::new("cmd-q", Exit, Some("Alumnus")),
+        KeyBinding::new("cmd-m", MinimizeWindow, Some("Alumnus")),
     ]);
     install(&ShortcutPreferences::default(), cx);
 }

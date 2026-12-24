@@ -181,7 +181,14 @@ impl Appearance {
                     shell.set_path(self.preferences.local_terminal_path.as_deref(), window, cx);
                 }
             }
-            Setting::Shortcuts => crate::shortcuts::install(&self.preferences.shortcuts, cx),
+            Setting::Shortcuts => {
+                crate::shortcuts::install(&self.preferences.shortcuts, cx);
+                #[cfg(target_os = "macos")]
+                if let Some(hosts) = self.owner.upgrade() {
+                    let app: &App = cx;
+                    hosts.read(app).refresh_macos_menu(app);
+                }
+            }
             Setting::Terminal
             | Setting::TerminalAppearance
             | Setting::KeywordHighlighting

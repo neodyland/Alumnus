@@ -27,6 +27,8 @@ use alumnus_client_core::ssh::Sessions;
 use alumnus_client_core::{cloud, credentials, sync_api::SyncApi};
 use device_data::AppProfile;
 use gpui::{AppContext as _, Bounds, WindowBounds, WindowOptions, px, size};
+#[cfg(target_os = "macos")]
+use gpui::{Menu, MenuItem, OsAction, SystemMenuType};
 use gpui_component::{Root, TitleBar};
 use mf2::native::NativeI18n;
 use tokio::{runtime, sync::oneshot};
@@ -92,6 +94,72 @@ fn attach_cli_console() {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn install_macos_menu_bar(cx: &gpui::App, messages: &NativeI18n, sidebar_visible: bool) {
+    use shortcuts::{
+        CloseTab, Exit, MinimizeWindow, NewTab, OpenCloudSync, OpenHosts, OpenKeychain,
+        OpenSettings, ToggleSidebar, ZoomWindow,
+    };
+
+    let app_name = messages.format(&tr!("app_name"));
+    let settings = messages.format(&tr!("app_settings"));
+    let services = messages.format(&tr!("menu_services"));
+    let hosts = messages.format(&tr!("hosts"));
+    let keychain = messages.format(&tr!("keychain"));
+    let cloud = messages.format(&tr!("cloud_sync"));
+    let new_tab = messages.format(&tr!("new_tab"));
+    let close_tab = messages.format(&tr!("close_tab"));
+    let file = messages.format(&tr!("menu_file"));
+    let edit = messages.format(&tr!("menu_edit"));
+    let cut = messages.format(&tr!("menu_cut"));
+    let copy = messages.format(&tr!("copy"));
+    let paste = messages.format(&tr!("paste"));
+    let select_all = messages.format(&tr!("menu_select_all"));
+    let undo = messages.format(&tr!("undo"));
+    let redo = messages.format(&tr!("menu_redo"));
+    let navigate = messages.format(&tr!("menu_navigate"));
+    let view = messages.format(&tr!("menu_view"));
+    let sidebar = messages.format(&tr!("toggle_navigation"));
+    // GPUI only registers the window menu with AppKit when the title is "Window".
+    let window = messages.format(&tr!("menu_window"));
+    let minimize = messages.format(&tr!("menu_minimize"));
+    let zoom = messages.format(&tr!("menu_zoom"));
+    let quit = messages.format(&tr!("menu_quit", app = app_name.as_str()));
+
+    cx.set_menus([
+        Menu::new(app_name).items([
+            MenuItem::action(settings, OpenSettings),
+            MenuItem::separator(),
+            MenuItem::os_submenu(services, SystemMenuType::Services),
+            MenuItem::separator(),
+            MenuItem::action(quit, Exit),
+        ]),
+        Menu::new(file).items([
+            MenuItem::action(new_tab, NewTab),
+            MenuItem::action(close_tab, CloseTab),
+        ]),
+        Menu::new(edit).items([
+            MenuItem::os_action(undo, gpui_base::input::Undo, OsAction::Undo),
+            MenuItem::os_action(redo, gpui_base::input::Redo, OsAction::Redo),
+            MenuItem::separator(),
+            MenuItem::os_action(cut, gpui_base::input::Cut, OsAction::Cut),
+            MenuItem::os_action(copy, gpui_base::input::Copy, OsAction::Copy),
+            MenuItem::os_action(paste, gpui_base::input::Paste, OsAction::Paste),
+            MenuItem::os_action(select_all, gpui_base::input::SelectAll, OsAction::SelectAll),
+        ]),
+        Menu::new(navigate).items([
+            MenuItem::action(hosts, OpenHosts),
+            MenuItem::action(keychain, OpenKeychain),
+            MenuItem::action(cloud, OpenCloudSync),
+        ]),
+        Menu::new(view).items([MenuItem::action(sidebar, ToggleSidebar).checked(sidebar_visible)]),
+        Menu::new(window).items([
+            MenuItem::action(minimize, MinimizeWindow),
+            MenuItem::action(zoom, ZoomWindow),
+        ]),
+    ]);
+}
+
 fn run() -> Result<(), Box<dyn Error>> {
     let app = AppProfile::current()?;
     if app == AppProfile::Dev {
@@ -135,6 +203,8 @@ fn run() -> Result<(), Box<dyn Error>> {
             gpui_component::init(cx);
             ui::init(cx);
             shortcuts::init(cx);
+            #[cfg(target_os = "macos")]
+            install_macos_menu_bar(cx, &messages, true);
             gpui_component::set_locale(messages.locale());
             let bounds = Bounds::centered(None, size(px(1180.), px(760.)), cx);
             let options = WindowOptions {

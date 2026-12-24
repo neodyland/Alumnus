@@ -111,6 +111,19 @@ impl Provider {
         {
             return Err(Error::Configuration);
         }
+        // Without offline_access, a provider may revoke the refresh token when the browser
+        // session ends.
+        let offline_access = "offline_access";
+        let mut scopes = settings.scopes;
+        if !scopes.iter().any(|scope| scope == offline_access)
+            && metadata.scopes_supported().is_some_and(|supported| {
+                supported
+                    .iter()
+                    .any(|scope| scope.as_str() == offline_access)
+            })
+        {
+            scopes.push(offline_access.into());
+        }
         let client =
             CoreClient::from_provider_metadata(metadata, ClientId::new(settings.client_id), None)
                 .set_auth_type(AuthType::RequestBody);
@@ -118,7 +131,7 @@ impl Provider {
             client,
             http,
             issuer: issuer.as_str().to_owned(),
-            scopes: settings.scopes,
+            scopes,
             parameters: RequestParameters {
                 audience: settings.audience,
                 resource: settings.resource,

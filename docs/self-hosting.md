@@ -103,6 +103,8 @@ one successful refresh on every instance.
 
 Register a public native OIDC client with authorization code flow, PKCE `S256`, refresh tokens, and dynamic loopback ports for `http://127.0.0.1:<port>/callback`. Configure the provider to issue RS256 JWT access tokens for a dedicated sync API audience such as `alumnus-sync` using the same `sub` claim as the ID token.
 
+Alumnus requests `offline_access` when the provider lists it in `scopes_supported`, so that desktop sign-ins outlive the browser session. Allow this scope for the client.
+
 In Keycloak, add `http://127.0.0.1/callback` as a valid redirect URI, enable Standard Flow with PKCE `S256`, and attach an audience mapper for the sync API audience.
 
 In Pocket ID, enable **Public client** and **PKCE**, add `http://127.0.0.1/callback`, create an API under **Administration -> APIs** (for example `https://sync.example.com`), grant **User-delegated access** to the client, and enter the resource URI without a trailing slash in both **Sync API audience** and **API resource** inside the Alumnus console ([callback wildcards](https://pocket-id.org/docs/advanced/callback-url-wildcards), [API setup](https://pocket-id.org/docs/guides/apis)).

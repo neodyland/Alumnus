@@ -48,6 +48,12 @@ pub enum Authentication {
         host_fingerprint: Option<String>,
         fallback_password: Option<Zeroizing<String>>,
     },
+    #[cfg(all(target_os = "macos", feature = "touch-id"))]
+    TouchId {
+        key: touch_id::Key,
+        host_fingerprint: Option<String>,
+        fallback_password: Option<Zeroizing<String>>,
+    },
     KeyboardInteractive,
 }
 
@@ -60,6 +66,8 @@ impl Authentication {
             }
             #[cfg(all(windows, feature = "windows-hello"))]
             Self::WindowsHello { .. } => MethodKind::PublicKey,
+            #[cfg(all(target_os = "macos", feature = "touch-id"))]
+            Self::TouchId { .. } => MethodKind::PublicKey,
             Self::KeyboardInteractive => MethodKind::KeyboardInteractive,
         }
     }
@@ -257,6 +265,9 @@ pub enum Error {
     #[cfg(all(windows, any(feature = "windows-hello", feature = "fido2")))]
     #[error(transparent)]
     WebAuthn(#[from] webauthn::Error),
+    #[cfg(all(target_os = "macos", feature = "touch-id"))]
+    #[error(transparent)]
+    TouchId(#[from] touch_id::Error),
     #[error(transparent)]
     Mosh(#[from] mosh::Error),
     #[error("A saved SSH jump host is unavailable")]

@@ -492,7 +492,7 @@ impl Keychain {
             && self
                 .entries
                 .iter()
-                .any(|entry| entry.id == key && entry.is_windows_hello())
+                .any(|entry| entry.id == key && entry.is_biometric())
         {
             return false;
         }

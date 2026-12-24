@@ -23,6 +23,7 @@ fn stored_key(
     host_fingerprint: Option<String>,
     fallback_password: Option<Zeroizing<String>>,
     owner: Option<isize>,
+    #[cfg(all(target_os = "macos", feature = "touch-id"))] touch_id_reason: String,
 ) -> Option<Authentication> {
     #[cfg(not(all(windows, any(feature = "windows-hello", feature = "fido2"))))]
     let _ = owner;
@@ -42,6 +43,26 @@ fn stored_key(
             });
         }
         #[cfg(not(all(windows, feature = "windows-hello")))]
+        {
+            return None;
+        }
+    }
+    if entry.is_touch_id() {
+        #[cfg(all(target_os = "macos", feature = "touch-id"))]
+        {
+            let key = alumnus_client_core::ssh::touch_id::Key::new(
+                &entry.public_key,
+                material.secret,
+                touch_id_reason,
+            )
+            .ok()?;
+            return Some(Authentication::TouchId {
+                key,
+                host_fingerprint,
+                fallback_password,
+            });
+        }
+        #[cfg(not(all(target_os = "macos", feature = "touch-id")))]
         {
             return None;
         }
@@ -287,14 +308,23 @@ impl Session {
         let key = self.keychain.read(cx).key_usage(id);
         let read = self.runtime.spawn(async move { vault.material(id).await });
         let owner = security_key_window(window);
+        #[cfg(all(target_os = "macos", feature = "touch-id"))]
+        let touch_id_reason = self.text(tr!("touch_id_auth_reason"));
         self.notice = None;
         let task = cx.spawn_in(window, async move |this, cx| {
             let result = read.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.auth_work = None;
                 if let Ok(Ok((entry, material))) = result
-                    && let Some(auth) =
-                        stored_key(entry, material, host_fingerprint, fallback_password, owner)
+                    && let Some(auth) = stored_key(
+                        entry,
+                        material,
+                        host_fingerprint,
+                        fallback_password,
+                        owner,
+                        #[cfg(all(target_os = "macos", feature = "touch-id"))]
+                        touch_id_reason,
+                    )
                 {
                     this.usage.trying(identity, Some(key));
                     this.send_authentication(auth, cx);
@@ -364,6 +394,8 @@ impl Session {
         let allow_key = choice.methods.contains(&MethodKind::PublicKey);
         let allow_password = choice.methods.contains(&MethodKind::Password);
         let owner = security_key_window(window);
+        #[cfg(all(target_os = "macos", feature = "touch-id"))]
+        let touch_id_reason = self.text(tr!("touch_id_auth_reason"));
         let username = self.active_target().username.clone();
         let work = self.runtime.spawn(async move {
             if let Some(configured) = configured {
@@ -397,6 +429,8 @@ impl Session {
                                 fingerprint.clone(),
                                 password.clone(),
                                 owner,
+                                #[cfg(all(target_os = "macos", feature = "touch-id"))]
+                                touch_id_reason,
                             )
                         {
                             return Ok(Some((auth, pin, identity, Some(id))));

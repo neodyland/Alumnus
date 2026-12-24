@@ -582,7 +582,7 @@ async fn read_secrets(
     let mut keys = Vec::new();
     for id in key_ids {
         match sources.material(id).await {
-            Ok((entry, material)) if !entry.is_windows_hello() => keys.push(backup::Key {
+            Ok((entry, material)) if !entry.is_biometric() => keys.push(backup::Key {
                 id,
                 label: entry.label,
                 secret: material.secret,

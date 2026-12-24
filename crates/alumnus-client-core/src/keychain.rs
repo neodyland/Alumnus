@@ -18,6 +18,9 @@ pub enum Error {
     #[cfg(all(windows, any(feature = "windows-hello", feature = "fido2")))]
     #[error(transparent)]
     WebAuthn(#[from] crate::ssh::webauthn::Error),
+    #[cfg(all(target_os = "macos", feature = "touch-id"))]
+    #[error(transparent)]
+    TouchId(#[from] crate::ssh::touch_id::Error),
     #[error("Key file access failed")]
     File(#[from] io::Error),
     #[error("Invalid keychain record")]
@@ -52,10 +55,19 @@ pub struct KeyEntry {
 }
 
 pub(crate) const WINDOWS_HELLO_ALGORITHM: &str = "windows-hello";
+pub(crate) const TOUCH_ID_ALGORITHM: &str = "touch-id";
 
 impl KeyEntry {
     pub fn is_windows_hello(&self) -> bool {
         self.algorithm == WINDOWS_HELLO_ALGORITHM
+    }
+
+    pub fn is_touch_id(&self) -> bool {
+        self.algorithm == TOUCH_ID_ALGORITHM
+    }
+
+    pub fn is_biometric(&self) -> bool {
+        self.is_windows_hello() || self.is_touch_id()
     }
 
     pub fn algorithm_label(&self) -> &str {
@@ -63,7 +75,7 @@ impl KeyEntry {
             "ssh-ed25519" => "ED25519",
             "ssh-rsa" => "RSA",
             "ecdsa-sha2-nistp256" => "ECDSA P-256",
-            WINDOWS_HELLO_ALGORITHM => "ECDSA P-256",
+            WINDOWS_HELLO_ALGORITHM | TOUCH_ID_ALGORITHM => "ECDSA P-256",
             "sk-ecdsa-sha2-nistp256@openssh.com" => "FIDO2 ECDSA P-256",
             "ecdsa-sha2-nistp384" => "ECDSA P-384",
             "ecdsa-sha2-nistp521" => "ECDSA P-521",
@@ -458,6 +470,32 @@ mod tests {
         time::Duration,
     };
     use tokio::{sync::Notify, time::timeout};
+
+    #[test]
+    fn biometric_key_entries_report_algorithm_and_kind() {
+        let entry = |algorithm: &str| KeyEntry {
+            id: Uuid::from_u128(1),
+            label: "Biometric".into(),
+            algorithm: algorithm.into(),
+            public_key: "ecdsa-sha2-nistp256 AAAA".into(),
+            fingerprint: "SHA256:fixture".into(),
+            passphrase_saved: false,
+        };
+        let hello = entry(WINDOWS_HELLO_ALGORITHM);
+        assert!(hello.is_windows_hello());
+        assert!(!hello.is_touch_id());
+        assert!(hello.is_biometric());
+        assert_eq!(hello.algorithm_label(), "ECDSA P-256");
+
+        let touch_id = entry(TOUCH_ID_ALGORITHM);
+        assert!(!touch_id.is_windows_hello());
+        assert!(touch_id.is_touch_id());
+        assert!(touch_id.is_biometric());
+        assert_eq!(touch_id.algorithm_label(), "ECDSA P-256");
+
+        let regular = entry("ssh-ed25519");
+        assert!(!regular.is_biometric());
+    }
 
     #[test]
     fn reads_a_local_key_record_written_with_ring() {

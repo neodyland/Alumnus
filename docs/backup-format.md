@@ -177,8 +177,8 @@ backups with secrets must reproduce this canonical form exactly.
   - `secret` is the private key text as the Keychain stores it.
   - `passphrase` is the key's own passphrase. It is left out when the key has none.
 
-  Only keys that an exported host uses are included. Keys held in Windows Hello cannot be exported,
-  so they are counted as unreadable and left out.
+  Only keys that an exported host uses are included. Keys held in Windows Hello or Touch ID cannot
+  be exported, so they are counted as unreadable and left out.
   If an encrypted PKCS#8 key has no saved passphrase, the export reports it. During restore,
   the user can enter the key's passphrase for this import or skip that key. Alumnus does not
   save a passphrase supplied at this step.

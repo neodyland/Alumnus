@@ -131,6 +131,12 @@ impl Keychain {
                 None
             }
         };
+        #[cfg(all(target_os = "macos", feature = "touch-id"))]
+        let touch_id_reason = self
+            .editor
+            .as_ref()
+            .is_some_and(|editor| editor.mode.is_biometric_generation())
+            .then(|| self.text(tr!("touch_id_generate_reason")));
         #[cfg(all(windows, feature = "fido2"))]
         let (verify_user, saved_handle) = self.editor.as_ref().map_or((false, None), |editor| {
             (editor.fido2.verify_user, editor.fido2.generated_key.clone())
@@ -167,6 +173,14 @@ impl Keychain {
                 if let Some((owner, Mode::GenerateBiometric)) = native {
                     let (entry, material) = tokio::task::spawn_blocking(move || {
                         alumnus_client_core::ssh::webauthn::generate(owner, update.label)
+                    })
+                    .await??;
+                    return Ok((vault.import_material(entry, material).await?, None));
+                }
+                #[cfg(all(target_os = "macos", feature = "touch-id"))]
+                if let Some(reason) = touch_id_reason {
+                    let (entry, material) = tokio::task::spawn_blocking(move || {
+                        alumnus_client_core::ssh::touch_id::generate(update.label, &reason)
                     })
                     .await??;
                     return Ok((vault.import_material(entry, material).await?, None));

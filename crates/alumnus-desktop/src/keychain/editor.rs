@@ -53,7 +53,10 @@ pub(super) enum AfterSave {
 pub(super) enum Mode {
     Import,
     Generate,
-    #[cfg(all(windows, feature = "windows-hello"))]
+    #[cfg(any(
+        all(windows, feature = "windows-hello"),
+        all(target_os = "macos", feature = "touch-id"),
+    ))]
     GenerateBiometric,
     #[cfg(all(windows, feature = "fido2"))]
     GenerateFido2,
@@ -79,7 +82,10 @@ impl Mode {
 
     pub(super) fn is_biometric_generation(self) -> bool {
         match self {
-            #[cfg(all(windows, feature = "windows-hello"))]
+            #[cfg(any(
+                all(windows, feature = "windows-hello"),
+                all(target_os = "macos", feature = "touch-id"),
+            ))]
             Self::GenerateBiometric => true,
             _ => false,
         }
@@ -277,6 +283,20 @@ impl Keychain {
                         tr!("windows_hello_generate_failed")
                     },
                 )
+            }
+            #[cfg(all(target_os = "macos", feature = "touch-id"))]
+            Error::TouchId(alumnus_client_core::ssh::touch_id::Error::Cancelled) => {
+                self.error = None;
+                return;
+            }
+            #[cfg(all(target_os = "macos", feature = "touch-id"))]
+            Error::TouchId(alumnus_client_core::ssh::touch_id::Error::Unavailable) => {
+                self.text(tr!("touch_id_unavailable"))
+            }
+            #[cfg(all(target_os = "macos", feature = "touch-id"))]
+            Error::TouchId(error) => {
+                tracing::warn!(%error, "Touch ID could not generate an SSH key");
+                self.text(tr!("touch_id_generate_failed"))
             }
             Error::Credential(_) => self.text(tr!("keychain_credential_error")),
             Error::InvalidKey => self.text(tr!("keychain_invalid_key")),
@@ -488,7 +508,11 @@ impl Keychain {
             _ => None,
         };
         let label = if mode.is_biometric_generation() {
-            self.text(tr!("windows_hello"))
+            if cfg!(target_os = "macos") {
+                self.text(tr!("touch_id"))
+            } else {
+                self.text(tr!("windows_hello"))
+            }
         } else {
             existing
                 .map(|entry| entry.label.clone())

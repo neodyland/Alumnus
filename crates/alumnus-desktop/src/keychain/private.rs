@@ -293,7 +293,9 @@ impl Keychain {
         let keys = self
             .entries
             .iter()
-            .filter(|key| self.key_location(key.id) == PrivateLocation::Local)
+            .filter(|key| {
+                !key.is_biometric() && self.key_location(key.id) == PrivateLocation::Local
+            })
             .map(|key| {
                 (
                     key.id,

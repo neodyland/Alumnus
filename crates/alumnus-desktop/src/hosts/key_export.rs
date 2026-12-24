@@ -418,7 +418,7 @@ impl Hosts {
             .p_3()
             .gap_4()
             .child(ui::section_surface().p_2().child(ui::record_card_content(
-                if panel.key.is_windows_hello() {
+                if panel.key.is_biometric() {
                     IconName::FingerprintPattern
                 } else {
                     IconName::Key

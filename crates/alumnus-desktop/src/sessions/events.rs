@@ -103,7 +103,11 @@ impl Session {
                     }
                     Some(AuthNotice::KeyUnavailable) => Some(self.text(tr!("private_key_error"))),
                     Some(AuthNotice::SecurityKeyUnavailable) => {
-                        Some(self.text(tr!("security_key_auth_failed")))
+                        Some(if cfg!(target_os = "macos") {
+                            self.text(tr!("touch_id_auth_failed"))
+                        } else {
+                            self.text(tr!("security_key_auth_failed"))
+                        })
                     }
                     Some(AuthNotice::CredentialsHostChanged) => {
                         Some(self.text(tr!("credentials_host_changed")))

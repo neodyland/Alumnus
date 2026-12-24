@@ -6,9 +6,13 @@
 
 ## Connections and keys
 
-### Windows Hello and FIDO2
+### Windows Hello, Touch ID, and FIDO2
 
-Both features are enabled by default on Windows. Pass `--no-default-features` with `--features windows-hello` or `--features fido2` to build either one alone. Choose **FIDO2** in **Keychain** to create an OpenSSH WebAuthn ECDSA security key through the Windows passkey picker, then run **Export to host** to install the public key. Third-party Windows passkey providers may appear only for executables with a trusted Authenticode signature. New keys register under relying party `alumnus.neody.land`, while existing `alumnus.localhost` keys remain supported.
+Windows Hello and FIDO2 are enabled by default on Windows, and Touch ID is enabled by default on macOS. Pass `--no-default-features` with `--features windows-hello`, `--features fido2`, or `--features touch-id` to build a single authenticator feature.
+
+On macOS, choose **Touch ID** in **Keychain** to generate a hardware-backed ECDSA P-256 SSH key in the Secure Enclave protected by Touch ID (with Apple Watch or macOS login password fallback), then run **Export to host** to install the public key.
+
+On Windows, choose **FIDO2** in **Keychain** to create an OpenSSH WebAuthn ECDSA security key through the Windows passkey picker, then run **Export to host** to install the public key. Third-party Windows passkey providers may appear only for executables with a trusted Authenticode signature. New keys register under relying party `alumnus.neody.land`, while existing `alumnus.localhost` keys remain supported.
 
 ### Export a public key to Windows OpenSSH
 

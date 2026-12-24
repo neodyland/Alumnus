@@ -166,6 +166,19 @@ impl Keychain {
                                 },
                             )),
                         );
+                        #[cfg(all(target_os = "macos", feature = "touch-id"))]
+                        let toolbar = toolbar.child(
+                            self.authenticator_action(
+                                "new-touch-id-key",
+                                IconName::FingerprintPattern,
+                                self.text(tr!("touch_id")),
+                            )
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.edit(Mode::GenerateBiometric, window, cx);
+                                },
+                            )),
+                        );
                         #[cfg(all(windows, feature = "fido2"))]
                         let toolbar = toolbar.child(
                             self.authenticator_action(
@@ -260,7 +273,10 @@ impl Keychain {
                                 let algorithm = match editor.mode {
                                     Mode::Import => self.text(tr!("unknown_key_type")),
                                     Mode::Generate => editor.key_type.label().to_owned(),
-                                    #[cfg(all(windows, feature = "windows-hello"))]
+                                    #[cfg(any(
+                                        all(windows, feature = "windows-hello"),
+                                        all(target_os = "macos", feature = "touch-id"),
+                                    ))]
                                     Mode::GenerateBiometric => "ECDSA P-256".into(),
                                     #[cfg(all(windows, feature = "fido2"))]
                                     Mode::GenerateFido2 if editor.fido2.configured => {
@@ -313,7 +329,7 @@ impl Keychain {
                                         entry.label.clone(),
                                         entry.algorithm_label(),
                                         selected,
-                                        entry.is_windows_hello(),
+                                        entry.is_biometric(),
                                     )
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.edit(Mode::Edit(id), window, cx)
@@ -336,7 +352,10 @@ impl Keychain {
             )
     }
 
-    #[cfg(all(windows, any(feature = "windows-hello", feature = "fido2")))]
+    #[cfg(any(
+        all(windows, any(feature = "windows-hello", feature = "fido2")),
+        all(target_os = "macos", feature = "touch-id"),
+    ))]
     fn authenticator_action(&self, id: &'static str, icon: IconName, label: String) -> Button {
         ui::library_toolbar_action(id, icon, label)
             .ghost()
@@ -396,17 +415,20 @@ impl Keychain {
         let title = match editor.mode {
             Mode::Import => self.text(tr!("new_key")),
             Mode::Generate => self.text(tr!("generate_key")),
-            #[cfg(all(windows, feature = "windows-hello"))]
+            #[cfg(any(
+                all(windows, feature = "windows-hello"),
+                all(target_os = "macos", feature = "touch-id"),
+            ))]
             Mode::GenerateBiometric => self.text(tr!("generate_biometric_key")),
             #[cfg(all(windows, feature = "fido2"))]
             Mode::GenerateFido2 => return self.fido2_details(editor, compact, cx),
-            Mode::Edit(_) if entry.is_some_and(|entry| entry.is_windows_hello()) => {
+            Mode::Edit(_) if entry.is_some_and(|entry| entry.is_biometric()) => {
                 self.text(tr!("biometric_key"))
             }
             Mode::Edit(_) => self.text(tr!("edit_key")),
         };
         let biometric = editor.mode.is_biometric_generation()
-            || entry.is_some_and(|entry| entry.is_windows_hello());
+            || entry.is_some_and(|entry| entry.is_biometric());
         let label = self.text(tr!("key_label"));
         let replacing = editor.replacing_key(cx);
         ui::inspector_panel(compact)
@@ -491,10 +513,11 @@ impl Keychain {
                         body.child(self.location_control(&editor.storage_picker, "key-location"))
                     })
                     .when(editor.mode.is_biometric_generation(), |body| {
-                        body.child(
-                            ui::section_surface()
-                                .child(self.text(tr!("windows_hello_description"))),
-                        )
+                        body.child(ui::section_surface().child(if cfg!(target_os = "macos") {
+                            self.text(tr!("touch_id_description"))
+                        } else {
+                            self.text(tr!("windows_hello_description"))
+                        }))
                     })
                     .children(self.editor_unlock_panel(cx))
                     .child(

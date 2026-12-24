@@ -56,6 +56,11 @@ jobs:
         run: cargo fmt --all -- --check
       - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
       - run: cargo test --locked -p alumnus-desktop -p alumnus-client-core -p alumnus-sync-protocol
+      - name: Check macOS feature builds
+        if: runner.os == 'macOS'
+        run: |
+          cargo check --locked -p alumnus-desktop --no-default-features
+          cargo check --locked -p alumnus-desktop --no-default-features --features touch-id
       - name: Cache cargo-about
         id: cargo-about
         if: runner.os == 'Linux' && runner.environment != 'self-hosted'

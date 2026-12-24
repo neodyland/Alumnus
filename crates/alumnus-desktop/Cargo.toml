@@ -12,9 +12,10 @@ name = "alumnus"
 path = "src/main.rs"
 
 [features]
-default = ["windows-hello", "fido2"]
+default = ["windows-hello", "fido2", "touch-id"]
 windows-hello = ["alumnus-client-core/windows-hello", "dep:raw-window-handle"]
 fido2 = ["alumnus-client-core/fido2", "dep:raw-window-handle"]
+touch-id = ["alumnus-client-core/touch-id"]
 
 [dependencies]
 alacritty_terminal = { version = "0.26", default-features = false }

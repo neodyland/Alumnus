@@ -138,6 +138,20 @@ impl Replica {
         }
 
         let keys = Vault::new(self.store.clone());
+        let entries = keys.entries().await?;
+        let biometric_keys: HashSet<_> = entries
+            .iter()
+            .filter(|entry| entry.is_biometric())
+            .map(|entry| entry.id)
+            .collect();
+        for (_, identity) in &mut identities {
+            if identity
+                .key
+                .is_some_and(|key| biometric_keys.contains(&key))
+            {
+                identity.key = None;
+            }
+        }
         let referenced_keys: HashSet<_> = selected
             .iter()
             .map(|key| key.id)
@@ -146,10 +160,9 @@ impl Replica {
         let key_ids: HashMap<_, _> = if referenced_keys.is_empty() {
             HashMap::new()
         } else {
-            keys.entries()
-                .await?
+            entries
                 .into_iter()
-                .filter(|key| referenced_keys.contains(&key.id))
+                .filter(|key| referenced_keys.contains(&key.id) && !key.is_biometric())
                 .map(|key| (key.id, Uuid::new_v4()))
                 .collect()
         };

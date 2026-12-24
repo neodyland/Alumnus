@@ -45,6 +45,10 @@ mod sftp_transfer;
 mod sftp_windows;
 mod sftp_wire;
 pub mod startup_snippet;
+#[cfg(all(target_os = "macos", feature = "touch-id"))]
+pub mod touch_id;
+#[cfg(any(test, all(target_os = "macos", feature = "touch-id")))]
+mod touch_id_format;
 #[cfg(all(windows, any(feature = "windows-hello", feature = "fido2")))]
 pub mod webauthn;
 pub use platform::{OsProbe, RemotePlatform};

@@ -83,6 +83,13 @@ pub(super) async fn authenticate(
                 tracing::warn!(%error, "The security key could not authenticate");
                 notice = Some(AuthNotice::SecurityKeyUnavailable);
             }
+            #[cfg(all(target_os = "macos", feature = "touch-id"))]
+            Err(Error::TouchId(touch_id::Error::Cancelled)) => notice = None,
+            #[cfg(all(target_os = "macos", feature = "touch-id"))]
+            Err(Error::TouchId(error)) => {
+                tracing::warn!(%error, "Touch ID could not authenticate");
+                notice = Some(AuthNotice::SecurityKeyUnavailable);
+            }
             Err(Error::CredentialsHostChanged) => notice = Some(AuthNotice::CredentialsHostChanged),
             Err(error) => return Err(error),
         }
@@ -105,6 +112,10 @@ pub(super) async fn authenticate_with(
         } => host_fingerprint.as_deref(),
         #[cfg(all(windows, feature = "windows-hello"))]
         Authentication::WindowsHello {
+            host_fingerprint, ..
+        } => host_fingerprint.as_deref(),
+        #[cfg(all(target_os = "macos", feature = "touch-id"))]
+        Authentication::TouchId {
             host_fingerprint, ..
         } => host_fingerprint.as_deref(),
         _ => None,
@@ -187,6 +198,17 @@ pub(super) async fn authenticate_with(
         }
         #[cfg(all(windows, feature = "windows-hello"))]
         Authentication::WindowsHello {
+            mut key,
+            fallback_password,
+            ..
+        } => {
+            let result = session
+                .authenticate_publickey_with(username, key.public.clone(), None, &mut key)
+                .await?;
+            password_after_key(session, username, result, fallback_password).await?
+        }
+        #[cfg(all(target_os = "macos", feature = "touch-id"))]
+        Authentication::TouchId {
             mut key,
             fallback_password,
             ..

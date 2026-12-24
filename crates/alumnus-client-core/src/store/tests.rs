@@ -533,6 +533,7 @@ async fn appearance_and_terminal_settings_survive_reopening() {
         keepalive_interval_secs: 25,
         scrollback_rows: 0,
         post_quantum_key_exchange: false,
+        save_connected_hosts: true,
     };
     let shortcuts = ShortcutPreferences {
         enabled: false,

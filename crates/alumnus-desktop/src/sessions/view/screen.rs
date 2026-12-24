@@ -1,4 +1,5 @@
 use super::*;
+use crate::appearance::Appearance;
 
 impl Session {
     pub(super) fn close_button(&self, cx: &Context<Self>) -> Button {
@@ -231,6 +232,12 @@ impl Session {
             })))
             .child(self.progress.render(progress, window, cx.reduce_motion()))
             .child(content)
+            .when(!completed && self.library.is_none(), |panel| {
+                panel.child(Appearance::save_connected_hosts_switch(
+                    &self.font_settings,
+                    cx,
+                ))
+            })
             .when(show_logs && self.show_log, |panel| {
                 panel.child(self.connection_log())
             });

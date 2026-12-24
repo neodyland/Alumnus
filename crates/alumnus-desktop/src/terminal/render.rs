@@ -16,7 +16,8 @@ use super::{
     frame::{Frame, terminal_font},
 };
 use crate::shortcuts::{
-    ClearScrollback, CopyTerminal, FindTerminal, PasteTerminal, ResetTerminal, SelectAllTerminal,
+    ClearScrollback, CopyOrInterrupt, CopyTerminal, FindTerminal, PasteTerminal, ResetTerminal,
+    SelectAllTerminal,
 };
 
 fn selection_type(event: &gpui::MouseDownEvent) -> SelectionType {
@@ -247,6 +248,15 @@ impl Render for Terminal {
             }))
             .on_action(cx.listener(|terminal, _: &CopyTerminal, _, cx| {
                 terminal.copy(cx);
+            }))
+            .on_action(cx.listener(|terminal, _: &CopyOrInterrupt, _, cx| {
+                if terminal.copy(cx) {
+                    // The next Ctrl+C must interrupt instead of copying again.
+                    terminal.term.selection = None;
+                    cx.notify();
+                } else {
+                    cx.propagate();
+                }
             }))
             .on_action(cx.listener(|terminal, _: &PasteTerminal, window, cx| {
                 terminal.paste(window, cx);

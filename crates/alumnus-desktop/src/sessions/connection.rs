@@ -230,6 +230,19 @@ pub(super) enum Answer {
 }
 
 impl Session {
+    pub(crate) fn attach_saved_profile(
+        &mut self,
+        library: crate::hosts::Library,
+        id: Uuid,
+        scope: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.profile = scope.map(|scope| (scope, id));
+        self.library = Some(library);
+        self.cloud_connection = library.connection();
+        cx.notify();
+    }
+
     pub(crate) fn cloud_connection(&self) -> Option<Uuid> {
         self.cloud_connection
     }

@@ -27,6 +27,7 @@ actions!(
         PreviousTab,
         ToggleTerminalPanel,
         CopyTerminal,
+        CopyOrInterrupt,
         SelectAllTerminal,
         ClearScrollback,
         ResetTerminal,
@@ -416,6 +417,24 @@ pub(crate) fn init(cx: &mut App) {
     install(&ShortcutPreferences::default(), cx);
 }
 
+/// Ctrl+C and Ctrl+V work in Windows terminals next to the default shortcuts. Customizing or
+/// disabling Copy or Paste gives its key back to the shell.
+fn windows_clipboard_keys(
+    preferences: &ShortcutPreferences,
+    os: OperatingSystem,
+) -> Vec<(&'static str, Box<dyn Action>)> {
+    let keys: [(Shortcut, &str, Box<dyn Action>); 2] = [
+        (Shortcut::Copy, "ctrl-c", Box::new(CopyOrInterrupt)),
+        (Shortcut::Paste, "ctrl-v", Box::new(PasteTerminal)),
+    ];
+    keys.into_iter()
+        .filter(|(shortcut, ..)| {
+            os == OperatingSystem::Windows && !preferences.bindings.contains_key(shortcut.id())
+        })
+        .map(|(_, key, action)| (key, action))
+        .collect()
+}
+
 pub(crate) fn install(preferences: &ShortcutPreferences, cx: &mut App) {
     let mut bindings = cx
         .key_bindings()
@@ -426,6 +445,16 @@ pub(crate) fn install(preferences: &ShortcutPreferences, cx: &mut App) {
         .collect::<Vec<_>>();
     let os = cx.platform_info().os;
     if preferences.enabled {
+        // Managed bindings come later in the list, so a custom shortcut on these keys wins.
+        for (key, action) in windows_clipboard_keys(preferences, os) {
+            let context = KeyBindingContextPredicate::parse(Scope::Terminal.predicate())
+                .expect("valid shortcut context");
+            if let Ok(binding) =
+                KeyBinding::load(key, action, Some(context.into()), false, None, cx)
+            {
+                bindings.push(binding.with_meta(MANAGED_BINDING));
+            }
+        }
         for shortcut in Shortcut::ALL {
             let Some(key) = shortcut.current(preferences, os) else {
                 continue;

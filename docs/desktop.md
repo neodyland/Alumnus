@@ -21,6 +21,13 @@ to every administrator account on that host. Close the prompt to cancel.
 Alumnus checks the file permissions and keeps existing key restrictions.
 For custom `AuthorizedKeysFile` settings, install the key manually.
 
+### Save hosts you connect to from search
+
+Turn on **Add hosts to your vault when you connect from search** in **Settings → General →
+Terminal settings**, or on the connection screen. When you type an address such as
+`ops@host.test` and the shell opens, Alumnus adds the host to your default storage location.
+A host with the same address, port, and username is not added twice.
+
 ### Host chaining
 
 Open a host's details, expand **Show more**, and select **Host Chaining** to add up to 8 jump hosts from the same storage location. Alumnus verifies host keys and authenticates independently at each hop, and each intermediate server must allow SSH TCP forwarding.

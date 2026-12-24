@@ -413,6 +413,22 @@ impl Appearance {
         )
     }
 
+    pub(crate) fn save_connected_hosts_switch(appearance: &Entity<Self>, cx: &App) -> Switch {
+        let settings = appearance.read(cx);
+        let owner = appearance.downgrade();
+        Switch::new("save-connected-hosts")
+            .label(settings.messages.format(&tr!("save_connected_hosts")))
+            .checked(settings.preferences.terminal.save_connected_hosts)
+            .disabled(settings.store.is_none() || settings.pending)
+            .on_change(move |&checked: &bool, window, cx| {
+                let _ = owner.update(cx, |this, cx| {
+                    let mut next = this.preferences.clone();
+                    next.terminal.save_connected_hosts = checked;
+                    this.save(next, Setting::Terminal, window, cx);
+                });
+            })
+    }
+
     pub(super) fn terminal_settings(&self, cx: &Context<Self>) -> Div {
         let settings = self.preferences.terminal;
         let disabled = self.store.is_none() || self.pending;
@@ -426,6 +442,12 @@ impl Appearance {
                         settings.autoreconnect,
                         (|preferences: &mut TerminalPreferences| &mut preferences.autoreconnect)
                             as fn(&mut TerminalPreferences) -> &mut bool,
+                    ),
+                    (
+                        "save-connected-hosts",
+                        self.messages.format(&tr!("save_connected_hosts")),
+                        settings.save_connected_hosts,
+                        |preferences| &mut preferences.save_connected_hosts,
                     ),
                     (
                         "copy-on-selection",

@@ -239,6 +239,34 @@ impl Hosts {
         }
     }
 
+    /// Finds or adds the saved host for a connection that was typed into search.
+    fn save_connected_host(
+        &mut self,
+        target: &Target,
+        cx: &mut Context<Self>,
+    ) -> Option<RecentHost> {
+        if !crate::appearance::terminal_preferences(cx).save_connected_hosts {
+            return None;
+        }
+        let saved = self
+            .documents()
+            .filter(|(_, document)| document.ssh_enabled())
+            .find_map(|(library, document)| {
+                let (id, saved) = self.effective_profile_target(library, document)?;
+                same_endpoint(&saved, target).then_some(RecentHost { library, id })
+            });
+        if saved.is_some() {
+            return saved;
+        }
+        let document = connected_host(target);
+        let host = RecentHost {
+            library: self.cloud.writable_default_library(),
+            id: document.key().id,
+        };
+        self.queue_library_save(host.library, Uuid::new_v4(), None, document, cx);
+        Some(host)
+    }
+
     pub(super) fn active_launcher(&self) -> Option<Uuid> {
         self.active_tab()
             .filter(|tab| matches!(tab.pane, TabPane::Launcher(_)))
@@ -341,6 +369,7 @@ impl Hosts {
         let configured = profile.and_then(|profile| {
             self.session_credentials(profile, &mut plan.target, credentials, cx)
         });
+        let mut opened = profile;
         let mut startup_snippet = plan.terminal.startup_snippet;
         let session = cx.new(|cx| {
             Session::new(
@@ -400,7 +429,11 @@ impl Hosts {
                                 );
                             });
                         }
-                        if let Some(profile) = profile {
+                        if opened.is_none() {
+                            let target = session.read(cx).target().clone();
+                            opened = this.save_connected_host(&target, cx);
+                        }
+                        if let Some(profile) = opened {
                             this.remember_recent(profile);
                         }
                         cx.notify();
@@ -661,6 +694,33 @@ impl RecentHost {
             hint.set(index);
         }
         docs.get(index)
+    }
+}
+
+fn same_endpoint(saved: &Target, target: &Target) -> bool {
+    use alumnus_client_core::store::canonical_host;
+
+    saved.port == target.port
+        && saved.username == target.username
+        && canonical_host(&saved.host) == canonical_host(&target.host)
+}
+
+fn connected_host(target: &Target) -> Document {
+    Document::Profile {
+        id: Uuid::new_v4(),
+        name: target.host[..target.host.floor_char_boundary(200)].to_owned(),
+        host: target.host.clone(),
+        port: (target.port != alumnus_client_core::ssh::DEFAULT_PORT).then_some(target.port),
+        username: target.username.clone(),
+        group_id: None,
+        backspace: None,
+        terminal: Default::default(),
+        proxy: None,
+        tags: Vec::new(),
+        jump_hosts: None,
+        use_host_defaults: false,
+        use_host_credentials: false,
+        prefer_group_credentials: false,
     }
 }
 

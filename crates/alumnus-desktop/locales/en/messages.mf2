@@ -1151,6 +1151,7 @@ shortcuts_save_failed = Could not save shortcuts.
 terminal_settings = Terminal settings
 terminal_autoreconnect = Autoreconnect
 autoreconnect_disabled = Autoreconnect is off.
+save_connected_hosts = Add hosts to your vault when you connect from search
 terminal_copy_on_selection = Select text to copy & right-click to paste
 terminal_allow_osc52_copy = Allow the focused terminal to copy text to the clipboard (OSC 52)
 terminal_link_title = Open this link in your browser?

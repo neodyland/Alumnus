@@ -233,6 +233,9 @@ impl Hosts {
         let count = results.len();
         let selected = launcher.selected.min(count.saturating_sub(1));
         let empty = query.trim().is_empty();
+        let direct = results
+            .iter()
+            .any(|result| matches!(result.launch, Launch::Direct(_)));
         let shortcut = Shortcut::FocusLauncher.hint(cx);
         div()
             .id("connection-launcher")
@@ -283,6 +286,14 @@ impl Hosts {
                         }),
                 ),
             )
+            .when(direct, |body| {
+                body.child(div().w_full().max_w(px(718.)).pt_3().px_3().child(
+                    crate::appearance::Appearance::save_connected_hosts_switch(
+                        &self.appearance,
+                        cx,
+                    ),
+                ))
+            })
             .when(count == 0, |body| {
                 body.child(
                     div().flex().flex_1().items_center().justify_center().child(

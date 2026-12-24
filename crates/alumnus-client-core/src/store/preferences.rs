@@ -79,6 +79,7 @@ pub struct TerminalPreferences {
     pub keepalive_interval_secs: u32,
     pub scrollback_rows: u32,
     pub post_quantum_key_exchange: bool,
+    pub save_connected_hosts: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
@@ -143,6 +144,7 @@ impl Default for TerminalPreferences {
             keepalive_interval_secs: 0,
             scrollback_rows: 40_000,
             post_quantum_key_exchange: true,
+            save_connected_hosts: false,
         }
     }
 }

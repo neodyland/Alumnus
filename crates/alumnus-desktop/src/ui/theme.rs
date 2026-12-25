@@ -251,7 +251,10 @@ fn apply_mode(mode: ThemeMode, palette: Option<InterfacePalette>, cx: &mut App) 
             colors.link = colors.primary;
             colors.link_hover = colors.primary;
             colors.link_active = colors.primary;
-            colors.selection = colors.accent;
+            // Selection is painted over the input background; using `accent` made it
+            // identical to the search field's background on customized themes.
+            colors.selection = ACCENT.rgb().into();
+            colors.selection.a = 0.35;
             colors.switch = colors.button;
             colors.switch_thumb = colors.button_primary_foreground;
             colors.list = colors.popover;

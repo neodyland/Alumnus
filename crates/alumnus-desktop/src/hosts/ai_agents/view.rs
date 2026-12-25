@@ -140,11 +140,18 @@ impl Hosts {
         let state = &self.agents;
         let enabled = state.access.is_some();
         let draft = &state.draft;
+        let mode = draft.mode();
+        let all = mode == AccessMode::All;
+        let blocklist = mode == AccessMode::Blocklist;
         let count = hosts.iter().filter(|host| draft.allows(host)).count();
-        let scope = if draft.all {
-            self.text(tr!("agents_all"))
-        } else {
-            self.text(tr!("agents_selection", count = count as u64))
+        let blocked_count = hosts.iter().filter(|host| draft.blocks(host)).count();
+        let scope = match mode {
+            AccessMode::All => self.text(tr!("agents_all")),
+            AccessMode::Selected => self.text(tr!("agents_selection", count = count as u64)),
+            AccessMode::Blocklist => self.text(tr!(
+                "agents_blocklist_selection",
+                count = blocked_count as u64
+            )),
         };
         let mut section = ui::section_surface()
             .child(
@@ -196,42 +203,69 @@ impl Hosts {
                             })),
                     ),
                 )
-                .when(draft.all, |part| {
+                .child(note(self.text(if draft.manage_hosts {
+                    tr!("agents_host_changes_on")
+                } else {
+                    tr!("agents_host_changes_off")
+                })))
+                .child(note(self.text(if draft.manage_forwarding {
+                    tr!("agents_forwarding_changes_on")
+                } else {
+                    tr!("agents_forwarding_changes_off")
+                })))
+                .when(all, |part| {
                     part.child(note(self.text(tr!("agents_all_detail"))))
                 })
-                .when(!draft.all, |part| {
-                    part.children(hosts.iter().filter(|host| draft.allows(host)).map(|host| {
+                .when(!all, |part| {
+                    let listed: Vec<_> = if blocklist {
+                        hosts.iter().filter(|host| draft.blocks(host)).collect()
+                    } else {
+                        hosts.iter().filter(|host| draft.allows(host)).collect()
+                    };
+                    part.when(blocklist, |part| {
+                        part.child(note(self.text(tr!("agents_blocklist_detail"))))
+                    })
+                    .children(listed.into_iter().map(|host| {
                         row().child(ui::record_labels(host.name.clone(), host.summary()))
                     }))
                 });
         }
         let buttons = [
-            self.text(tr!("agents_selected")),
-            self.text(tr!("agents_all")),
+            (AccessMode::Selected, self.text(tr!("agents_selected"))),
+            (AccessMode::Blocklist, self.text(tr!("agents_blocklist"))),
+            (AccessMode::All, self.text(tr!("agents_all"))),
         ]
         .into_iter()
         .enumerate()
-        .map(|(index, label)| {
+        .map(|(index, (mode, label))| {
             Button::new(("agents-scope", index))
                 .label(label)
                 .on_click(cx.listener(move |hosts, _, _, cx| {
-                    hosts.agents.draft.all = index == 1;
+                    hosts.agents.draft.set_mode(mode);
                     cx.notify();
                 }))
         })
         .collect();
-        section = section.child(ui::segments(
-            "agents-scope",
-            buttons,
-            usize::from(draft.all),
-            cx,
-        ));
-        if draft.all {
+        let selected_scope = match mode {
+            AccessMode::Selected => 0,
+            AccessMode::Blocklist => 1,
+            AccessMode::All => 2,
+        };
+        section = section.child(ui::segments("agents-scope", buttons, selected_scope, cx));
+        if all {
             section = section.child(note(self.text(tr!("agents_all_detail"))));
         } else {
             let query = state.search.read(cx).value().trim().to_lowercase();
             let matches: Vec<_> = hosts.iter().filter(|host| host.matches(&query)).collect();
+            let rescope = if blocklist {
+                blocked_count != draft.blocked.len()
+            } else {
+                count != draft.selected.len()
+            };
             section = section
+                .when(blocklist, |part| {
+                    part.child(note(self.text(tr!("agents_blocklist_detail"))))
+                })
                 .child(ui::field(
                     self.text(tr!("sftp_search_hosts")),
                     &state.search,
@@ -239,27 +273,43 @@ impl Hosts {
                 .when(matches.is_empty(), |part| {
                     part.child(note(self.text(tr!("agents_no_hosts"))))
                 })
-                .when(count != draft.selected.len(), |part| {
-                    part.child(note(self.text(tr!("agents_rescope"))))
+                .when(rescope, |part| {
+                    part.child(note(self.text(if blocklist {
+                        tr!("agents_rescope_blocked")
+                    } else {
+                        tr!("agents_rescope")
+                    })))
                 })
                 .child(
-                    div()
-                        .id("agents-hosts")
+                    ui::vertical_scroll(div().id("agents-hosts"), &state.hosts_scroll)
+                        .occlude()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .w_full()
                         .max_h(px(255.))
-                        .overflow_y_scroll()
+                        .flex_shrink_0()
                         .children(matches.into_iter().enumerate().map(|(i, host)| {
                             let key = host.id.clone();
                             let fingerprint = host.endpoint();
                             row().py_1().child(
                                 Checkbox::new(("agent-host", i))
-                                    .checked(draft.allows(host))
+                                    .checked(if blocklist {
+                                        draft.blocks(host)
+                                    } else {
+                                        draft.allows(host)
+                                    })
                                     .label(format!("{}  ·  {}", host.name, host.summary()))
                                     .on_click(cx.listener(move |hosts, checked: &bool, _, cx| {
-                                        let selected = &mut hosts.agents.draft.selected;
-                                        if *checked {
-                                            selected.insert(key.clone(), fingerprint.clone());
+                                        let listed = if blocklist {
+                                            &mut hosts.agents.draft.blocked
                                         } else {
-                                            selected.remove(&key);
+                                            &mut hosts.agents.draft.selected
+                                        };
+                                        if *checked {
+                                            listed.insert(key.clone(), fingerprint.clone());
+                                        } else {
+                                            listed.remove(&key);
                                         }
                                         cx.notify();
                                     })),
@@ -267,6 +317,30 @@ impl Hosts {
                         })),
                 );
         }
+        section = section.child(
+            row().pt_1().child(
+                Checkbox::new("agents-manage-hosts")
+                    .checked(draft.manage_hosts)
+                    .label(self.text(tr!("agents_manage_hosts")))
+                    .on_click(cx.listener(|hosts, checked: &bool, _, cx| {
+                        hosts.agents.draft.manage_hosts = *checked;
+                        cx.notify();
+                    })),
+            ),
+        );
+        section = section.child(note(self.text(tr!("agents_manage_hosts_detail"))));
+        section = section.child(
+            row().pt_1().child(
+                Checkbox::new("agents-manage-forwarding")
+                    .checked(draft.manage_forwarding)
+                    .label(self.text(tr!("agents_manage_forwarding")))
+                    .on_click(cx.listener(|hosts, checked: &bool, _, cx| {
+                        hosts.agents.draft.manage_forwarding = *checked;
+                        cx.notify();
+                    })),
+            ),
+        );
+        section = section.child(note(self.text(tr!("agents_manage_forwarding_detail"))));
         section.child(
             row()
                 .child(div().flex_1().child(note(scope)))
@@ -287,7 +361,11 @@ impl Hosts {
                     Button::new("agents-apply")
                         .primary()
                         .disabled(
-                            (!draft.all && count == 0) || self.library_store.database.is_none(),
+                            (mode == AccessMode::Selected
+                                && count == 0
+                                && !draft.manage_hosts
+                                && !draft.manage_forwarding)
+                                || self.library_store.database.is_none(),
                         )
                         .label(if enabled {
                             self.text(tr!("agents_apply"))
@@ -303,16 +381,48 @@ impl Hosts {
 
     fn confirm_agents(&self, window: &mut Window, cx: &mut Context<Self>) {
         let mut access = self.agents.draft.clone();
-        access.selected = self
-            .agent_hosts()
-            .filter(|host| !access.all && access.allows(host))
-            .map(|host| (host.id.clone(), host.endpoint()))
-            .collect();
-        let scope = self.text(if access.all {
-            tr!("agents_warning_all")
-        } else {
-            tr!("agents_warning_some")
+        match access.mode() {
+            AccessMode::Selected => {
+                let selected = self
+                    .agent_hosts()
+                    .filter(|host| access.allows(host))
+                    .map(|host| (host.id.clone(), host.endpoint()))
+                    .collect();
+                access.selected = selected;
+            }
+            AccessMode::Blocklist => {
+                let blocked = self
+                    .agent_hosts()
+                    .filter(|host| access.blocks(host))
+                    .map(|host| (host.id.clone(), host.endpoint()))
+                    .collect();
+                access.blocked = blocked;
+            }
+            AccessMode::All => {}
+        }
+        let scope = self.text(match access.mode() {
+            AccessMode::All => tr!("agents_warning_all"),
+            AccessMode::Selected => tr!("agents_warning_some"),
+            AccessMode::Blocklist => tr!("agents_warning_blocked"),
         });
+        let scope = if access.manage_hosts {
+            format!(
+                "{} {}",
+                scope,
+                self.text(tr!("agents_manage_hosts_warning"))
+            )
+        } else {
+            scope
+        };
+        let scope = if access.manage_forwarding {
+            format!(
+                "{} {}",
+                scope,
+                self.text(tr!("agents_manage_forwarding_warning"))
+            )
+        } else {
+            scope
+        };
         confirm_action(
             window,
             cx,
@@ -322,7 +432,10 @@ impl Hosts {
                 description: self.text(tr!("agents_consent", scope = scope.as_str())),
                 action_id: "grant-agent-access",
                 action_label: self.text(tr!("agents_allow")),
-                enabled: access.all || !access.selected.is_empty(),
+                enabled: access.mode() != AccessMode::Selected
+                    || !access.selected.is_empty()
+                    || access.manage_hosts
+                    || access.manage_forwarding,
                 destructive: true,
             },
             move |hosts, window, cx| hosts.start_agents(access.clone(), true, window, cx),

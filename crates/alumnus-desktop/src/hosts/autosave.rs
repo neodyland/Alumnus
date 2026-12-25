@@ -58,10 +58,8 @@ impl Autosave {
         self.running
             .iter()
             .chain(self.queue.iter())
-            .filter_map(|save| {
-                matches!(save.kind, SaveKind::ConnectedHost)
-                    .then(|| (save.target.library(), &save.document))
-            })
+            .filter(|save| matches!(save.kind, SaveKind::ConnectedHost))
+            .map(|save| (save.target.library(), &save.document))
     }
 
     pub(super) fn saving_draft(&self, draft: Uuid) -> bool {
@@ -109,8 +107,10 @@ struct SaveRequest {
 enum SaveKind {
     Editor,
     Forwarding,
+    AgentForwarding,
     Membership { undo: bool },
     ConnectedHost,
+    AgentHost,
 }
 
 enum SaveView {
@@ -264,6 +264,35 @@ impl Hosts {
         self.queue_save(library, draft, original, document, SaveKind::Editor, cx);
     }
 
+    pub(super) fn queue_agent_host_save(
+        &mut self,
+        library: Library,
+        draft: Uuid,
+        original: Option<Document>,
+        document: Document,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.queue_save(library, draft, original, document, SaveKind::AgentHost, cx)
+    }
+
+    pub(super) fn queue_agent_forwarding_save(
+        &mut self,
+        library: Library,
+        draft: Uuid,
+        original: Option<Document>,
+        document: Document,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.queue_save(
+            library,
+            draft,
+            original,
+            document,
+            SaveKind::AgentForwarding,
+            cx,
+        )
+    }
+
     pub(super) fn queue_connected_host_save(
         &mut self,
         library: Library,
@@ -317,7 +346,7 @@ impl Hosts {
         document: Document,
         kind: SaveKind,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let target = match library {
             Library::Local => self.library_store.database.clone().map(SaveTarget::Local),
             library if self.cloud.can_write(library) => self
@@ -328,7 +357,7 @@ impl Hosts {
             _ => None,
         };
         let Some(target) = target else {
-            return;
+            return false;
         };
         self.autosave.queue.retain(|save| save.draft != draft);
         let base = self
@@ -357,9 +386,14 @@ impl Hosts {
                 kind,
                 personal_credentials_edited,
             });
+            self.start_autosave(cx);
+            cx.notify();
+            true
+        } else {
+            self.start_autosave(cx);
+            cx.notify();
+            false
         }
-        self.start_autosave(cx);
-        cx.notify();
     }
 
     fn profile_port_move(
@@ -374,7 +408,8 @@ impl Hosts {
         let team = matches!(library, Library::Team(..));
         match request.kind {
             SaveKind::Membership { .. } => {}
-            SaveKind::Editor if team && !request.personal_credentials_edited => {}
+            SaveKind::Editor | SaveKind::AgentHost
+                if team && !request.personal_credentials_edited => {}
             _ => return None,
         }
         let (id, source) = self.effective_profile_target(library, request.original.as_ref()?)?;
@@ -437,6 +472,19 @@ impl Hosts {
         };
         if let SaveTarget::Cloud(library, replica) = &request.target {
             if !self.cloud.can_write(*library) || !self.cloud.is_current(*library, replica) {
+                if matches!(request.kind, SaveKind::AgentHost) {
+                    self.finish_agent_host_failure(
+                        request.draft,
+                        "The host vault is unavailable".into(),
+                        cx,
+                    );
+                } else if matches!(request.kind, SaveKind::AgentForwarding) {
+                    self.finish_agent_forwarding_failure(
+                        request.draft,
+                        "The forwarding rule vault is unavailable".into(),
+                        cx,
+                    );
+                }
                 self.start_autosave(cx);
                 return;
             }
@@ -504,7 +552,9 @@ impl Hosts {
             let mut identity_links = Vec::new();
             let edits = links?;
             match port_change {
-                Some((_, movement)) if matches!(write.kind, SaveKind::Editor) => {
+                Some((_, movement))
+                    if matches!(write.kind, SaveKind::Editor | SaveKind::AgentHost) =>
+                {
                     let store = store.ok_or(Failure::Write)?;
                     let (result, removed) = movement
                         .transfer_username(&store, pending_credentials, write.write(&[]))
@@ -646,6 +696,34 @@ impl Hosts {
                 {
                     self.finish_connected_host_save(library, &request.document, cx);
                 }
+                if matches!(request.kind, SaveKind::AgentHost) {
+                    if let Some(library) = updated_library {
+                        self.finish_agent_host_save(request.draft, library, &request.document, cx);
+                    } else {
+                        self.finish_agent_host_failure(
+                            request.draft,
+                            self.text(tr!("conflicts")),
+                            cx,
+                        );
+                    }
+                }
+                if matches!(request.kind, SaveKind::AgentForwarding) {
+                    if let Some(library) = updated_library {
+                        self.finish_agent_forwarding_save(
+                            request.draft,
+                            library,
+                            request.original.as_ref(),
+                            &request.document,
+                            cx,
+                        );
+                    } else {
+                        self.finish_agent_forwarding_failure(
+                            request.draft,
+                            self.text(tr!("conflicts")),
+                            cx,
+                        );
+                    }
+                }
                 if updated_library.is_none() {
                     self.autosave.close_after = None;
                     if let Some(editor) = &mut self.editor
@@ -690,7 +768,11 @@ impl Hosts {
                     Failure::Credentials(_) => self.text(tr!("host_credentials_save_failed")),
                     Failure::Write => self.text(tr!("save_failed")),
                 };
-                if matches!(request.kind, SaveKind::Forwarding) {
+                if matches!(request.kind, SaveKind::AgentHost) {
+                    self.finish_agent_host_failure(request.draft, message, cx);
+                } else if matches!(request.kind, SaveKind::AgentForwarding) {
+                    self.finish_agent_forwarding_failure(request.draft, message, cx);
+                } else if matches!(request.kind, SaveKind::Forwarding) {
                     self.forwarding_save_error(request.draft, message);
                 } else if let Some(editor) = &mut self.editor
                     && editor.draft == request.draft

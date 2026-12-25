@@ -14,11 +14,76 @@ const CURRENT: &str = "2026-07-28";
 const LEGACY: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const MAX_LINE: u64 = 1024 * 1024;
 
+fn host_properties() -> Value {
+    let nullable = |schema: Value| json!({"anyOf":[schema, {"type":"null"}]});
+    let encoding = json!({
+        "type":"string",
+        "enum":["utf8","big5","cp437","cp737","euc_jp","euc_kr","gb18030","shift_jis","windows1251","windows1252"]
+    });
+    let theme = json!({
+        "type":"string",
+        "enum":["dark","light","graphite","midnight","forest","hacker","kankitsu","shimokitazawa"]
+    });
+    let proxy = json!({
+        "type":"object",
+        "additionalProperties":false,
+        "properties":{
+            "kind":{"type":"string","enum":["http","socks5"],"default":"http"},
+            "host":{"type":"string"},
+            "port":{"type":"integer","minimum":1,"maximum":65535},
+            "requires_authentication":{"type":"boolean","default":false}
+        },
+        "required":["kind","host","port"]
+    });
+    json!({
+        "library":{"type":"string","description":"Storage vault id: local, connection UUID, or connection/team UUID"},
+        "name":{"type":"string","description":"Display name (defaults to the address on add)"},
+        "port":nullable(json!({"type":"integer","minimum":1,"maximum":65535,"description":"SSH port; null inherits from the group"})),
+        "username":{"type":"string","description":"SSH username (empty clears it)"},
+        "group_id":nullable(json!({"type":"string","format":"uuid","description":"Parent group ID; null removes it"})),
+        "backspace":nullable(json!({"type":"string","enum":["default","control_h"],"description":"Backspace mode"})),
+        "ssh_enabled":{"type":"boolean","description":"Enable SSH for this host"},
+        "telnet_enabled":{"type":"boolean","description":"Enable or disable Telnet for this host"},
+        "telnet_port":{"type":"integer","minimum":1,"maximum":65535,"description":"Telnet port; enables Telnet if needed"},
+        "telnet_encoding":nullable(encoding.clone()),
+        "telnet_theme":nullable(theme.clone()),
+        "encoding":nullable(encoding),
+        "theme":nullable(theme),
+        "startup_snippet":nullable(json!({"type":"string","format":"uuid","description":"Startup snippet ID"})),
+        "environment":{
+            "type":"array",
+            "description":"Environment variables; an empty array clears them",
+            "items":{
+                "type":"object",
+                "additionalProperties":false,
+                "properties":{"name":{"type":"string"},"value":{"type":"string"}},
+                "required":["name","value"]
+            }
+        },
+        "mosh":nullable(json!({"type":"boolean","description":"Enable Mosh; null inherits from the group"})),
+        "proxy":nullable(proxy),
+        "tags":{"type":"array","items":{"type":"string"},"description":"Host tags; an empty array clears them"},
+        "jump_hosts":nullable(json!({"type":"array","items":{"type":"string","format":"uuid"},"description":"Jump host IDs; null inherits from the group"})),
+        "use_host_defaults":{"type":"boolean","description":"Use host-level connection settings instead of inheriting defaults from the parent group"},
+        "use_host_credentials":{"type":"boolean","description":"Use host-level credentials instead of inherited group credentials"},
+        "prefer_group_credentials":{"type":"boolean","description":"Prefer group credentials when a parent group has an identity"},
+        "key_id":nullable(json!({"type":"string","format":"uuid","description":"Existing SSH key ID; null removes the assigned key"}))
+    })
+}
+
 fn tools() -> Value {
     let host = json!({"type":"string","description":"Exact id from hosts_list"});
+    let rule =
+        json!({"type":"string","description":"Exact forwarding rule id from forwarding_list"});
     let path = json!({"type":"string","description":"Remote SFTP path"});
     let offset = json!({"type":"integer","minimum":0});
     let session = json!({"type":"string","format":"uuid","description":"Session ID from pty_list or pty_open on this MCP connection"});
+    let mut add_properties = host_properties();
+    add_properties["address"] = json!({"type":"string","description":"Hostname or IP address"});
+    let mut update_properties = host_properties();
+    update_properties["host"] = host.clone();
+    update_properties["address"] =
+        json!({"type":"string","description":"New hostname or IP address"});
     let tool = |name, description, properties: Value, required: &[&str], read_only: bool| {
         json!({
             "name":name, "description":description,
@@ -27,7 +92,7 @@ fn tools() -> Value {
         })
     };
     json!({"tools":[
-        tool("hosts_list", "List SSH hosts authorized in Alumnus. Optionally filter by name, address or vault.",
+        tool("hosts_list", "List SSH hosts authorized in Alumnus. Optionally filter by name, address or vault. With host management enabled, also returns writable libraries, groups, snippets and keys for host commands.",
             json!({"query":{"type":"string"}}), &[], true),
         tool("ssh_exec", "Run a command with full SSH account privileges. No PTY, stdin or confirmation. Returns stdout, stderr, exit_code and truncated.",
             json!({"host":host,"command":{"type":"string","minLength":1}}), &["host","command"], false),
@@ -50,7 +115,25 @@ fn tools() -> Value {
         tool("sftp_list", "List a remote directory. Pass next_offset for the next page of entries.",
             json!({"host":host,"path":path,"offset":offset}), &["host","path"], true),
         tool("sftp_read", "Read remote bytes as UTF-8 or base64. Offset and limit count bytes. Continue with next_offset.",
-            json!({"host":host,"path":path,"offset":offset,"limit":{"type":"integer","minimum":1,"maximum":super::MAX_READ},"base64":{"type":"boolean"}}), &["host","path"], true)
+            json!({"host":host,"path":path,"offset":offset,"limit":{"type":"integer","minimum":1,"maximum":super::MAX_READ},"base64":{"type":"boolean"}}), &["host","path"], true),
+        tool("hosts_add", "Add an SSH host to a writable vault, defaulting to the writable default vault. Requires host management to be enabled in Alumnus AI Agents settings.",
+            add_properties, &["address"], false),
+        tool("hosts_update", "Update an authorized SSH host, including moving it to another writable vault. Only supplied fields change and null clears nullable fields. Requires host management to be enabled in Alumnus AI Agents settings.",
+            update_properties, &["host"], false),
+        tool("forwarding_list", "List authorized port forwarding rules and tunnel status. Requires Manage port forwarding in Alumnus AI Agents settings.",
+            json!({"query":{"type":"string"}}), &[], true),
+        tool("forwarding_add", "Create a port forwarding rule for an authorized SSH host in the host's vault. Local and remote modes need a destination; dynamic opens a SOCKS5 proxy. Requires Manage port forwarding.",
+            json!({"host":host,"name":{"type":"string","description":"Rule label"},"mode":{"type":"string","enum":["local","remote","dynamic"],"default":"local"},"listen_address":{"type":"string","description":"Bind address (defaults to 127.0.0.1)"},"listen_port":{"type":"integer","minimum":1,"maximum":65535},"destination_host":{"type":"string"},"destination_port":{"type":"integer","minimum":1,"maximum":65535}}), &["host","listen_port"], false),
+        tool("forwarding_update", "Update an authorized port forwarding rule. Only supplied fields change. Requires Manage port forwarding.",
+            json!({"rule":rule,"host":host,"name":{"type":"string"},"mode":{"type":"string","enum":["local","remote","dynamic"]},"listen_address":{"type":"string"},"listen_port":{"type":"integer","minimum":1,"maximum":65535},"destination_host":{"type":"string"},"destination_port":{"type":"integer","minimum":1,"maximum":65535}}), &["rule"], false),
+        tool("forwarding_delete", "Delete an authorized port forwarding rule. An active tunnel for the rule is stopped. Requires Manage port forwarding.",
+            json!({"rule":rule}), &["rule"], false),
+        tool("forwarding_start", "Start an authorized port forwarding rule. Poll forwarding_list for active, awaiting_user, or failed status; complete sign-in in the Port Forwarding tab when needed. Requires Manage port forwarding.",
+            json!({"rule":rule}), &["rule"], false),
+        tool("forwarding_stop", "Stop an authorized port forwarding tunnel. Requires Manage port forwarding.",
+            json!({"rule":rule}), &["rule"], false),
+        tool("hosts_delete", "Delete an authorized SSH host. Requires host management to be enabled in Alumnus AI Agents settings.",
+            json!({"host":host}), &["host"], false)
     ]})
 }
 
@@ -268,7 +351,7 @@ mod tests {
     fn only_discovery_and_tool_lists_include_cache_hints() {
         let info = json!({"name":"alumnus","version":"test"});
         let list = complete_result("tools/list", tools(), info.clone());
-        assert_eq!(list["tools"].as_array().unwrap().len(), 12);
+        assert_eq!(list["tools"].as_array().unwrap().len(), 21);
         assert_eq!(list["cacheScope"], "private");
         assert_eq!(list["ttlMs"], 0);
         assert_eq!(list["resultType"], "complete");

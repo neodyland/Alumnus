@@ -4,19 +4,42 @@
 
 ## Enable access
 
-Open **AI Agents** in the sidebar, choose **Selected hosts** or **All SSH hosts**,
-and confirm **Enable access**. Access starts disabled. One permission covers
-all MCP clients and the CLI on this device. Keep the desktop open and use
-the same Alumnus profile for both processes. Complete host key verification
-and any interactive SSH sign-in in **AI Agents** for one-shot operations
-or in the shared SSH tab for interactive sessions.
+Open **AI Agents** in the sidebar, choose **Selected hosts**, **All except
+blocked**, or **All SSH hosts**, and confirm **Enable access**. Access starts
+disabled. **Selected hosts** is an allowlist; **All except blocked** allows all
+current and future SSH hosts except checked hosts, and a blocked host stays
+blocked if its address changes. One permission covers all MCP clients and the
+CLI on this device. Optionally enable **Manage hosts**
+to allow MCP and CLI to create hosts in writable vaults, update authorized
+hosts (including moving them between writable vaults when access is not
+limited to selected hosts), and delete authorized hosts. Optionally enable
+**Manage port forwarding** to allow MCP and CLI to list, add, update and delete
+port forwarding rules, and start or stop tunnels for authorized hosts. Both
+management permissions are off by default. Keep the desktop open and use the
+same Alumnus profile for both processes. Complete host key verification and
+any interactive SSH sign-in in **AI Agents** for one-shot operations or in the
+shared SSH tab for interactive sessions.
 
 **Anyone who can read the running profile's private bridge file can run
 unrestricted commands as the SSH account without further prompts.** This
 includes other local programs running as you. Shell commands can modify or
 delete files even though the SFTP tools only read data. All-host access includes
 future SSH hosts in all available vaults. A selected host needs new approval
-after an address or effective port change. Permissions and the last 100 activity
+after an address or effective port change. Host management is separate: when
+enabled, it allows creating hosts in writable vaults, updating or deleting
+authorized hosts, and moving an authorized host to another writable vault
+(it receives a new host ID). With **Selected hosts**, host updates cannot
+change the username, credentials, jump hosts, proxy, group inheritance,
+terminal environment, or move the host; use **All except blocked**, **All SSH
+hosts**, or reapply the host in Alumnus AI Agents settings before making those
+changes. Hosts with SSH disabled stay listed for host management but cannot
+start SSH sessions. Port forwarding management is also separate: when enabled, it allows
+creating, updating and deleting forwarding rules for authorized hosts in
+writable vaults and starting or stopping their agent-started tunnels.
+Started tunnels bind their configured address and port and forward traffic
+until stopped, AI Agents access is changed or disabled, or Alumnus exits.
+Bind local listeners carefully; `0.0.0.0` exposes them to other machines.
+Permissions and the last 100 activity
 records stay on this device. Activity contains the tool, host ID, time and result.
 Keep secrets out of CLI arguments, shell history and agent transcripts.
 
@@ -40,6 +63,58 @@ server upgrade.
 | `ssh_exec` | `alumnus agents exec HOST_ID 'uname -a'` |
 | `sftp_list` | `alumnus agents ls HOST_ID /var/log [offset]` |
 | `sftp_read` | `alumnus agents read HOST_ID /etc/os-release [offset [limit]] [--base64]` |
+| `hosts_add` | `alumnus agents add-host ADDRESS [PROFILE_OPTIONS]` |
+| `hosts_update` | `alumnus agents update-host HOST_ID [--address ADDRESS] [PROFILE_OPTIONS]` |
+| `hosts_delete` | `alumnus agents delete-host HOST_ID` |
+| `forwarding_list` | `alumnus agents forwarding [query]` |
+| `forwarding_add` | `alumnus agents add-forwarding HOST_ID --listen-port PORT [--name NAME] [--mode local\|remote\|dynamic] [--listen-address ADDRESS] [--destination-host HOST --destination-port PORT]` |
+| `forwarding_update` | `alumnus agents update-forwarding RULE_ID [--host HOST_ID] [--name NAME] [--mode MODE] [--listen-address ADDRESS] [--listen-port PORT] [--destination-host HOST] [--destination-port PORT]` |
+| `forwarding_delete` | `alumnus agents delete-forwarding RULE_ID` |
+| `forwarding_start` | `alumnus agents start-forwarding RULE_ID` |
+| `forwarding_stop` | `alumnus agents stop-forwarding RULE_ID` |
+
+`hosts_add` defaults to the writable default vault. Pass `library` as `local`,
+a connection UUID, or `connection-uuid/team-uuid` to choose a cloud or team
+vault. Both add and update accept the GUI profile fields: display name,
+username, port, group ID, tags, backspace mode, SSH and Telnet, terminal
+encoding and theme, startup snippet, environment variables, Mosh, proxy
+settings, jump hosts, inheritance flags, and an existing keychain `key_id`.
+Update only changes supplied fields; pass `null` for nullable fields to clear
+them, an empty list to clear tags or environment variables, and `null` for
+`jump_hosts` to inherit (an empty list sets a direct route). `startup_snippet`
+uses `null` to clear. Pass a different `library` to move the host; moving
+assigns a new host ID. `hosts_list` includes writable `libraries`, `groups`,
+`snippets`, and keychain `keys` when host management is enabled so IDs can be
+discovered. SSH passwords, Telnet credentials, and agent forwarding settings
+are not exposed through the agent API. Authenticated proxy settings can be
+stored as profile metadata; configure the proxy login in Alumnus. Run
+`alumnus agents update-host --help` for the corresponding CLI flags and
+`none`/`inherit` clear values.
+
+## Port forwarding over MCP
+
+With **Manage port forwarding** enabled, MCP and CLI can manage rules only
+for SSH hosts that are authorized in **AI Agents** and writable in their
+vault. `forwarding_add` creates a rule in the same vault as the selected host.
+`mode` is `local`, `remote` or `dynamic` (SOCKS5); local and remote rules
+require a destination host and port, while dynamic rules forbid a destination.
+The default listen address is `127.0.0.1`; use `listen_address` deliberately.
+`forwarding_update` changes only supplied fields, can switch an authorized
+rule to another authorized host in the same vault, and switching to `dynamic`
+clears its destination. Deleting or changing the endpoint or host of a rule
+stops its active tunnel.
+
+`forwarding_start` opens the tunnel and returns the rule with a `status` of
+`starting`, `active`, `awaiting_user`, `failed` or `stopped`. If user sign-in
+or host key verification is required, complete it in the **Port Forwarding**
+tab and poll `forwarding_list` until the status becomes `active`. Each rule
+entry includes its rule `id`, `host` ID, mode, listen and destination fields,
+and current status. `forwarding_stop` stops a tunnel started by agents and
+leaves the rule saved; tunnels started manually in Alumnus are left alone.
+Disabling AI Agents, changing access, or closing Alumnus stops tunnels
+started by agents. Remote forwarding uses ports opened on the SSH server;
+follow the target server's security policy and avoid exposing unintended
+listeners.
 
 Run `alumnus --help` to list commands or `alumnus agents read --help` for
 the arguments and options of a specific command. Use an exact ID from the

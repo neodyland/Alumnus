@@ -311,7 +311,7 @@ impl Hosts {
             else {
                 continue;
             };
-            if profile.is_some() || !same_endpoint(&session.read(cx).target(), target) {
+            if profile.is_some() || !same_endpoint(session.read(cx).target(), target) {
                 continue;
             }
             *profile = Some(host);

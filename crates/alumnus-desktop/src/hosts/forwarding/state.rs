@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     net::{IpAddr, Ipv4Addr, SocketAddr},
     time::Instant,
 };
@@ -13,12 +13,12 @@ use uuid::Uuid;
 
 use super::super::{Hosts, Library, Workspace};
 use crate::{
-    sessions::{Session, SessionEvent},
+    sessions::{Session, SessionEvent, SessionTabStatus},
     tr,
     ui::{PanelMotion, storage_select::StorageSelect},
 };
 
-pub(super) type RuleKey = (Library, Uuid);
+pub(in crate::hosts) type RuleKey = (Library, Uuid);
 
 pub(in crate::hosts) struct WorkspaceState {
     pub(super) editor: Option<Editor>,
@@ -28,6 +28,7 @@ pub(in crate::hosts) struct WorkspaceState {
     pub(super) panel_scroll: ScrollHandle,
     pub(super) list_focus: FocusHandle,
     pub(super) connections: HashMap<RuleKey, Connection>,
+    pub(super) agent_connections: HashSet<RuleKey>,
     pub(super) shown_connection: Option<RuleKey>,
     pub(super) selected: Option<RuleKey>,
     pub(super) save_timer: Option<Task<()>>,
@@ -44,6 +45,7 @@ impl WorkspaceState {
             records_scroll: ScrollHandle::new(),
             panel_scroll: ScrollHandle::new(),
             connections: HashMap::new(),
+            agent_connections: HashSet::new(),
             shown_connection: None,
             selected: None,
             save_timer: None,
@@ -179,7 +181,11 @@ fn field_port(field: &Entity<InputState>, cx: &App) -> Option<u16> {
 }
 
 impl Hosts {
-    pub(super) fn forwarding_host(&self, library: Library, id: Uuid) -> Option<&Document> {
+    pub(in crate::hosts) fn forwarding_host(
+        &self,
+        library: Library,
+        id: Uuid,
+    ) -> Option<&Document> {
         self.library_documents(library)
             .iter()
             .find(|doc| doc.ssh_enabled() && doc.key().id == id)
@@ -347,31 +353,53 @@ impl Hosts {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(editor) = self
+        let Some((library, id, original, dirty, picking_host)) = self
             .forwarding
             .editor
             .as_ref()
             .filter(|_| self.forwarding.open)
+            .and_then(|editor| {
+                let original = editor.original.clone()?;
+                let dirty = editor.document(cx).as_ref() != Some(&original);
+                Some((
+                    editor.library,
+                    editor.id,
+                    original,
+                    dirty,
+                    editor.picking_host,
+                ))
+            })
         else {
             return;
         };
-        let Some(original) = editor.original.as_ref() else {
-            return;
-        };
-        let library = editor.library;
-        if library == Library::Local
-            || editor.document(cx).as_ref() != Some(original)
-            || editor.picking_host
-        {
+        if picking_host {
             return;
         }
-        match self
+        let current = self
             .library_documents(library)
             .iter()
-            .find(|record| record.key() == original.key())
-        {
-            Some(record @ Document::ForwardingRule { forwarding, .. }) if record != original => {
-                self.edit_forwarding(library, forwarding.mode, Some(record.clone()), window, cx);
+            .find(
+                |record| matches!(record, Document::ForwardingRule { id: rule, .. } if *rule == id),
+            )
+            .cloned();
+        if dirty {
+            if current.as_ref() == Some(&original) {
+                return;
+            }
+            let conflict = self.text(tr!("conflicts"));
+            self.forwarding.error.get_or_insert(conflict);
+            cx.notify();
+            return;
+        }
+        match current {
+            Some(record)
+                if record != original && matches!(record, Document::ForwardingRule { .. }) =>
+            {
+                let Document::ForwardingRule { forwarding, .. } = &record else {
+                    unreachable!()
+                };
+                let mode = forwarding.mode;
+                self.edit_forwarding(library, mode, Some(record), window, cx);
             }
             None => {
                 self.close_forwarding(cx);
@@ -473,13 +501,33 @@ impl Hosts {
         }
     }
 
-    pub(super) fn start_forwarding(
+    pub(in crate::hosts) fn start_forwarding(
         &mut self,
         key: RuleKey,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let _ = self.start_forwarding_session(key, window, cx, true);
+    }
+
+    fn disconnect_forwarding(&mut self, key: RuleKey, cx: &mut Context<Self>) {
+        self.forwarding.agent_connections.remove(&key);
+        if let Some(connection) = self.forwarding.connections.remove(&key) {
+            connection
+                .session
+                .update(cx, |session, cx| session.disconnect(cx));
+        }
+    }
+
+    fn start_forwarding_session(
+        &mut self,
+        key: RuleKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        reveal: bool,
+    ) -> Result<(), String> {
         let (library, id) = key;
+        self.forwarding.agent_connections.remove(&key);
         let Some(Document::ForwardingRule {
             ssh_host,
             forwarding,
@@ -490,15 +538,18 @@ impl Hosts {
             .find(|doc| matches!(doc, Document::ForwardingRule { id: rule, .. } if *rule == id))
             .cloned()
         else {
-            return;
+            return Err("Forwarding rule unavailable".into());
         };
         let Some((ssh_host, profile)) = ssh_host.and_then(|id| {
             self.forwarding_host(library, id)
                 .map(|profile| (id, profile))
         }) else {
-            self.forwarding.error = Some(self.text(tr!("forwarding_host_missing")));
-            cx.notify();
-            return;
+            let message = self.text(tr!("forwarding_host_missing"));
+            if reveal {
+                self.forwarding.error = Some(message.clone());
+                cx.notify();
+            }
+            return Err(message);
         };
         let Some(session) = self.create_service_session(
             library,
@@ -507,14 +558,18 @@ impl Hosts {
             window,
             cx,
         ) else {
-            return;
+            return Err("Could not start port forwarding".into());
         };
-        self.stop_forwarding(key, cx);
-        self.forwarding.editor = None;
-        self.forwarding.error = None;
-        self.forwarding.open = true;
-        self.forwarding.shown_connection = Some(key);
-        self.forwarding.selected = Some(key);
+        if reveal {
+            self.stop_forwarding(key, cx);
+            self.forwarding.editor = None;
+            self.forwarding.error = None;
+            self.forwarding.open = true;
+            self.forwarding.shown_connection = Some(key);
+            self.forwarding.selected = Some(key);
+        } else {
+            self.disconnect_forwarding(key, cx);
+        }
         let observe = cx.observe(&session, |_, _, cx| cx.notify());
         let events =
             cx.subscribe_in(
@@ -522,7 +577,7 @@ impl Hosts {
                 window,
                 move |hosts, _, event, window, cx| match event {
                     SessionEvent::Close => hosts.stop_forwarding(key, cx),
-                    SessionEvent::EditHost => {
+                    SessionEvent::EditHost if hosts.forwarding.shown_connection == Some(key) => {
                         let profile = hosts.forwarding_host(library, ssh_host).cloned();
                         hosts.switch_workspace_then(
                             Workspace::Hosts,
@@ -535,7 +590,7 @@ impl Hosts {
                             },
                         );
                     }
-                    SessionEvent::AddKey => {
+                    SessionEvent::AddKey if hosts.forwarding.shown_connection == Some(key) => {
                         hosts.open_keychain_new_key(window, cx);
                     }
                     _ => {}
@@ -550,21 +605,97 @@ impl Hosts {
                 _events: events,
             },
         );
-        session.update(cx, |session, cx| session.activate(true, window, cx));
+        session.update(cx, |session, cx| {
+            session.activate(reveal, window, cx);
+            if !reveal {
+                session.start_if_ready(window, cx);
+            }
+        });
         cx.notify();
+        Ok(())
     }
 
-    pub(super) fn stop_forwarding(&mut self, key: RuleKey, cx: &mut Context<Self>) {
-        if let Some(connection) = self.forwarding.connections.remove(&key) {
-            connection
-                .session
-                .update(cx, |session, cx| session.disconnect(cx));
-        }
+    pub(in crate::hosts) fn stop_forwarding(&mut self, key: RuleKey, cx: &mut Context<Self>) {
+        self.disconnect_forwarding(key, cx);
         if self.forwarding.shown_connection == Some(key) {
             self.forwarding.shown_connection = None;
             self.close_forwarding(cx);
         }
         cx.notify();
+    }
+
+    pub(in crate::hosts) fn forwarding_rule_editor_open(&self, library: Library, id: Uuid) -> bool {
+        self.forwarding
+            .editor
+            .as_ref()
+            .is_some_and(|editor| editor.library == library && editor.id == id)
+    }
+
+    pub(in crate::hosts) fn forwarding_status(&self, key: RuleKey, cx: &App) -> &'static str {
+        let Some(connection) = self.forwarding.connections.get(&key) else {
+            return "stopped";
+        };
+        let session = connection.session.read(cx);
+        if session.forwarding_active() {
+            "active"
+        } else if session.forwarding_closed() {
+            if session.tab_status() == SessionTabStatus::Failed {
+                "failed"
+            } else {
+                "stopped"
+            }
+        } else if session.tab_status() == SessionTabStatus::AwaitingInput {
+            "awaiting_user"
+        } else {
+            "starting"
+        }
+    }
+
+    pub(in crate::hosts) fn forwarding_message(&self, key: RuleKey, cx: &App) -> Option<String> {
+        let status = self.forwarding_status(key, cx);
+        let connection = self.forwarding.connections.get(&key)?;
+        matches!(status, "failed" | "awaiting_user").then(|| connection.session.read(cx).status())
+    }
+
+    pub(in crate::hosts) fn start_agent_forwarding(
+        &mut self,
+        key: RuleKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if let Some(connection) = self.forwarding.connections.get(&key)
+            && !connection.session.read(cx).forwarding_closed()
+        {
+            return Ok(());
+        }
+        self.start_forwarding_session(key, window, cx, false)?;
+        self.forwarding.agent_connections.insert(key);
+        Ok(())
+    }
+
+    pub(in crate::hosts) fn stop_agent_forwarding_rule(
+        &mut self,
+        key: RuleKey,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if let Some(connection) = self.forwarding.connections.get(&key)
+            && !self.forwarding.agent_connections.contains(&key)
+        {
+            return if connection.session.read(cx).forwarding_closed() {
+                Ok(())
+            } else {
+                Err("The forwarding tunnel was started manually in Alumnus".into())
+            };
+        }
+        self.stop_forwarding(key, cx);
+        Ok(())
+    }
+
+    pub(in crate::hosts) fn stop_agent_forwarding(&mut self, cx: &mut Context<Self>) {
+        let keys: Vec<_> = self.forwarding.agent_connections.iter().copied().collect();
+        for key in keys {
+            self.stop_forwarding(key, cx);
+        }
     }
 
     pub(in crate::hosts) fn forwarding_removed(

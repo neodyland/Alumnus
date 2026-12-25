@@ -81,6 +81,7 @@ fn sharing_the_same_tab_again_invalidates_previous_session_ids() {
         vault: "local".into(),
         address: "example.org".into(),
         port: 22,
+        ssh_enabled: true,
     };
     let original = Share::new(owner, host(), true);
     assert!(original.matches(owner, original.session));

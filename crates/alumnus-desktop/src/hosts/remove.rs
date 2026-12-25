@@ -7,8 +7,8 @@ use gpui_component::dialog::Dialog;
 use gpui_kit_assets::IconName;
 
 use super::{
-    Document, EntityKey, Hosts, Library, Replica, Uuid, cloud_panel::ReplicaView,
-    library::record_icon_name,
+    Document, EntityKey, Hosts, Library, Replica, Uuid, ai_agents::PendingCommit,
+    cloud_panel::ReplicaView, library::record_icon_name,
 };
 use crate::{
     tr,
@@ -153,6 +153,7 @@ impl Hosts {
         ids: &HashSet<Uuid>,
         window: &mut Window,
         cx: &mut Context<Self>,
+        control: Option<PendingCommit>,
         finished: RemovalFinished,
     ) -> bool {
         let replica = self.cloud.replica(library).cloned();
@@ -172,8 +173,44 @@ impl Hosts {
                 replica,
                 window,
                 cx,
+                control,
                 finished,
             )
+    }
+
+    /// Removes one forwarding rule. `finished` receives `None` when it failed.
+    pub(in crate::hosts) fn remove_forwarding_rule(
+        &mut self,
+        library: Library,
+        id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        control: Option<PendingCommit>,
+        finished: RemovalFinished,
+    ) -> bool {
+        let replica = self.cloud.replica(library).cloned();
+        if self.delete.is_some() || !self.can_remove(library, replica.as_ref()) {
+            return false;
+        }
+        let Some(record) = self
+            .library_documents(library)
+            .iter()
+            .find(|document| {
+                matches!(document, Document::ForwardingRule { id: rule, .. } if *rule == id)
+            })
+            .cloned()
+        else {
+            return false;
+        };
+        self.execute_removal(
+            library,
+            RecordRemoval::Single(Box::new(record)),
+            replica,
+            window,
+            cx,
+            control,
+            finished,
+        )
     }
 
     pub(super) fn request_delete(
@@ -264,10 +301,12 @@ impl Hosts {
             request.replica.clone(),
             window,
             cx,
+            None,
             Box::new(|_, _, _, _| {}),
         )
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn execute_removal(
         &mut self,
         library: Library,
@@ -275,6 +314,7 @@ impl Hosts {
         replica: Option<Arc<Replica>>,
         window: &mut Window,
         cx: &mut Context<Self>,
+        control: Option<PendingCommit>,
         finished: RemovalFinished,
     ) -> bool {
         let Some(store) = self.library_store.database.clone() else {
@@ -307,6 +347,11 @@ impl Hosts {
         cx.notify();
         let login_vault = self.keychain.read(cx).login_vault(library.connection());
         let work = self.runtime.spawn(async move {
+            if let Some(control) = control
+                && !control.commit()
+            {
+                return Ok(None);
+            }
             let mut outcome = records
                 .execute(&store, replica.as_deref(), scope.as_deref(), linked_logins)
                 .await?;
@@ -322,7 +367,7 @@ impl Hosts {
                     }
                 }
             }
-            Ok::<_, alumnus_client_core::credentials::RemovalError>(outcome)
+            Ok::<_, alumnus_client_core::credentials::RemovalError>(Some(outcome))
         });
         cx.spawn_in(window, async move |session, cx| {
             let result = work.await;
@@ -330,12 +375,18 @@ impl Hosts {
                 hosts.pending = false;
                 hosts.removing_records = false;
                 let removed = match result {
-                    Ok(Ok(RemovalOutcome {
+                    Ok(Ok(None)) => {
+                        hosts.cancel_deferred_close();
+                        hosts.finish_library_write(library != Library::Local, cx);
+                        cx.notify();
+                        return;
+                    }
+                    Ok(Ok(Some(RemovalOutcome {
                         documents,
                         issues,
                         removed,
                         credentials_cleaned,
-                    })) => {
+                    }))) => {
                         let view = if library == Library::Local {
                             ReplicaView::local(documents)
                         } else {
@@ -363,6 +414,7 @@ impl Hosts {
                             hosts.forwarding_removed(library, key, cx);
                             hosts.close_removed_editor(library, key, window, cx);
                         }
+                        hosts.refresh_synced_editors = true;
                         if batch {
                             hosts.selection = None;
                         }

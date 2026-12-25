@@ -3,4 +3,4 @@ mod state;
 mod view;
 mod wizard;
 
-pub(super) use state::WorkspaceState;
+pub(in crate::hosts) use state::{RuleKey, WorkspaceState};

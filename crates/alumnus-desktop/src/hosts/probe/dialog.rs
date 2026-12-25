@@ -114,6 +114,7 @@ fn remove_batches(
                 &ids,
                 window,
                 cx,
+                None,
                 Box::new(move |_, removed, window, cx| {
                     let removed: Option<HashSet<_>> = removed.map(|keys| {
                         keys.into_iter()

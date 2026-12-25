@@ -44,7 +44,7 @@ impl Session {
         }
     }
 
-    pub(super) fn status(&self) -> String {
+    pub(crate) fn status(&self) -> String {
         match &self.phase {
             Phase::Username(_) => self.text(tr!("username")),
             Phase::Choose(_) if !self.is_authenticating() => {

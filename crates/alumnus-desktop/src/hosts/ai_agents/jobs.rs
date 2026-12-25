@@ -35,14 +35,87 @@ impl Hosts {
             let hosts: Vec<_> = self
                 .agent_hosts()
                 .filter(|host| access.allows(host) && host.matches(&query))
-                .map(|host| {
-                    json!({
-                        "id":host.id, "name":host.name, "address":host.address,
-                        "port":host.port, "vault":host.vault
-                    })
-                })
+                .map(|host| Self::host_json(&host))
                 .collect();
-            self.agent_reply(call, None, Ok(json!({"hosts":hosts})), cx);
+            let mut result = json!({"hosts":hosts});
+            if access.manage_hosts {
+                let writable: Vec<_> = self
+                    .cloud
+                    .libraries()
+                    .filter(|library| self.cloud.can_write(*library))
+                    .collect();
+                result["libraries"] = json!(
+                    writable
+                        .iter()
+                        .map(|library| json!({
+                            "id": library.agent_id(),
+                            "label": library.label(self)
+                        }))
+                        .collect::<Vec<_>>()
+                );
+                result["keys"] = json!(
+                    self.keychain
+                        .read(cx)
+                        .entries()
+                        .iter()
+                        .map(|entry| json!({"id": entry.id, "label": entry.label}))
+                        .collect::<Vec<_>>()
+                );
+                let mut groups = Vec::new();
+                let mut snippets = Vec::new();
+                for library in &writable {
+                    for document in self.library_documents(*library) {
+                        match document {
+                            Document::Group { id, name, .. } => groups.push(json!({
+                                "library": library.agent_id(),
+                                "id": id,
+                                "name": name
+                            })),
+                            Document::Snippet { id, name, .. } => snippets.push(json!({
+                                "library": library.agent_id(),
+                                "id": id,
+                                "name": name
+                            })),
+                            _ => {}
+                        }
+                    }
+                }
+                result["groups"] = json!(groups);
+                result["snippets"] = json!(snippets);
+            }
+            self.agent_reply(call, None, Ok(result), cx);
+            return;
+        }
+        if call.request.is_forwarding_management() {
+            if !access.manage_forwarding {
+                self.agent_reply(
+                    call,
+                    None,
+                    Err(
+                        "Port forwarding management is disabled. Enable Manage port forwarding in Alumnus AI Agents settings."
+                            .into(),
+                    ),
+                    cx,
+                );
+                return;
+            }
+            self.handle_forwarding_management(call, window, cx);
+            return;
+        }
+        if call.request.is_host_management() {
+            if !access.manage_hosts {
+                self.agent_reply(
+                    call,
+                    None,
+                    Err(
+                        "Host management is disabled. Enable it in Alumnus AI Agents settings."
+                            .into(),
+                    ),
+                    cx,
+                );
+                return;
+            }
+            self.handle_host_management(call, window, cx);
             return;
         }
         let host = call
@@ -124,6 +197,15 @@ impl Hosts {
         cx.notify();
     }
 
+    pub(super) fn host_json(host: &Host) -> serde_json::Value {
+        json!({
+            "id":host.id, "name":host.name, "address":host.address,
+            "port":host.port, "vault":host.vault,
+            "library":host.profile.library.agent_id(),
+            "ssh_enabled":host.ssh_enabled
+        })
+    }
+
     fn agent_reply(
         &mut self,
         call: Incoming,
@@ -132,8 +214,19 @@ impl Hosts {
         cx: &mut Context<Self>,
     ) {
         let tool = call.request.tool();
+        self.send_agent_reply(tool, host, reply, call.reply, cx);
+    }
+
+    pub(super) fn send_agent_reply(
+        &mut self,
+        tool: &str,
+        host: Option<String>,
+        reply: Reply,
+        sender: tokio::sync::oneshot::Sender<Reply>,
+        cx: &mut Context<Self>,
+    ) {
         self.record_agent_action(tool, host, &reply, cx);
-        let _ = call.reply.send(reply);
+        let _ = sender.send(reply);
     }
 
     pub(super) fn record_agent_action(

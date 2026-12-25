@@ -8,6 +8,8 @@ use crate::{
     tr,
     ui::{DIVIDER, MUTED},
 };
+use std::collections::HashSet;
+
 use alumnus_client_core::{
     credentials::{
         CredentialMove, MoveFailure, MovedIdentityLogin, ProfilePreferences, profile_id,
@@ -29,6 +31,28 @@ pub(super) enum MoveOrigin {
 }
 
 impl Hosts {
+    pub(super) fn proxy_move_lookups(
+        &self,
+        source: Library,
+        transfer: &StorageMove,
+    ) -> Vec<(EntityKey, String)> {
+        let Some(scope) = self.credential_scope(source) else {
+            return Vec::new();
+        };
+        transfer
+            .items()
+            .filter(|item| matches!(item.source, Document::Profile { .. }))
+            .filter_map(|item| {
+                let settings = item
+                    .destination
+                    .proxy()
+                    .filter(|settings| settings.requires_authentication)?;
+                let key = item.source.key();
+                Some((key, ProxyLogin::lookup_id(&scope, key.id, settings)))
+            })
+            .collect()
+    }
+
     pub(super) fn storage_busy(&self) -> bool {
         self.pending
             || self.library_store.saving_stars
@@ -254,18 +278,7 @@ impl Hosts {
         let Some(scope) = self.credential_scope(source) else {
             return;
         };
-        let proxies: Vec<_> = transfer
-            .items()
-            .filter(|item| matches!(item.source, Document::Profile { .. }))
-            .filter_map(|item| {
-                let settings = item
-                    .destination
-                    .proxy()
-                    .filter(|settings| settings.requires_authentication)?;
-                let key = item.source.key();
-                Some((key, ProxyLogin::lookup_id(&scope, key.id, settings)))
-            })
-            .collect();
+        let proxies = self.proxy_move_lookups(source, &transfer);
         let route = StorageRoute {
             source,
             destination,
@@ -285,24 +298,16 @@ impl Hosts {
             self.review_storage_move(route, transfer, origin, Default::default(), window, cx);
             return;
         }
-        let available: std::collections::HashSet<_> = self
+        let available: HashSet<_> = self
             .keychain
             .read(cx)
             .identity_options(destination.personal_connection())
             .into_iter()
             .map(|(id, _)| id)
             .collect();
-        let proxies = self.runtime.spawn_blocking(move || {
-            let mut detached = Vec::new();
-            for (key, id) in proxies {
-                match ProxyLogin::load(&id)? {
-                    Some(ProxyLogin::Direct(_)) => {}
-                    Some(ProxyLogin::Identity(id)) if available.contains(&id) => {}
-                    _ => detached.push(key),
-                }
-            }
-            Ok::<_, alumnus_client_core::credentials::CredentialError>(detached)
-        });
+        let proxies = self
+            .runtime
+            .spawn_blocking(move || load_detached_proxies(proxies, &available));
         let inspect = self.runtime.spawn(async move {
             let proxies = proxies.await.ok()?.ok()?;
             let mut identities = Vec::new();
@@ -766,6 +771,21 @@ impl Hosts {
             self.refresh_team_credential_storage(cx);
         }
     }
+}
+
+pub(super) fn load_detached_proxies(
+    lookups: Vec<(EntityKey, String)>,
+    available: &HashSet<Uuid>,
+) -> Result<Vec<EntityKey>, alumnus_client_core::credentials::CredentialError> {
+    let mut detached = Vec::new();
+    for (key, id) in lookups {
+        match ProxyLogin::load(&id)? {
+            Some(ProxyLogin::Direct(_)) => {}
+            Some(ProxyLogin::Identity(id)) if available.contains(&id) => {}
+            _ => detached.push(key),
+        }
+    }
+    Ok(detached)
 }
 
 #[derive(Clone, Copy)]

@@ -369,34 +369,60 @@ impl Hosts {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(editor) = self.editor.as_ref().filter(|_| self.show_details) else {
+        let Some((library, key, original, dirty)) = self
+            .editor
+            .as_ref()
+            .filter(|_| self.show_details)
+            .and_then(|editor| {
+                let original = editor.original.clone()?;
+                let dirty = editor.document(cx).ok().as_ref() != Some(&original);
+                Some((editor.library, editor.key, original, dirty))
+            })
+        else {
             return;
         };
-        let Some(original) = editor.original.as_ref() else {
-            return;
-        };
-        if editor.library == Library::Local
-            || editor.document(cx).as_ref().ok() != Some(original)
-            || self.credentials_dirty(cx)
-            || editor.has_invalid_personal_username()
-            || editor.chain().is_some_and(|chain| chain.is_open())
-            || editor.connection.proxy.is_open()
-            || editor.connection.environment.is_open()
-            || editor
-                .profile
-                .as_ref()
-                .is_some_and(|profile| profile.agent_forwarding.saving)
-        {
-            return;
-        }
-        let library = editor.library;
-        match self
+        let current = self
             .library_documents(library)
             .iter()
-            .find(|record| record.key() == editor.key)
+            .find(|record| record.key() == key)
+            .cloned();
+        if dirty {
+            if current.as_ref() == Some(&original) {
+                return;
+            }
+            let conflict = self.text(tr!("conflicts"));
+            if let Some(editor) = &mut self.editor {
+                editor.save_error.get_or_insert(conflict);
+            }
+            self.show_details = true;
+            cx.notify();
+            return;
+        }
+        if self.credentials_dirty(cx)
+            || self.editor.as_ref().is_some_and(|editor| {
+                editor.has_invalid_personal_username()
+                    || editor.chain().is_some_and(|chain| chain.is_open())
+                    || editor.connection.proxy.is_open()
+                    || editor.connection.environment.is_open()
+                    || editor
+                        .profile
+                        .as_ref()
+                        .is_some_and(|profile| profile.agent_forwarding.saving)
+            })
         {
+            if current.as_ref() != Some(&original) {
+                let conflict = self.text(tr!("conflicts"));
+                if let Some(editor) = &mut self.editor {
+                    editor.save_error.get_or_insert(conflict);
+                }
+                self.show_details = true;
+                cx.notify();
+            }
+            return;
+        }
+        match current {
             Some(record) if record != original => {
-                self.replace_editor(record.clone(), library, true, window, cx);
+                self.replace_editor(record, library, true, window, cx);
             }
             None => self.close_editor(cx),
             _ => {}

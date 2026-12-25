@@ -150,4 +150,241 @@ mod tests {
         assert!(agents(&["read", "id", "file", "0", "9999999"]).is_err());
         assert!(agents(&["ls", "id", "/", "invalid"]).is_err());
     }
+
+    #[test]
+    fn host_management_commands_parse() {
+        use crate::agents::Clearable;
+
+        assert!(matches!(
+            agents(&[
+                "add-host",
+                "host.example",
+                "--name",
+                "Build",
+                "--port",
+                "2222",
+                "--username",
+                "deploy"
+            ]),
+            Ok(Command::Agents(Request::HostsAdd { address, options }))
+                if address == "host.example"
+                    && options.name.as_deref() == Some("Build")
+                    && options.port == Some(Clearable::Set(2222))
+                    && options.username.as_deref() == Some("deploy")
+        ));
+        let group = uuid::Uuid::new_v4();
+        let snippet = uuid::Uuid::new_v4();
+        let hop = uuid::Uuid::new_v4();
+        let key = uuid::Uuid::new_v4();
+        assert!(matches!(
+            agents(&[
+                "update-host",
+                "local/id",
+                "--library",
+                "local",
+                "--address",
+                "new.example",
+                "--name",
+                "Renamed",
+                "--port",
+                "2200",
+                "--username",
+                "root",
+                "--group-id",
+                &group.to_string(),
+                "--backspace",
+                "control_h",
+                "--ssh-enabled",
+                "false",
+                "--telnet-enabled",
+                "true",
+                "--telnet-port",
+                "2323",
+                "--telnet-encoding",
+                "shift_jis",
+                "--telnet-theme",
+                "hacker",
+                "--encoding",
+                "euc_jp",
+                "--theme",
+                "graphite",
+                "--startup-snippet",
+                &snippet.to_string(),
+                "--env",
+                "A=1",
+                "--env",
+                "B=2",
+                "--mosh",
+                "true",
+                "--proxy",
+                r#"{"kind":"http","host":"proxy.example","port":3128}"#,
+                "--tag",
+                "prod",
+                "--tag",
+                "web",
+                "--jump-hosts",
+                &format!("{hop}"),
+                "--use-host-defaults",
+                "true",
+                "--use-host-credentials",
+                "true",
+                "--prefer-group-credentials",
+                "true",
+                "--key-id",
+                &key.to_string()
+            ]),
+            Ok(Command::Agents(Request::HostsUpdate { host, address, options }))
+                if host == "local/id"
+                    && address.as_deref() == Some("new.example")
+                    && options.library.as_deref() == Some("local")
+                    && options.name.as_deref() == Some("Renamed")
+                    && options.port == Some(Clearable::Set(2200))
+                    && options.username.as_deref() == Some("root")
+                    && options.group_id == Some(Clearable::Set(group))
+                    && options.backspace.is_some()
+                    && options.ssh_enabled == Some(false)
+                    && options.telnet_enabled == Some(true)
+                    && options.telnet_port == Some(2323)
+                    && options.telnet_encoding.is_some()
+                    && options.telnet_theme.is_some()
+                    && options.encoding.is_some()
+                    && options.theme.is_some()
+                    && options.startup_snippet.is_some()
+                    && options.environment.as_ref().is_some_and(|env| env.len() == 2)
+                    && options.mosh.is_some()
+                    && options.proxy.is_some()
+                    && options.tags.as_ref().is_some_and(|tags| tags.len() == 2)
+                    && options.jump_hosts.is_some()
+                    && options.use_host_defaults == Some(true)
+                    && options.use_host_credentials == Some(true)
+                    && options.prefer_group_credentials == Some(true)
+                    && options.key_id == Some(Clearable::Set(key))
+        ));
+        assert!(matches!(
+            agents(&[
+                "update-host",
+                "local/id",
+                "--port",
+                "none",
+                "--group-id",
+                "none",
+                "--encoding",
+                "inherit",
+                "--mosh",
+                "inherit",
+                "--jump-hosts",
+                "none",
+                "--key-id",
+                "none",
+                "--clear-tags",
+                "--clear-env"
+            ]),
+            Ok(Command::Agents(Request::HostsUpdate { options, .. }))
+                if options.port == Some(Clearable::Clear)
+                    && options.group_id == Some(Clearable::Clear)
+                    && options.encoding == Some(Clearable::Clear)
+                    && options.mosh == Some(Clearable::Clear)
+                    && options.jump_hosts == Some(Clearable::Clear)
+                    && options.key_id == Some(Clearable::Clear)
+                    && options.clear_tags
+                    && options.clear_environment
+        ));
+        assert!(matches!(
+            agents(&["delete-host", "local/id"]),
+            Ok(Command::Agents(Request::HostsDelete { host })) if host == "local/id"
+        ));
+    }
+
+    #[test]
+    fn forwarding_commands_parse() {
+        use alumnus_sync_protocol::ForwardingMode;
+
+        assert!(matches!(
+            agents(&["forwarding"]),
+            Ok(Command::Agents(Request::ForwardingList { query })) if query.is_empty()
+        ));
+        assert!(matches!(
+            agents(&["forwarding", "database"]),
+            Ok(Command::Agents(Request::ForwardingList { query })) if query == "database"
+        ));
+        assert!(matches!(
+            agents(&[
+                "add-forwarding",
+                "local/host-id",
+                "--name",
+                "Database",
+                "--mode",
+                "remote",
+                "--listen-address",
+                "0.0.0.0",
+                "--listen-port",
+                "15432",
+                "--destination-host",
+                "db.example",
+                "--destination-port",
+                "5432"
+            ]),
+            Ok(Command::Agents(Request::ForwardingAdd {
+                host,
+                name,
+                mode,
+                listen_address,
+                listen_port,
+                destination_host,
+                destination_port,
+            })) if host == "local/host-id"
+                && name.as_deref() == Some("Database")
+                && mode == Some(ForwardingMode::Remote)
+                && listen_address.as_deref() == Some("0.0.0.0")
+                && listen_port == 15432
+                && destination_host.as_deref() == Some("db.example")
+                && destination_port == Some(5432)
+        ));
+        assert!(matches!(
+            agents(&[
+                "update-forwarding",
+                "local/rule-id",
+                "--mode",
+                "dynamic",
+                "--listen-address",
+                "127.0.0.1",
+                "--listen-port",
+                "1080",
+                "--name",
+                "SOCKS"
+            ]),
+            Ok(Command::Agents(Request::ForwardingUpdate {
+                rule,
+                host,
+                name,
+                mode,
+                listen_address,
+                listen_port,
+                destination_host,
+                destination_port,
+            })) if rule == "local/rule-id"
+                && host.is_none()
+                && name.as_deref() == Some("SOCKS")
+                && mode == Some(ForwardingMode::Dynamic)
+                && listen_address.as_deref() == Some("127.0.0.1")
+                && listen_port == Some(1080)
+                && destination_host.is_none()
+                && destination_port.is_none()
+        ));
+        for (command, expected) in [
+            ("delete-forwarding", "delete"),
+            ("start-forwarding", "start"),
+            ("stop-forwarding", "stop"),
+        ] {
+            let parsed = agents(&[command, "local/rule-id"]).unwrap();
+            match (expected, parsed) {
+                ("delete", Command::Agents(Request::ForwardingDelete { rule }))
+                | ("start", Command::Agents(Request::ForwardingStart { rule }))
+                | ("stop", Command::Agents(Request::ForwardingStop { rule })) => {
+                    assert_eq!(rule, "local/rule-id")
+                }
+                _ => panic!("wrong forwarding command parsed"),
+            }
+        }
+    }
 }
